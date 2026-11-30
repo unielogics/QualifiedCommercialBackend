@@ -304,6 +304,41 @@ def current_review_projection(result, cockpit):
     return projected
 
 
+#: Stamped on the figures of a file whose AI review does not run.
+DESK_HELD_BASIS = "current_documents_no_ai_review"
+
+
+def current_figures_projection(result, cockpit):
+    """The current figures for a file whose AI review does not run.
+
+    ``current_review_projection`` overlays the operands a review shares with
+    the cockpit (coverage, debt service, earnings) and leaves three figures to
+    the review that worked them out from the documents: deposits, the debt
+    burden and tax revenue. A file held for the desk (an MCA refinance outside
+    the automatic program) never gets that review, so those three sat empty
+    and the desk read "Needs evidence" beside a file full of statements.
+
+    Here they come from the same cockpit, so they are exactly what the
+    Financials tab shows, with its rules: deposits need three months of
+    statements, debt service follows the accepted schedule, and revenue is the
+    business's own latest filed return and never bank deposits. Nothing is
+    screened or decided: a figure the cockpit does not have stays empty.
+    """
+    projected = current_review_projection(result, cockpit)
+    metrics = projected["key_metrics"]
+    bank = ((cockpit or {}).get("bank") or {}).get("summary") or {}
+    service = ((cockpit or {}).get("debt") or {}).get("service") or {}
+    years = ((cockpit or {}).get("tax") or {}).get("years") or []
+    receipts = years[-1].get("gross_receipts") if years else None
+    metrics["annualized_adjusted_deposits"] = bank.get("annualized_deposits")
+    metrics["estimated_debt_burden"] = service.get("annual")
+    metrics["debt_service_source"] = service.get("source") if service.get("annual") is not None else None
+    metrics["ytd_annualized_revenue"] = receipts
+    metrics["revenue_source"] = "tax_return" if receipts is not None else None
+    metrics["financial_metrics_basis"] = DESK_HELD_BASIS
+    return projected
+
+
 async def current_intake_report(db, intake, result, *, external=False):
     """Refresh business intelligence exports from the same current cockpit.
 

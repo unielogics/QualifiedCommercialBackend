@@ -7775,17 +7775,27 @@ async def _response(
         # current operands while the separate live analysis is still loading.
         current_result_projection = current_review_projection(latest_result, None)
         latest_result = current_result_projection
-    elif readiness_profile is not None and (include_management or admin_thread) and not (mca_policy is not None and not mca_policy["auto_underwriting_allowed"]):
+    elif readiness_profile is not None and (include_management or admin_thread):
         from app.services import financial_cockpit
-        from app.services.financial_metric_reporting import current_review_projection
+        from app.services.financial_metric_reporting import (
+            current_figures_projection,
+            current_review_projection,
+        )
 
         try:
             current_cockpit = await financial_cockpit.load_cockpit(db, readiness_profile)
         except Exception:  # noqa: BLE001 - read-only hydration must not expose guessed cached financial figures
             log.exception("Current financial metrics unavailable intake=%s", intake.id)
             current_cockpit = None
-        current_result_projection = current_review_projection(latest_result, current_cockpit)
-        latest_result = current_result_projection
+        if mca_policy is not None and not mca_policy["auto_underwriting_allowed"]:
+            # Held for the desk: no AI review runs or is shown, by rule. The
+            # file's own figures are not a review. The desk and the partner see
+            # them as the Financials tab has them; the client's room (neither
+            # flag above) is untouched, and the routing verdict stays as it is.
+            current_result_projection = current_figures_projection(_latest_result_for_intake(intake), current_cockpit)
+        else:
+            current_result_projection = current_review_projection(latest_result, current_cockpit)
+            latest_result = current_result_projection
     widget = prequalification_widget
     if not derived_pending and widget is None and latest_result and latest_result.get("booking_recommended") is True and not _call_booked(intake):
         widget = await _decorate_widget(
