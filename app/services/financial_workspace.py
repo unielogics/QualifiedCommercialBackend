@@ -153,32 +153,69 @@ def validate_body(kind: str, raw: dict) -> dict:
         body["debts"] = normalized_rows
     shape = sheet_layout.layout_for_body(kind, body)
     for _row, cell in sheet_layout.input_cells(shape):
-        value = sheet_layout._get(body, cell.path) if cell.path else None
-        text = _scalar(value, cell.key or "field")
-        if text is None:
-            continue
-        if cell.type in {"money", "number", "percent", "rate"} or cell.format in {"money", "percent", "number"}:
-            clean = re.sub(r"[,$%\s]", "", text)
-            if clean.startswith("(") and clean.endswith(")"):
-                clean = "-" + clean[1:-1].lstrip("-")
-            try:
-                number = Decimal(clean)
-                limit = Decimal("1000") if kind == "debt_schedule" and cell.type == "rate" else Decimal("1000000000000") if kind == "debt_schedule" else Decimal("100000000000000")
-                if not number.is_finite() or abs(number) >= limit:
-                    raise InvalidOperation
-                precision = Decimal("0.001") if cell.type == "rate" else Decimal("0.01")
-                if number != number.quantize(precision):
-                    raise HTTPException(422, f"Use at most {'three' if cell.type == 'rate' else 'two'} decimal places for {cell.key}")
-            except (InvalidOperation, ValueError):
-                raise HTTPException(422, f"Enter a valid number for {cell.key}") from None
-        if cell.type == "date":
-            try:
-                date.fromisoformat(text)
-            except ValueError:
-                raise HTTPException(422, f"Enter an ISO date for {cell.key}") from None
-        if cell.options and text not in cell.options and not (kind == "debt_schedule" and cell.key and cell.key.endswith(".debt_type")):
-            raise HTTPException(422, f"Choose a valid option for {cell.key}")
+        _check_cell(kind, cell, sheet_layout._get(body, cell.path) if cell.path else None)
     return _json(body)
+
+
+def _check_cell(kind: str, cell: Any, value: Any) -> None:
+    """Refuse a value its cell cannot hold: a number, a date or a choice that is none."""
+    text = _scalar(value, cell.key or "field")
+    if text is None:
+        return
+    if cell.type in {"money", "number", "percent", "rate"} or cell.format in {"money", "percent", "number"}:
+        clean = re.sub(r"[,$%\s]", "", text)
+        if clean.startswith("(") and clean.endswith(")"):
+            clean = "-" + clean[1:-1].lstrip("-")
+        try:
+            number = Decimal(clean)
+            limit = Decimal("1000") if kind == "debt_schedule" and cell.type == "rate" else Decimal("1000000000000") if kind == "debt_schedule" else Decimal("100000000000000")
+            if not number.is_finite() or abs(number) >= limit:
+                raise InvalidOperation
+            precision = Decimal("0.001") if cell.type == "rate" else Decimal("0.01")
+            if number != number.quantize(precision):
+                raise HTTPException(422, f"Use at most {'three' if cell.type == 'rate' else 'two'} decimal places for {cell.key}")
+        except (InvalidOperation, ValueError):
+            raise HTTPException(422, f"Enter a valid number for {cell.key}") from None
+    if cell.type == "date":
+        try:
+            date.fromisoformat(text)
+        except ValueError:
+            raise HTTPException(422, f"Enter an ISO date for {cell.key}") from None
+    if cell.options and text not in cell.options and not (kind == "debt_schedule" and cell.key and cell.key.endswith(".debt_type")):
+        raise HTTPException(422, f"Choose a valid option for {cell.key}")
+
+
+def _fit_summary_facts(kind: str, body: dict) -> tuple[dict, list[str]]:
+    """Keep the facts a document summary gave only where the form can hold them.
+
+    A summary is the AI's reading of a whole document, worded its own way: a
+    tax-basis statement reads "tax" where the form offers cash or accrual, a
+    figure arrives as "n/a". A person typing that is told to fix it. Nobody is
+    there to be told here, and refusing it failed the document's analysis and,
+    with it, the whole file's review. So a choice written in another case is
+    matched to the form's own, and anything else the cell cannot hold is left
+    blank and named in the warnings, for the person who reviews the mapping.
+    """
+    left_blank: list[str] = []
+    try:
+        shape = sheet_layout.layout_for_body(kind, body)
+    except Exception:  # noqa: BLE001 - a body the layout cannot read is refused by validate_body, with its reason
+        return body, left_blank
+    for _row, cell in sheet_layout.input_cells(shape):
+        if not cell.path:
+            continue
+        value = sheet_layout._get(body, cell.path)
+        if cell.options and isinstance(value, str) and value.strip() not in cell.options:
+            match = next((option for option in cell.options if option.casefold() == value.strip().casefold()), None)
+            if match is not None:
+                sheet_layout._set(body, cell.path, match)
+                value = match
+        try:
+            _check_cell(kind, cell, value)
+        except HTTPException:
+            sheet_layout._set(body, cell.path, None)
+            left_blank.append(str(cell.key or "field"))
+    return body, left_blank
 
 
 def active_body(kind: str, body: dict) -> dict:
@@ -1801,7 +1838,12 @@ async def propose_import(db: AsyncSession, profile: ApplicationProfile, *, kind:
     elif extract_full:
         proposed, references, warnings, pages = await _extract_full_form(db, kind, file, raw)
     else:
-        proposed, references, warnings, pages = validate_body(kind, _body_from_facts(kind, facts)), {}, ["Review mapped fields. Summary-only extraction cannot populate every detailed form field."], {}
+        fitted, left_blank = _fit_summary_facts(kind, _body_from_facts(kind, facts))
+        proposed, references, warnings, pages = validate_body(kind, fitted), {}, ["Review mapped fields. Summary-only extraction cannot populate every detailed form field."], {}
+        if left_blank:
+            warnings.append(
+                "Left blank because the document's value does not fit the field: " + ", ".join(sorted(set(left_blank))) + "."
+            )
     if kind == "real_estate_schedule":
         _check_real_estate_import_identity(family, draft, proposed)
     # Source row identity is established once and retained through all drafts.

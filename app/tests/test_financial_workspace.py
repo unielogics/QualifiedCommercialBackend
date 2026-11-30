@@ -126,6 +126,48 @@ def test_summary_pfs_totals_are_never_invented_as_detailed_assets():
     assert body["as_of"] == "2026-11-05"
 
 
+def test_a_document_summary_value_the_form_cannot_hold_is_left_blank_not_refused():
+    # A document's summary is the AI's own wording. A tax-basis statement reads
+    # "Tax" where the form offers cash or accrual; refusing that failed the
+    # document's analysis and, with it, the whole file's review.
+    facts = {"business_name": "Sample Fabrication LLC", "period_start": "2026-01-01", "period_end": "June 30, 2026", "basis": "Tax"}
+    with pytest.raises(HTTPException):
+        ws.validate_body("p_and_l", ws._body_from_facts("p_and_l", facts))
+
+    body = ws._body_from_facts("p_and_l", facts)
+    section = next(iter(body["sections"]))
+    figure = next(iter(body["sections"][section]))
+    body["sections"][section][figure] = "n/a"
+    fitted, left_blank = ws._fit_summary_facts("p_and_l", body)
+
+    assert sorted(left_blank) == sorted(["basis", "period_end", figure])
+    assert fitted["header"]["basis"] is None and fitted["header"]["period_end"] is None
+    assert fitted["sections"][section][figure] is None
+    # What did fit is kept, and the result is a form the strict check accepts.
+    assert fitted["header"]["business_name"] == "Sample Fabrication LLC"
+    assert fitted["header"]["period_start"] == "2026-01-01"
+    assert ws.validate_body("p_and_l", fitted)["header"]["basis"] is None
+
+
+def test_a_summary_choice_in_another_case_is_matched_to_the_forms_own():
+    body = ws._body_from_facts("p_and_l", {"basis": " ACCRUAL ", "period_end": "2026-06-30"})
+    fitted, left_blank = ws._fit_summary_facts("p_and_l", body)
+    assert left_blank == []
+    assert fitted["header"]["basis"] == "accrual"
+    # A clean summary passes through untouched.
+    clean = ws._body_from_facts("p_and_l", {"basis": "cash", "period_start": "2026-01-01"})
+    assert ws._fit_summary_facts("p_and_l", ws._body_from_facts("p_and_l", {"basis": "cash", "period_start": "2026-01-01"})) == (clean, [])
+
+
+def test_what_a_person_types_is_still_refused_by_the_strict_check():
+    # Only the summary path is forgiving: a typed value that does not fit is still an error to fix.
+    body = ws.empty_body("p_and_l")
+    body["header"]["basis"] = "Tax"
+    with pytest.raises(HTTPException) as error:
+        ws.validate_body("p_and_l", body)
+    assert error.value.detail == "Choose a valid option for basis"
+
+
 def test_owner_and_reporting_periods_cannot_silently_merge():
     family = SimpleNamespace(identity={"subject": "Alice", "as_of": "2026-10-31"})
     assert not ws._compatible_identity(family, {"subject": "Bob", "as_of": "2026-10-31"})
