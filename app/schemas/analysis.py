@@ -66,6 +66,9 @@ class AddressResolveRequest(BaseModel):
     place_id: str | None = None
     address: str | None = None
     session_token: str | None = None
+    #: What the person had typed when they picked the suggestion. The lookup
+    #: may only know the street; their house number and unit are kept from this.
+    typed: str | None = Field(default=None, max_length=240)
 
 
 class AddressResolveResponse(BaseModel):

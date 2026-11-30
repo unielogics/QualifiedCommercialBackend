@@ -623,6 +623,7 @@ async def resolve_address(
         place_id=payload.place_id,
         address=payload.address,
         session_token=payload.session_token,
+        typed=payload.typed,
     )
     await log_provider_usage(
         db,
@@ -706,6 +707,7 @@ async def public_resolve_address(
         place_id=payload.place_id,
         address=payload.address,
         session_token=payload.session_token,
+        typed=payload.typed,
     )
     return AddressResolveResponse(
         address=address,

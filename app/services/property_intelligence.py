@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.property_intelligence import PropertyIntelligenceSnapshot
 from app.models.provider_usage_event import ProviderUsageEvent
 from app.schemas.analysis import AddressParts, PropertyIntelligenceLookupRequest
+from app.services import typed_address
 from app.services.provider_secrets import runtime_settings
 
 RENTCAST_BASE = "https://api.rentcast.io/v1"
@@ -101,6 +102,12 @@ async def google_autocomplete(db: AsyncSession, input_text: str, session_token: 
         place_id = str(place.get("placeId") or place.get("place") or "")
         if place_id.startswith("places/"):
             place_id = place_id.split("/", 1)[1]
+        # A street offered for a typed "12 Sample Street" is shown with the 12.
+        if main and "route" in (place.get("types") or []):
+            street = ((place.get("structuredFormat") or {}).get("mainText") or {}).get("text") or main.split(",", 1)[0]
+            number = typed_address.number_for_street(input_text, street)
+            if number:
+                main = typed_address.with_number(main, number, street)
         if main:
             out.append(
                 {
@@ -113,7 +120,20 @@ async def google_autocomplete(db: AsyncSession, input_text: str, session_token: 
     return out
 
 
-def _address_from_geoapify_properties(properties: dict[str, Any]) -> AddressParts:
+def _geoapify_street(properties: dict[str, Any]) -> tuple[str, bool, bool]:
+    """(street name, has a house number, is the street itself) for one result.
+
+    A result that is the street itself, with no house number, is what the
+    provider answers when it knows the street and not the building.
+    """
+    name = str(properties.get("street") or "").strip()
+    line1 = str(properties.get("address_line1") or "").strip()
+    has_number = bool(str(properties.get("housenumber") or "").strip())
+    is_street = bool(name) and (properties.get("result_type") == "street" or line1.casefold() == name.casefold())
+    return name, has_number, is_street
+
+
+def _address_from_geoapify_properties(properties: dict[str, Any], typed: str | None = None) -> AddressParts:
     street = (properties.get("address_line1") or "").strip()
     if not street:
         street = " ".join(
@@ -134,7 +154,7 @@ def _address_from_geoapify_properties(properties: dict[str, Any]) -> AddressPart
         state = state[3:]
     lat = properties.get("lat")
     lon = properties.get("lon")
-    return AddressParts(
+    parts = AddressParts(
         street=street or None,
         city=city or None,
         state=state.upper() if len(state) == 2 else state or None,
@@ -143,6 +163,12 @@ def _address_from_geoapify_properties(properties: dict[str, Any]) -> AddressPart
         latitude=float(lat) if isinstance(lat, (int, float)) else None,
         longitude=float(lon) if isinstance(lon, (int, float)) else None,
     )
+    # The provider knows the street and not the building: the house number the
+    # person typed is theirs to keep (services/typed_address.py).
+    name, has_number, is_street = _geoapify_street(properties)
+    if typed and (has_number or is_street):
+        typed_address.keep_typed(parts, typed, street_name=name, has_number=has_number)
+    return parts
 
 
 async def geoapify_autocomplete(
@@ -177,6 +203,14 @@ async def geoapify_autocomplete(
         text = str(properties.get("formatted") or properties.get("address_line1") or "").strip()
         if not place_id or not text:
             continue
+        # A street offered for a typed "12 Sample Street" is shown with the 12,
+        # so the choice reads as the address that was typed, and resolving it
+        # (which is handed this text back) keeps the number.
+        name, has_number, is_street = _geoapify_street(properties)
+        if is_street and not has_number:
+            number = typed_address.number_for_street(input_text, name, zip_code=properties.get("postcode"))
+            if number:
+                text = typed_address.with_number(text, number, name)
         out.append(
             {
                 "place_id": f"geoapify:{place_id}",
@@ -188,7 +222,9 @@ async def geoapify_autocomplete(
     return out
 
 
-def _address_from_google_components(components: list[dict[str, Any]], fallback: str = "") -> AddressParts:
+def _address_from_google_components(
+    components: list[dict[str, Any]], fallback: str = "", *, typed: str | None = None, is_street: bool = False
+) -> AddressParts:
     street_number = route = city = state = zip_code = ""
     for c in components or []:
         types = c.get("types") or []
@@ -205,7 +241,12 @@ def _address_from_google_components(components: list[dict[str, Any]], fallback: 
         elif "postal_code" in types:
             zip_code = name
     street = " ".join(x for x in [street_number, route] if x).strip() or None
-    return AddressParts(street=street, city=city or None, state=state or None, zip=zip_code or None, full=fallback or None)
+    parts = AddressParts(street=street, city=city or None, state=state or None, zip=zip_code or None, full=fallback or None)
+    # Same rule as Geoapify: a result that is the street itself keeps the house
+    # number the person typed (services/typed_address.py).
+    if typed and route and (street_number or is_street):
+        typed_address.keep_typed(parts, typed, street_name=route, has_number=bool(street_number))
+    return parts
 
 
 async def google_resolve(
@@ -214,11 +255,13 @@ async def google_resolve(
     place_id: str | None,
     address: str | None,
     session_token: str | None,
+    typed: str | None = None,
 ) -> tuple[AddressParts, dict[str, Any] | None]:
     settings = await runtime_settings(db)
     api_key = settings.google_server_api_key
     if not api_key:
         return AddressParts(full=address), None
+    typed = typed or address
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
             if place_id:
@@ -228,13 +271,15 @@ async def google_resolve(
                     params={"sessionToken": session_token} if session_token else None,
                     headers={
                         "X-Goog-Api-Key": api_key,
-                        "X-Goog-FieldMask": "id,formattedAddress,location,addressComponents,displayName",
+                        "X-Goog-FieldMask": "id,formattedAddress,location,addressComponents,displayName,types",
                     },
                 )
                 resp.raise_for_status()
                 data = resp.json()
                 formatted = data.get("formattedAddress") or address or ""
-                parts = _address_from_google_components(data.get("addressComponents") or [], formatted)
+                parts = _address_from_google_components(
+                    data.get("addressComponents") or [], formatted, typed=typed, is_street="route" in (data.get("types") or [])
+                )
                 loc = data.get("location") or {}
                 parts.latitude = loc.get("latitude")
                 parts.longitude = loc.get("longitude")
@@ -250,7 +295,9 @@ async def google_resolve(
                 if not first:
                     return AddressParts(full=address), data
                 formatted = first.get("formatted_address") or address
-                parts = _address_from_google_components(first.get("address_components") or [], formatted)
+                parts = _address_from_google_components(
+                    first.get("address_components") or [], formatted, typed=typed, is_street="route" in (first.get("types") or [])
+                )
                 loc = (first.get("geometry") or {}).get("location") or {}
                 parts.latitude = loc.get("lat")
                 parts.longitude = loc.get("lng")
@@ -265,10 +312,14 @@ async def geoapify_resolve(
     *,
     place_id: str | None,
     address: str | None,
+    typed: str | None = None,
 ) -> tuple[AddressParts, dict[str, Any] | None]:
     settings = await runtime_settings(db)
     if not settings.geoapify_api_key:
         return AddressParts(full=address), None
+    # What the person typed, when the form sent it; else the text of the
+    # suggestion they picked, which carries their house number too.
+    typed = typed or address
     normalized_place_id = (place_id or "").removeprefix("geoapify:") or None
     try:
         async with httpx.AsyncClient(timeout=8.0) as client:
@@ -287,7 +338,7 @@ async def geoapify_resolve(
                 feature = next(iter(data.get("features") or []), None)
                 if feature:
                     properties = feature.get("properties") or {}
-                    parts = _address_from_geoapify_properties(properties)
+                    parts = _address_from_geoapify_properties(properties, typed)
                     coordinates = (feature.get("geometry") or {}).get("coordinates") or []
                     if parts.longitude is None and len(coordinates) >= 2:
                         parts.longitude = float(coordinates[0])
@@ -311,7 +362,7 @@ async def geoapify_resolve(
                 data = resp.json()
                 properties = next(iter(data.get("results") or []), None)
                 if properties:
-                    return _address_from_geoapify_properties(properties), properties
+                    return _address_from_geoapify_properties(properties, typed), properties
                 return AddressParts(full=address), data
     except Exception as exc:  # noqa: BLE001
         logger.warning("Geoapify address resolve failed: %s", exc)
@@ -335,17 +386,25 @@ async def address_resolve(
     place_id: str | None,
     address: str | None,
     session_token: str | None,
+    typed: str | None = None,
 ) -> tuple[str, AddressParts, dict[str, Any] | None]:
+    """Resolve a picked suggestion (or a typed line) into address parts.
+
+    ``typed`` is what the person had typed when they picked. A provider that
+    knows the street and not the building answers with the street alone; the
+    house number and unit they typed are kept (services/typed_address.py).
+    """
     settings = await runtime_settings(db)
     provider = "geoapify" if (place_id or "").startswith("geoapify:") else settings.address_provider
     if provider == "geoapify":
-        parts, provider_place = await geoapify_resolve(db, place_id=place_id, address=address)
+        parts, provider_place = await geoapify_resolve(db, place_id=place_id, address=address, typed=typed)
         return provider, parts, provider_place
     parts, provider_place = await google_resolve(
         db,
         place_id=place_id,
         address=address,
         session_token=session_token,
+        typed=typed,
     )
     return "google", parts, provider_place
 
@@ -458,7 +517,7 @@ async def lookup_property_intelligence(
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if cached and cached.created_at and datetime.now(timezone.utc) - cached.created_at < ttl:
+        if cached and cached.created_at and datetime.now(UTC) - cached.created_at < ttl:
             return cached
 
     full_address = payload.address.full or ", ".join(
