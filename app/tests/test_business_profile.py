@@ -98,7 +98,8 @@ def test_the_fields_are_optional_on_the_wire_and_validated_when_sent() -> None:
 def test_every_ai_application_start_takes_the_two_answers() -> None:
     for model in (core.DealerIntakeStart, core.FundingReviewStart, core.McaRefiStart, core.CapitalReadinessClaimRequest, foreclosure_rescue.ForeclosureRescueIntakeCreate):
         assert {"business_website", "business_description"} <= set(model.model_fields), model.__name__
-        assert model.model_fields["business_website"].is_required(), model.__name__
+        # A real-estate start is about a property: it takes the answers when sent and never asks for them.
+        assert model.model_fields["business_website"].is_required() is (model is not core.FundingReviewStart), model.__name__
 
 
 # --- what is kept --------------------------------------------------------------------------------------

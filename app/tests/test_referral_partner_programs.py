@@ -35,10 +35,12 @@ async def test_each_partner_creates_the_selected_type_under_their_own_identity(r
     async def reload(*_):
         return next(row for row in rows if isinstance(row, PublicUnderwritingIntake))
 
+    # A real-estate referral states its property; every other type states the business profile.
+    answers = {"target_property_address": "12 Sample Street, Tampa, FL 33602"} if variant == "real_estate" else {**BUSINESS_PROFILE, **APPLICATION_START_DETAILS}
     payload = api.BrokerLeadCreate(
         full_name="Client Owner", email=client.email, phone="9735550148",
         variant=variant, program_key="selected_program", secure_room_pin="123456",
-        invitation_channels=[], **BUSINESS_PROFILE, **APPLICATION_START_DETAILS,
+        invitation_channels=[], **answers,
     )
     program = referral_programs.ReferralProgram(program_key="selected_program", name="Selected Program", variants=[variant])
     with ExitStack() as stack:
@@ -61,6 +63,12 @@ async def test_each_partner_creates_the_selected_type_under_their_own_identity(r
     assert intake.intake_state["requested_funding_program"]["program_key"] == "selected_program"
     assert bucket.ai_context["requested_program_key"] == "selected_program"
     assert response.await_args.kwargs["include_management"] is False
+    if variant == "real_estate":
+        assert "business_profile" not in intake.intake_state
+        assert intake.intake_state["funding_review_basics"]["target_property_address"] == "12 Sample Street, Tampa, FL 33602"
+        assert intake.asset_rows[0]["address"] == "12 Sample Street, Tampa, FL 33602"
+    else:
+        assert intake.intake_state["business_profile"]["street"] == BUSINESS_PROFILE["business_street"]
 
 
 async def test_duplicate_client_does_not_expose_another_partners_file_id():

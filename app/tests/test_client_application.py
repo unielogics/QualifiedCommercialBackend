@@ -232,12 +232,76 @@ def test_all_application_types_round_trip_structured_business_answers(vertical):
 
 
 @pytest.mark.parametrize("key", ["business_street", "business_city", "business_state", "business_zip", "industry"])
-@pytest.mark.parametrize("vertical", ["dealer", "main_street", "mca", "real_estate"])
-def test_submission_requires_business_address_and_industry_for_every_type(key, vertical):
+@pytest.mark.parametrize("vertical", ["dealer", "main_street", "mca"])
+def test_submission_requires_business_address_and_industry_for_every_operating_business(key, vertical):
     values = complete(**{key: None}, funding_need="working_capital", target_property_address="1 Collateral Lane", transaction_type="purchase", estimated_value_or_purchase_price=500000)
     with pytest.raises(HTTPException) as error:
         service.validate_submission(values, vertical)
     assert error.value.status_code == 422
+
+
+REAL_ESTATE_ANSWERS = {
+    "full_name": "Jordan Sample", "email": "jordan.sample@example.com", "phone": "3055550123",
+    "loan_purpose": "Purchase", "requested_loan_amount": 375000, "target_property_address": "12 Sample Street, Tampa, FL 33602",
+    "transaction_type": "purchase", "estimated_value_or_purchase_price": 500000,
+}
+
+
+def test_a_real_estate_application_is_submitted_without_any_business_answer():
+    # A property investor has no website, industry, employees or business address to give.
+    answers = ClientApplicationFields.model_validate(REAL_ESTATE_ANSWERS)
+    service.validate_submission(answers, "real_estate")
+    row = intake()
+    application_profile = profile(row, "real_estate")
+    service.apply_application(row, application_profile, SimpleNamespace(), None, answers, submit=True)
+    assert "business_profile" not in row.intake_state
+    assert row.intake_state["funding_review_basics"]["target_property_address"] == "12 Sample Street, Tampa, FL 33602"
+    assert row.asset_rows[0]["address"] == "12 Sample Street, Tampa, FL 33602"
+    assert row.intake_state["client_application_submitted_at"]
+    saved = service.read_application(row, application_profile)
+    assert saved.target_property_address == "12 Sample Street, Tampa, FL 33602"
+    assert saved.business_street is None and saved.industry is None
+
+
+@pytest.mark.parametrize("missing", ["target_property_address", "transaction_type", "estimated_value_or_purchase_price"])
+def test_a_real_estate_application_still_needs_its_property_answers(missing):
+    answers = ClientApplicationFields.model_validate({**REAL_ESTATE_ANSWERS, missing: None})
+    with pytest.raises(HTTPException) as caught:
+        service.validate_submission(answers, "real_estate")
+    assert caught.value.status_code == 422
+    # Only what is missing is named: no business question is asked of a real-estate client.
+    assert "Business" not in caught.value.detail and "Industry" not in caught.value.detail
+
+
+def test_business_facts_already_on_a_real_estate_file_survive_a_save_that_sends_none():
+    row = intake()
+    row.intake_state["business_profile"] = {
+        "website": None, "website_none": True, "description": "We hold rental property.", "street": "123 Example Road",
+        "city": "Newark", "state": "NJ", "zip": "07102", "industry": "other", "business_phone": "+12025550123", "employee_count": 3,
+    }
+    application_profile = profile(row, "real_estate")
+    # The route merges the patch over what the file reads back, so untouched answers come round again.
+    previous = service.read_application(row, application_profile)
+    assert previous.business_phone == "+12025550123" and previous.employee_count == 3
+    values = ClientApplicationFields.model_validate({**previous.model_dump(), **REAL_ESTATE_ANSWERS})
+    service.apply_application(row, application_profile, SimpleNamespace(), None, values, submit=False)
+    kept = row.intake_state["business_profile"]
+    assert kept["street"] == "123 Example Road" and kept["industry"] == "other"
+    assert kept["business_phone"] == "+12025550123" and kept["employee_count"] == 3
+
+    # A file with no business facts is not handed an empty record either.
+    bare = intake()
+    service.apply_application(bare, profile(bare, "real_estate"), SimpleNamespace(), None, ClientApplicationFields.model_validate(REAL_ESTATE_ANSWERS), submit=False)
+    assert "business_profile" not in bare.intake_state
+
+
+def test_an_operating_business_gets_its_phone_and_employee_count_back_on_the_next_read():
+    row = intake()
+    application_profile = profile(row)
+    answers = complete(business_phone="+12025550123", employee_count=7)
+    service.apply_application(row, application_profile, SimpleNamespace(), None, answers, submit=False)
+    saved = service.read_application(row, application_profile)
+    assert saved.business_phone == "+12025550123" and saved.employee_count == 7
 
 
 def test_draft_amount_remains_editable_until_first_submission():

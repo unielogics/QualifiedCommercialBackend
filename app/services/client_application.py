@@ -47,6 +47,9 @@ def read_application(intake, profile) -> ClientApplicationRead:
         requested_amount_editable=requested_amount_editable(intake, profile),
         funding_need_editable=funding_need_editable(intake, profile),
         years_in_business=state.get("years_in_business"),
+        # Returned so a save that leaves them untouched hands them back unchanged.
+        business_phone=declared["business_phone"],
+        employee_count=declared["employee_count"],
         business_website="N/A" if declared["website_none"] else declared["website"],
         business_description=declared["description"],
         **{f"business_{field}": declared[field] for field in ("street", "city", "state", "zip")},
@@ -69,6 +72,11 @@ def validate_submission(values: ClientApplicationFields, vertical: str) -> None:
         "business_street": "Business street address", "business_city": "Business city",
         "business_state": "Business state", "business_zip": "Business ZIP code", "industry": "Industry",
     }
+    if not business_profile.applies_to(vertical):
+        # A real-estate application is about a property: it is asked for the
+        # property, never for a website, an industry or a business address.
+        for key in business_profile.PROFILE_FIELDS:
+            required.pop(key, None)
     if vertical == "real_estate":
         required.update(target_property_address="Property address", transaction_type="Transaction type", estimated_value_or_purchase_price="Property value / purchase price")
     else:
@@ -107,7 +115,9 @@ def apply_application(intake, profile, link, client, values: ClientApplicationFi
         intake.requested_loan_amount = values.requested_loan_amount
     intake.email = str(values.email or "").lower()
     state = dict(intake.intake_state or {})
-    state["business_profile"] = business_profile.record(values) or {}
+    if business_profile.applies_to(profile.vertical) or business_profile.carries_answers(values):
+        state["business_profile"] = business_profile.record(values) or {}
+    # else: a real-estate save with no business answers leaves whatever the file holds alone.
     state["years_in_business"] = values.years_in_business
     if profile.vertical == "main_street":
         details = dict(state.get("main_street_details") or {})

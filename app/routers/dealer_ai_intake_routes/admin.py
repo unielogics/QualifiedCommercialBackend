@@ -1051,6 +1051,14 @@ async def update_lead_contact(
         values_logged = ["years_in_business"]
     else:
         values_logged = []
+    if "target_property_address" in values:
+        # Not a column: it lives with the file's real-estate basics, and the
+        # schedule row for the same property follows it.
+        address = values.pop("target_property_address")
+        if intake.variant != core.FUNDING_VARIANT:
+            raise HTTPException(422, "Only a real estate file has a property address")
+        if core.subject_property.record(intake, address):
+            values_logged = [*values_logged, "target_property_address"]
     contact_keys = [key for key in ("business_phone", "employee_count") if key in values]
     if contact_keys:
         # Not columns: the desk's correction (a real number where the file held
@@ -1292,6 +1300,13 @@ async def create_admin_ai_lead_from_bucket(
         phone=payload.phone,
         business_name=payload.business_name,
         preferred_language=payload.preferred_language,
+        # The property the folder is about, on the file and on its schedule, the
+        # way a real-estate file created from scratch carries it.
+        asset_rows=(
+            [{"address": payload.target_property_address, "notes": "Subject property from the converted document room"}]
+            if is_re and payload.target_property_address
+            else []
+        ),
         intake_state={
             "messages": [],
             **core.business_profile.state_entry(payload),
@@ -1300,6 +1315,16 @@ async def create_admin_ai_lead_from_bucket(
             **(
                 {"main_street_details": {"intent": ms_intent, "industry": ms_industry}}
                 if is_ms
+                else {}
+            ),
+            **(
+                {
+                    "funding_review_basics": {
+                        "investor_name": payload.business_name,
+                        "target_property_address": payload.target_property_address,
+                    }
+                }
+                if is_re
                 else {}
             ),
         },

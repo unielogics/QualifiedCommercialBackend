@@ -74,6 +74,25 @@ _HOST = re.compile(
 _SCHEME = re.compile(r"^(https?)://", re.IGNORECASE)
 
 
+#: File types that have no business profile. A real-estate application is about
+#: a property and the person borrowing against it, not an operating business:
+#: there is no employee count, industry or website to ask a property investor
+#: for. Such a file states its property address instead (`subject_property`).
+#: Both spellings are listed: the short one the create forms send, and the
+#: intake's own variant.
+_NO_PROFILE_KINDS = frozenset({"real_estate", "real_estate_dscr_v1"})
+
+
+def applies_to(kind: Any) -> bool:
+    """Whether a new application of this type is asked for the business profile.
+
+    Only what a NEW application must state. A real-estate file that does hold
+    business facts (an older file, a desk edit, the entity section of the loan
+    application) still stores, reads and shows them like any other file.
+    """
+    return str(kind or "").strip().lower() not in _NO_PROFILE_KINDS
+
+
 def _squash(value: Any) -> str:
     return " ".join(str(value or "").split())
 
@@ -193,6 +212,20 @@ class RequiredBusinessProfileFields(BusinessProfileFields):
 def payload_fields(payload: Any) -> dict[str, Any]:
     """Pass the same validated answers through internal create adapters."""
     return {key: getattr(payload, key, None) for key in (*PROFILE_FIELDS, "employee_count", "business_phone")}
+
+
+def carries_answers(payload: Any) -> bool:
+    """True when the payload states at least one business answer of its own."""
+    return any(value not in (None, "") for value in payload_fields(payload).values())
+
+
+def require_for_new_application(payload: Any) -> None:
+    """Refuse a new application that leaves a business answer out.
+
+    Raised from inside another model's validator, each missing answer keeps its
+    own field name in the error, so a form can point at it.
+    """
+    RequiredBusinessProfileFields.model_validate(payload_fields(payload))
 
 
 def _legacy_adapter(model: type[BaseModel], **values: Any) -> BaseModel:

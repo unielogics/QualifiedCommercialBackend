@@ -34,6 +34,8 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import InitErrorDetails, PydanticCustomError
+from pydantic_core import ValidationError as CoreValidationError
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -163,6 +165,7 @@ from app.services import (
     provenance,
     real_estate_vocabulary,
     retention_holds,  # noqa: F401  (handlers reach this through core)
+    subject_property,
     upload_validation,  # noqa: F401  (handlers reach this through core)
 )
 from app.services import (
@@ -779,12 +782,22 @@ class DealerIntakeStart(PublicIntakeAttribution, RequiredBusinessProfileFields, 
         return None if value == "" else value
 
 
-class FundingReviewStart(PublicIntakeAttribution, RequiredBusinessProfileFields, ClientRoomPinChoice):
+class FundingReviewStart(PublicIntakeAttribution, BusinessProfileFields, ClientRoomPinChoice):
+    """Starts a real-estate file.
+
+    It is about a property and the person borrowing against it, so it asks for
+    no business profile: a property investor has no employee count, industry or
+    website to state. An entity's own details belong to the loan application.
+    Business answers a caller does send (an older page) are still checked and kept.
+    """
+
     full_name: str = Field(min_length=1, max_length=180)
     email: EmailStr
     phone: RequiredPhone
+    # Checked on the way in like every other create model: a name is not a phone.
+    business_phone: OptionalPhone = None
     investor_name: str | None = Field(default=None, max_length=180)
-    target_property_address: str | None = Field(default=None, max_length=320)
+    target_property_address: str | None = Field(default=None, max_length=subject_property.MAX_ADDRESS)
     transaction_type: str | None = Field(default=None, max_length=64)
     requested_amount: float | None = Field(default=None, ge=0)
     estimated_value_or_purchase_price: float | None = Field(default=None, ge=0)
@@ -834,6 +847,11 @@ class FundingReviewStart(PublicIntakeAttribution, RequiredBusinessProfileFields,
     @classmethod
     def clean_purpose(cls, value: str | None) -> str | None:
         return real_estate_vocabulary.clean_purpose_description(value)
+
+    @field_validator("target_property_address")
+    @classmethod
+    def clean_property_address(cls, value: str | None) -> str | None:
+        return subject_property.clean(value)
 
 
 def _public_intake_attribution(
@@ -966,6 +984,29 @@ async def _configure_equipment_bucket(
     )
 
 
+def _require_new_application_answers(payload: Any) -> None:
+    """What a new application completed by staff or a partner must state.
+
+    An operating business states its business profile. A real-estate file is
+    about a property, so it states the property address instead and is never
+    asked for employees, an industry or a website.
+    """
+    if business_profile.applies_to(payload.variant):
+        business_profile.require_for_new_application(payload)
+    elif not payload.target_property_address:
+        # Reported on its own field, the way a missing business answer is.
+        raise CoreValidationError.from_exception_data(
+            type(payload).__name__,
+            [
+                InitErrorDetails(
+                    type=PydanticCustomError("property_address_required", subject_property.REQUIRED_MESSAGE),
+                    loc=("target_property_address",),
+                    input=payload.target_property_address,
+                )
+            ],
+        )
+
+
 class AdminLeadCreate(BusinessProfileFields):
     """Super-admin creates an AI-underwriter lead on behalf of a client. Mirrors the
     public start schemas but with no terms/throttle and an explicit variant selector.
@@ -988,11 +1029,13 @@ class AdminLeadCreate(BusinessProfileFields):
     business_name: str | None = Field(default=None, max_length=180)
     loan_purpose: str | None = Field(default=None, max_length=255)
     # Intent steers the document package; industry is explicitly declared for
-    # every new application by RequiredBusinessProfileFields.
+    # every new operating-business application by RequiredBusinessProfileFields.
     intent: str | None = Field(default=None, max_length=64)
-    # Real-estate basics (optional; mirror FundingReviewStart).
+    # Real-estate basics (mirror FundingReviewStart). The property address is
+    # what a staff-completed real-estate application states where other files
+    # state a business profile; the rest stay optional.
     investor_name: str | None = Field(default=None, max_length=180)
-    target_property_address: str | None = Field(default=None, max_length=320)
+    target_property_address: str | None = Field(default=None, max_length=subject_property.MAX_ADDRESS)
     transaction_type: str | None = Field(default=None, max_length=64)
     requested_amount: float | None = Field(default=None, ge=0)
     estimated_value_or_purchase_price: float | None = Field(default=None, ge=0)
@@ -1027,11 +1070,12 @@ class AdminLeadCreate(BusinessProfileFields):
             raise ValueError("An email address is required to send an email invitation")
         if "sms" in (channels or []) and not self.phone:
             raise ValueError("A mobile number is required to send an SMS invitation")
-        # New staff-completed applications retain the full business-profile
-        # boundary. A client invitation may defer it, as may the private adapter
-        # adopting an existing CRM/booking record with genuinely missing facts.
+        # New staff-completed applications state their own answers in full: the
+        # business profile, or for real estate the property address. A client
+        # invitation may defer them, as may the private adapter adopting an
+        # existing CRM/booking record with genuinely missing facts.
         if self.application_completion == "operator" and not (info.context or {}).get("existing_source"):
-            RequiredBusinessProfileFields.model_validate(business_profile.payload_fields(self))
+            _require_new_application_answers(self)
         return self
 
     @field_validator("variant", mode="before")
@@ -1062,8 +1106,13 @@ class AdminLeadCreate(BusinessProfileFields):
     def fold_credit_tier(cls, value: str | None) -> str | None:
         return real_estate_vocabulary.fold_credit_tier(value)
 
+    @field_validator("target_property_address")
+    @classmethod
+    def clean_property_address(cls, value: str | None) -> str | None:
+        return subject_property.clean(value)
 
-class BrokerLeadCreate(RequiredBusinessProfileFields, AdminLeadCreate):
+
+class BrokerLeadCreate(AdminLeadCreate):
     """Partners use the shared application flow; ownership is always server-set."""
 
     email: EmailStr
@@ -1077,6 +1126,13 @@ class BrokerLeadCreate(RequiredBusinessProfileFields, AdminLeadCreate):
     def require_operator_contact(cls, values: Any) -> Any:
         # Required contact and business fields report their own field errors.
         return values
+
+    @model_validator(mode="after")
+    def require_application_answers(self) -> BrokerLeadCreate:
+        # A referral states the application's own answers however the file is
+        # completed afterwards: a partner has no "invite and defer" of them.
+        _require_new_application_answers(self)
+        return self
 
 
 class OutcomeStatusUpdate(BaseModel):
@@ -1113,11 +1169,18 @@ class AdminLeadContactUpdate(BusinessProfileFields):
     # The desk's correction of what the client said they do and where it is online.
     business_website: str | None = Field(default=None, max_length=255)
     business_description: str | None = Field(default=None, max_length=1000)
+    # Real-estate files only: the property the file is about. Sending null clears it.
+    target_property_address: str | None = Field(default=None, max_length=subject_property.MAX_ADDRESS)
 
-    @field_validator("phone", "business_name", "loan_purpose", "referral_source", mode="before")
+    @field_validator("phone", "business_name", "loan_purpose", "referral_source", "target_property_address", mode="before")
     @classmethod
     def blank_to_none(cls, value: object) -> object:
         return None if value == "" else value
+
+    @field_validator("target_property_address")
+    @classmethod
+    def clean_property_address(cls, value: str | None) -> str | None:
+        return subject_property.clean(value)
 
     @field_validator("business_website", mode="before")
     @classmethod
@@ -1141,20 +1204,27 @@ class DealerLeadNoteCreate(BaseModel):
     image_ids: list[UUID] = []
 
 
-class AdminLeadFromBucketCreate(RequiredBusinessProfileFields):
+class AdminLeadFromBucketCreate(BusinessProfileFields):
     """Super-admin converts an EXISTING Bucket into an AI-underwriter lead — the
     admin already has a folder of files (collected some other way) and wants the
     AI audit + package-build against it, without a second, empty bucket being
     created. Mirrors AdminLeadCreate's client fields but has NO bucket-creation
-    fields (no target_property_address / requested_amount / etc.) since the
-    bucket, and whatever files/requested-docs are already on it, stay as-is."""
+    fields (no requested_amount / etc.) since the bucket, and whatever
+    files/requested-docs are already on it, stay as-is.
+
+    Like any staff-completed application it states its own answers: the
+    business profile, or for real estate the property the folder is about."""
 
     # One of the keys in _ADMIN_VARIANT_CONSTANTS.
     variant: str = Field(default="dealer")
     full_name: str = Field(min_length=1, max_length=180)
     email: EmailStr
     phone: RequiredPhone
+    business_phone: OptionalPhone = None
     business_name: str | None = Field(default=None, max_length=180)  # or investor name, real-estate
+    # Real estate only. A fact of the file, not of the folder: converting does
+    # not rename or otherwise change the folder.
+    target_property_address: str | None = Field(default=None, max_length=subject_property.MAX_ADDRESS)
     intent: str | None = Field(default=None, max_length=64)
     notify_client: bool = False  # default OFF — this is an admin audit flow, not client self-service
     force_new: bool = False  # create a second lead even if one already exists for this bucket
@@ -1165,10 +1235,20 @@ class AdminLeadFromBucketCreate(RequiredBusinessProfileFields):
     def normalize_variant(cls, value: object) -> object:
         return (str(value).strip().lower() if value else "dealer")
 
-    @field_validator("phone", "business_name", mode="before")
+    @field_validator("phone", "business_name", "target_property_address", mode="before")
     @classmethod
     def empty_to_none(cls, value: object) -> object:
         return None if value == "" else value
+
+    @field_validator("target_property_address")
+    @classmethod
+    def clean_property_address(cls, value: str | None) -> str | None:
+        return subject_property.clean(value)
+
+    @model_validator(mode="after")
+    def require_application_answers(self) -> AdminLeadFromBucketCreate:
+        _require_new_application_answers(self)
+        return self
 
 
 class AdminContractRequest(BaseModel):
@@ -1780,6 +1860,9 @@ class DealerIntakeRead(ORMModel):
     business_state: str | None = None
     business_zip: str | None = None
     industry: str | None = None
+    #: Real-estate files only: the property the file is about (see
+    #: app/services/subject_property.py). None on every other file type.
+    target_property_address: str | None = None
     asset_rows: list[dict[str, Any]] | None
     intake_state: dict[str, Any] | None
     result_snapshot: dict[str, Any] | None
@@ -7779,6 +7862,8 @@ async def _response(
     intake_read = DealerIntakeRead.model_validate(intake)
     intake_read.years_in_business = _years_in_business(intake)
     business_profile.apply_read(intake_read, intake)
+    if intake.variant == FUNDING_VARIANT:
+        intake_read.target_property_address = subject_property.of_intake(intake)
     intake_read.bucket_name = intake.bucket.name
     # Redact internal-only data from the public/uploader payload. The dealer
     # sees only whitelisted intake_state keys and a sanitized review result.

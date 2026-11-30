@@ -50,13 +50,21 @@ def choices_of(payload: Any) -> dict[str, bool]:
     }
 
 
-def require_application_choices(payload: Any) -> None:
+def require_application_choices(payload: Any, *, business_answers: bool = True) -> None:
+    """What a public start must carry before a file is opened.
+
+    ``business_answers=False`` is for a real-estate start: it is about a
+    property, so there is no business phone or employee count to give (see
+    ``business_profile.applies_to``). The consent to application messages is
+    required of every start.
+    """
     from fastapi import HTTPException
 
-    if not consent_delivery.normalize_phone(getattr(payload, "business_phone", None)):
-        raise HTTPException(422, "Enter a valid business phone number.")
-    if getattr(payload, "employee_count", None) is None:
-        raise HTTPException(422, "Enter the number of employees.")
+    if business_answers:
+        if not consent_delivery.normalize_phone(getattr(payload, "business_phone", None)):
+            raise HTTPException(422, "Enter a valid business phone number.")
+        if getattr(payload, "employee_count", None) is None:
+            raise HTTPException(422, "Enter the number of employees.")
     if not payload.application_email_consent or not payload.sms_transactional_consent:
         raise HTTPException(422, "Consent to application text messages and emails is required.")
 

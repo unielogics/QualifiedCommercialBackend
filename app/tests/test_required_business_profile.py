@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
@@ -185,6 +186,9 @@ async def test_admin_variant_creation_preserves_full_profile_and_provisions_with
 
     db = SimpleNamespace(add=add, flush=AsyncMock(), commit=AsyncMock())
     values = {"variant": variant, "full_name": "Owner", "email": client.email, "phone": "2025550123", "secure_room_pin": "123456", "intent": "working_capital"}
+    if variant == "real_estate" and not existing_source:
+        # A staff-completed real-estate file states its property; business answers sent with it are still kept.
+        values["target_property_address"] = "12 Sample Street, Tampa, FL 33602"
     payload = service._legacy_adapter(core.AdminLeadCreate, **values) if existing_source else core.AdminLeadCreate(**ANSWERS, **values)
     with ExitStack() as stack:
         for name in ("_find_or_create_client", "_find_or_create_funding_client", "_find_or_create_mca_client"):
@@ -209,6 +213,56 @@ async def test_admin_variant_creation_preserves_full_profile_and_provisions_with
         assert created[0].intake_state["business_profile"]["industry"] == "professional_practice"
     provision.assert_awaited_once_with(db, created[0])
     ai.assert_not_awaited()
+
+
+async def _start_real_estate(payload):
+    """Run the public real-estate start against stand-ins; returns the intake it added."""
+    created = []
+    client = SimpleNamespace(id=uuid4(), email="owner@example.com")
+    bucket = SimpleNamespace(id=uuid4(), bucket_type="application", ai_context={}, files=[], requested_documents=[])
+    link = SimpleNamespace(id=uuid4())
+
+    def add(row):
+        if isinstance(row, PublicUnderwritingIntake):
+            row.id = uuid4()
+            created.append(row)
+
+    db = SimpleNamespace(add=add, flush=AsyncMock(), commit=AsyncMock())
+    request = Request({"type": "http", "headers": [], "client": ("127.0.0.1", 1234)})
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(core, "_find_or_create_funding_client", AsyncMock(return_value=client)))
+        stack.enter_context(patch.object(core, "_create_bucket_for_funding_review", AsyncMock(return_value=(bucket, link))))
+        for name in ("_latest_active_intake_by_email", "_record_resume_email", "_record_super_admin_intake_notification"):
+            stack.enter_context(patch.object(core, name, AsyncMock(return_value=None if name == "_latest_active_intake_by_email" else {"ok": True})))
+        stack.enter_context(patch.object(core, "_load_public_intake", AsyncMock(side_effect=lambda *_: created[0])))
+        stack.enter_context(patch.object(core, "_response", AsyncMock(return_value="created")))
+        stack.enter_context(patch.object(core, "_throttle_or_429", Mock()))
+        stack.enter_context(patch("app.services.onboarding_consent.record_for_start", AsyncMock()))
+        stack.enter_context(patch.object(core.profiles_service, "provision_profile_for_intake", AsyncMock()))
+        result = await funding_review.start_funding_review(payload, request, db)
+    return result, created
+
+
+@pytest.mark.asyncio
+async def test_a_public_real_estate_start_needs_no_business_answer_and_keeps_the_property():
+    # No business phone, employee count, address, industry, website or description: only the consent.
+    payload = core.FundingReviewStart(
+        full_name="Jordan Sample", email="owner@example.com", phone="2025550123", target_property_address="12 Sample Street, Tampa, FL 33602",
+        terms_accepted=True, privacy_accepted=True, sms_transactional_consent=True, application_email_consent=True,
+    )
+    result, created = await _start_real_estate(payload)
+    assert result == "created"
+    assert "business_profile" not in created[0].intake_state
+    assert created[0].intake_state["funding_review_basics"]["target_property_address"] == "12 Sample Street, Tampa, FL 33602"
+    assert created[0].asset_rows[0]["address"] == "12 Sample Street, Tampa, FL 33602"
+
+
+@pytest.mark.asyncio
+async def test_a_public_real_estate_start_still_requires_the_application_consent():
+    payload = core.FundingReviewStart(full_name="Jordan Sample", email="owner@example.com", phone="2025550123", terms_accepted=True, privacy_accepted=True)
+    with pytest.raises(HTTPException) as refused:
+        await _start_real_estate(payload)
+    assert refused.value.status_code == 422 and "Consent" in refused.value.detail
 
 
 @pytest.mark.asyncio
