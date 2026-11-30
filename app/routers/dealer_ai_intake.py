@@ -1478,6 +1478,20 @@ class ReviewProgressResponse(BaseModel):
     error: str | None = None
 
 
+class ReviewStandingResponse(BaseModel):
+    """Where a file's review stands without anyone pressing Re-run: up to
+    date, about to update by itself, updating, or left to a person and why
+    (services/auto_review.py)."""
+
+    state: str
+    message: str
+    reasons: list[str] = Field(default_factory=list)
+    starts_at: datetime | None = None
+    review_id: UUID | None = None
+    progress: dict[str, Any] | None = None
+    reviewed_at: datetime | None = None
+
+
 class DealerResumeLinkRequest(PublicIntakeAttribution):
     email: EmailStr
 
@@ -9589,17 +9603,24 @@ async def _create_queued_review(
     db: AsyncSession,
     intake: PublicUnderwritingIntake,
     *,
-    request: Request,
+    # None when nobody asked: the automatic review (services/auto_review.py).
+    request: Request | None,
     actor_name: str,
     actor_email: str | None,
     actor_role: str,
     log_event: str,
     detail: str,
     requested_by_user_id: UUID | None = None,
+    extra_context: dict[str, Any] | None = None,
 ) -> BucketAIReview:
     """Create a queued review row (committed) for a lead, picking the AI context
     by variant. The heavy pass runs separately (background) so the request
-    returns immediately and the UI can poll progress."""
+    returns immediately and the UI can poll progress.
+
+    ``extra_context`` is kept on the review row only, never on the room's own
+    AI context, so nothing about one review leaks into the next."""
+    from app.services import auto_review
+
     await mca_refinance_policy.require_automatic(db, intake.bucket, intake=intake)
     is_funding = intake.variant == FUNDING_VARIANT
     context_fn = _context_fn_for(intake)
@@ -9620,7 +9641,13 @@ async def _create_queued_review(
         bucket_id=intake.bucket_id,
         requested_by_user_id=requested_by_user_id,
         status="queued",
-        context_snapshot=review_context,
+        # The answers this review reads are the ones on the file right now, so
+        # their fingerprint is taken here; the worker adds the documents' part.
+        context_snapshot={
+            **review_context,
+            **(extra_context or {}),
+            auto_review.INPUTS_KEY: {"answers": auto_review.answers_digest(intake)},
+        },
         file_ids=[
             str(file.id)
             for file in _active_files(intake.bucket)

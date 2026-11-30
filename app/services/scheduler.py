@@ -80,6 +80,14 @@ async def job_ai_suggestion_closure() -> None:
     await run_scheduled_sweep()
 
 
+async def job_auto_review_sweep() -> None:
+    """Queue a fresh AI review for each file that changed since its last one
+    (services/auto_review.py). Queues only; the review drain runs them."""
+    from app.services.auto_review import run_scheduled_sweep
+
+    await run_scheduled_sweep()
+
+
 async def job_credit_report_imports() -> None:
     from app.services.credit_report_import import run_pending_report_imports
 
@@ -493,6 +501,21 @@ def start_scheduler() -> None:
         "interval",
         minutes=1,
         id="bucket_ai_review_drain",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+
+    # A file's review follows the file: when its documents or answers change,
+    # a new review is queued here (after the file has been quiet for a couple
+    # of minutes, within per-file and daily limits) and the drain above runs
+    # it. The first run waits two minutes so a restart never opens with it.
+    scheduler.add_job(
+        _wrap(job_auto_review_sweep),
+        "interval",
+        minutes=1,
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
+        id="auto_review_sweep",
         replace_existing=True,
         coalesce=True,
         max_instances=1,

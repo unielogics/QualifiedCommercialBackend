@@ -127,6 +127,12 @@
   ],
   [
     "admin_router",
+    "GET",
+    "/admin/ai-underwriter-leads/{intake_id}/review-standing",
+    "dealer_ai_lead_review_standing"
+  ],
+  [
+    "admin_router",
     "PATCH",
     "/admin/ai-underwriter-leads/{intake_id}/assign-partner",
     "assign_lead_partner"
@@ -394,6 +400,12 @@
     "GET",
     "/broker/ai-underwriter-leads/{intake_id}/review-progress",
     "broker_dealer_lead_review_progress"
+  ],
+  [
+    "broker_router",
+    "GET",
+    "/broker/ai-underwriter-leads/{intake_id}/review-standing",
+    "broker_dealer_lead_review_standing"
   ],
   [
     "broker_router",

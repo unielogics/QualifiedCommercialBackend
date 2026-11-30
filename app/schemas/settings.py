@@ -404,6 +404,25 @@ class CreditLinkingSettings(BaseModel):
     reuse_window_days: int = 30
 
 
+class AutoReviewSettings(BaseModel):
+    """Whether a file's AI review runs again by itself when the file changes
+    (app/services/auto_review.py), and the limits that keep that calm.
+
+    The service reads these with its own bounds too, so a hand-edited value
+    out of range falls back to the default instead of stopping the sweep.
+    """
+
+    enabled: bool = True
+    #: How long a file must be quiet before its review starts.
+    quiet_minutes: int = Field(default=2, ge=1, le=60)
+    #: The shortest time between two automatic reviews of one file.
+    min_interval_minutes: int = Field(default=10, ge=1, le=1440)
+    #: Automatic reviews of one file in a day.
+    daily_limit: int = Field(default=12, ge=1, le=96)
+    #: Automatic reviews of all files together in a day.
+    daily_total_limit: int = Field(default=100, ge=1, le=5000)
+
+
 class AppSettingsData(BaseModel):
     """Full settings blob. Each section has sensible defaults so a bare table
     row still produces usable values for the UI."""
@@ -439,6 +458,7 @@ class AppSettingsData(BaseModel):
     )
     file_updates: FileUpdatesSettings = Field(default_factory=FileUpdatesSettings)
     credit_linking: CreditLinkingSettings = Field(default_factory=CreditLinkingSettings)
+    auto_review: AutoReviewSettings = Field(default_factory=AutoReviewSettings)
 
 
 class AppSettingsRead(BaseModel):
@@ -466,6 +486,7 @@ class AppSettingsUpdate(BaseModel):
     merchant_processing: MerchantProcessingSettings | None = None
     file_updates: FileUpdatesSettings | None = None
     credit_linking: CreditLinkingSettings | None = None
+    auto_review: AutoReviewSettings | None = None
 
 
 # --- Signature image upload ---------------------------------------------

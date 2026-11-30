@@ -96,8 +96,17 @@ def test_the_review_hook_fires_once_the_row_is_completed_and_carries_only_the_ve
     assert 'if review.status == "completed":' in src
     assert src.index('review.status = "failed"') < src.index("file_events.emit(")
     (call,) = _emit_calls(src)
-    assert 'f"Review completed: {probability}" if probability else "Review completed"' in call
+    # The line is worded in one place, from the verdict alone. A review that
+    # started by itself and changes nothing stays off the timeline (title None).
+    assert "title = auto_review.completion_title(" in src and "if title is not None:" in src
+    assert "title=title" in call
     assert "body=" not in call and "result" not in call
+    from app.services import auto_review
+
+    assert auto_review.completion_title({}, None, "Good probability - book call") == (
+        "Review completed: Good probability - book call"
+    )
+    assert auto_review.completion_title({}, {"probability_status": "anything"}, "") == "Review completed"
 
 
 # ── behaviour: dealer_ai_intake ─────────────────────────────────────────────

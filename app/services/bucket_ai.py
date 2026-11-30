@@ -21,7 +21,7 @@ from xml.etree import ElementTree
 
 import boto3
 from pypdf import PdfReader, PdfWriter
-from sqlalchemy import and_, case, exists, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -3644,6 +3644,13 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
     files = [file for file in files if not provenance.is_internal_package_output(file)]
     from app.services.financial_workspace import filter_current_files
     files = await filter_current_files(db, files, include_pending_document_versions=True)
+    # The fingerprint of what this review reads, so the automatic review can
+    # tell later whether the file moved on (services/auto_review.py). The
+    # answers were fixed when the review was queued; a review that was not
+    # queued with them reads the file as it is now.
+    from app.services import auto_review
+
+    review_inputs = auto_review.started_inputs(review.context_snapshot, intake)
     extracted_zip_parent_ids = {
         file.parent_zip_file_id
         for file in files
@@ -3692,7 +3699,8 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
         # name one only while the room asks for it (owner_statements).
         "ai_context": _statement_lists(
             {key: value for key, value in (review.context_snapshot or bucket.ai_context or {}).items()
-             if key not in {"financial_calculation_review", "desk_financial_plan"}},
+             if key not in {"financial_calculation_review", "desk_financial_plan",
+                            auto_review.INPUTS_KEY, auto_review.MARK_KEY}},
             bucket,
         ),
     }
@@ -3932,7 +3940,11 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
             review.result = result
             review.status = "completed"
             review.completed_at = _now()
-            review.context_snapshot = {**(review.context_snapshot or {}), "document_versions_stale": not documents_current, "funding_request_stale": not request_current, "financial_versions_stale": not identity_current}
+            review.context_snapshot = await auto_review.finished_context(
+                db,
+                {**(review.context_snapshot or {}), "document_versions_stale": not documents_current, "funding_request_stale": not request_current, "financial_versions_stale": not identity_current},
+                review_inputs, files,
+            )
             review.progress = {"stage": "complete", "label": "Historical review: source documents, business association, financial inputs or funding request changed; run a new review", "percent": 100}
             await db.flush()
             return review
@@ -3975,6 +3987,7 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
         review.result = result
         review.status = "completed"
         review.completed_at = _now()
+        review.context_snapshot = await auto_review.finished_context(db, review.context_snapshot, review_inputs, files)
         review.progress = {
             "stage": "complete",
             "label": "Review complete",
@@ -4002,16 +4015,23 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
         from app.services import file_events
 
         probability = str((review.result or {}).get("probability_status") or "").strip()
+        # A review that started by itself tells the team only when its verdict
+        # moved (auto_review.completion_title). The file still holds the last
+        # verdict at this point: it is replaced just below.
+        title = auto_review.completion_title(
+            review.context_snapshot, getattr(intake, "result_snapshot", None), probability
+        )
         try:
-            await file_events.emit(
-                db,
-                bucket_id=bucket.id,
-                kind="review.completed",
-                visibility=file_events.VISIBILITY_TEAM,
-                title=f"Review completed: {probability}" if probability else "Review completed",
-                target_type="ai_review",
-                target_id=review.id,
-            )
+            if title is not None:
+                await file_events.emit(
+                    db,
+                    bucket_id=bucket.id,
+                    kind="review.completed",
+                    visibility=file_events.VISIBILITY_TEAM,
+                    title=title,
+                    target_type="ai_review",
+                    target_id=review.id,
+                )
         except Exception as exc:  # noqa: BLE001
             log.exception("bucket_ai: completion event failed review=%s", review.id)
             review.status = "failed"
@@ -5700,7 +5720,29 @@ async def _create_review_recommendation_actions(
     raw_items = result.get("recommended_next_document_requests")
     if not isinstance(raw_items, list):
         return []
-    from app.services import ai_suggestion_closure
+    from app.services import ai_suggestion_closure, auto_review
+
+    # A review that started by itself (auto_review) may run several times a
+    # day, and each run words its recommendations a little differently, so the
+    # title check below would let the same advice in again and again. While a
+    # review's earlier recommendations still wait for the desk, it adds none:
+    # the queue grows when a person asked for a review or has cleared the last
+    # set, never because the file was busy.
+    if auto_review.is_automatic(getattr(review, "context_snapshot", None)):
+        waiting = (
+            await db.execute(
+                select(func.count())
+                .select_from(BucketAIActionItem)
+                .where(
+                    BucketAIActionItem.bucket_id == bucket.id,
+                    BucketAIActionItem.status == "proposed",
+                    BucketAIActionItem.created_by == "ai",
+                    BucketAIActionItem.source_message_id.is_(None),
+                )
+            )
+        ).scalar()
+        if waiting:
+            return []
 
     # A review of a file that has closed (lost, denied, withdrawn, archived)
     # files its recommendations already closed: nobody is waiting on them, and

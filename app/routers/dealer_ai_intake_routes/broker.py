@@ -38,6 +38,7 @@ __all__ = [
     "broker_submit_lead_debt_schedule",
     "rerun_broker_dealer_lead_review",
     "broker_dealer_lead_review_progress",
+    "broker_dealer_lead_review_standing",
     "broker_request_lead_pfs",
     "broker_request_lead_debt_schedule"
 ]
@@ -460,6 +461,22 @@ async def broker_dealer_lead_review_progress(
         files_done=int(progress.get("files_done") or 0),
         error=review.error,
     )
+
+@core.broker_router.get("/{intake_id}/review-standing", response_model=core.ReviewStandingResponse)
+async def broker_dealer_lead_review_standing(
+    intake_id: UUID,
+    user: core.CurrentUser,
+    db: AsyncSession = Depends(core.get_db),
+) -> core.ReviewStandingResponse:
+    """The same standing the desk reads, for the partner's own file."""
+    await core._require_dealer_partner(user, db)
+    from app.services import auto_review
+
+    intake = await auto_review.load(db, intake_id)
+    # The same answer for a file that is not theirs as for one that does not exist.
+    if intake is None or intake.broker_id != user.id or intake.bucket.archived_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Dealer AI lead not found")
+    return core.ReviewStandingResponse(**(await auto_review.check(db, intake)).read())
 
 @core.broker_router.post("/{intake_id}/request-pfs", response_model=core.BucketRequestedDocumentRead)
 async def broker_request_lead_pfs(

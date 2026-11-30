@@ -68,6 +68,7 @@ __all__ = [
     "prepare_banker_submission",
     "rerun_dealer_ai_lead_review",
     "dealer_ai_lead_review_progress",
+    "dealer_ai_lead_review_standing",
     "dealer_ai_lead_chat",
     "get_dealer_ai_client_thread",
     "reply_dealer_ai_client_thread",
@@ -1905,6 +1906,23 @@ async def dealer_ai_lead_review_progress(
         files_done=int(progress.get("files_done") or 0),
         error=review.error,
     )
+
+@core.admin_router.get("/{intake_id}/review-standing", response_model=core.ReviewStandingResponse)
+async def dealer_ai_lead_review_standing(
+    intake_id: UUID,
+    user: core.CurrentUser,
+    db: AsyncSession = Depends(core.get_db),
+) -> core.ReviewStandingResponse:
+    """Where this file's review stands without anyone pressing Re-run: up to
+    date, about to update by itself, updating now, or left to a person and why.
+    Reads only; the one-minute sweep is what starts a review."""
+    core._require_super_admin(user)
+    from app.services import auto_review
+
+    intake = await auto_review.load(db, intake_id)
+    if intake is None or intake.bucket.archived_at is not None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Dealer AI lead not found")
+    return core.ReviewStandingResponse(**(await auto_review.check(db, intake)).read())
 
 @core.admin_router.post("/{intake_id}/chat", response_model=core.DealerIntakeResponse)
 async def dealer_ai_lead_chat(
