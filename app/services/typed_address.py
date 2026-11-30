@@ -16,12 +16,18 @@ The rule here is narrow on purpose. A typed number is put back only when
 
 A unit ("Apt 4B", "Suite 200", "#3") is carried the same way when the answer
 has none. Nothing is ever invented: every digit that is added was typed.
+
+What was typed reaches the resolve step three ways, first one wins: the form
+sends it (``typed``), the suggestion's id carries it (``carry_in_place_id``,
+for a client that hands back the id and nothing else, as the mobile app does),
+or the suggestion text that was picked, which already shows the number.
 """
 
 from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import quote, unquote
 
 #: "12", "12A", "100-12" (Queens), "12 1/2", then the rest of what was typed.
 _LEADING_NUMBER = re.compile(r"^\s*(\d{1,6}(?:-\d{1,5})?[A-Za-z]?(?:\s\d/\d)?)[\s,]+(\S.*)$")
@@ -108,6 +114,39 @@ def with_number(text: Any, number: str, street: Any) -> str:
     if leading_house_number(first) is None and names_same_street(first, street):
         return f"{number} {line}"
     return line
+
+
+#: Separates a provider's own id from the typed line carried behind it. Neither
+#: provider uses "~" in an id.
+_CARRIED = "~typed="
+_CARRIED_MAX = 160
+
+
+def carry_in_place_id(place_id: Any, typed: Any) -> Any:
+    """A suggestion's id with what the person typed carried inside it.
+
+    A client hands the id back when the suggestion is picked, and some hand
+    back nothing else. Carrying the typed line in the id is then the only way
+    the resolve step can know the house number or unit. Only a line that has
+    one of the two is carried; every other id is returned unchanged.
+    """
+    text = " ".join(str(typed or "").split())[:_CARRIED_MAX]
+    if not place_id or not text or _CARRIED in str(place_id):
+        return place_id
+    if leading_house_number(text) is None and typed_unit(text) is None:
+        return place_id
+    return f"{place_id}{_CARRIED}{quote(text, safe='')}"
+
+
+def recall_from_place_id(place_id: Any) -> tuple[str | None, str | None]:
+    """(the provider's own id, what was typed) from an id a client handed back."""
+    raw = str(place_id or "").strip()
+    if not raw:
+        return None, None
+    own, mark, carried = raw.partition(_CARRIED)
+    if not mark:
+        return raw, None
+    return (own or None), (unquote(carried).strip()[:_CARRIED_MAX] or None)
 
 
 def keep_typed(parts: Any, typed: Any, *, street_name: Any, has_number: bool) -> bool:

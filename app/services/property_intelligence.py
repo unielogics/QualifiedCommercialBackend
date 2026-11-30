@@ -376,8 +376,15 @@ async def address_autocomplete(
 ) -> tuple[str, list[dict[str, Any]]]:
     settings = await runtime_settings(db)
     if settings.address_provider == "geoapify":
-        return "geoapify", await geoapify_autocomplete(db, input_text, session_token)
-    return "google", await google_autocomplete(db, input_text, session_token)
+        provider, rows = "geoapify", await geoapify_autocomplete(db, input_text, session_token)
+    else:
+        provider, rows = "google", await google_autocomplete(db, input_text, session_token)
+    # A client hands a suggestion's id back when it is picked, and the mobile
+    # app hands back nothing else. What was typed rides in the id, so resolving
+    # the pick can keep the house number and unit for every client.
+    for row in rows:
+        row["place_id"] = typed_address.carry_in_place_id(row.get("place_id"), input_text)
+    return provider, rows
 
 
 async def address_resolve(
@@ -393,7 +400,10 @@ async def address_resolve(
     ``typed`` is what the person had typed when they picked. A provider that
     knows the street and not the building answers with the street alone; the
     house number and unit they typed are kept (services/typed_address.py).
+    A client that sends the id alone is covered too: the id carries the line.
     """
+    place_id, carried = typed_address.recall_from_place_id(place_id)
+    typed = typed or carried
     settings = await runtime_settings(db)
     provider = "geoapify" if (place_id or "").startswith("geoapify:") else settings.address_provider
     if provider == "geoapify":

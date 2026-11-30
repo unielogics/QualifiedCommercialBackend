@@ -11,7 +11,9 @@ and that answer replaced what was typed. These tests pin the repair
 * an answer that has its own house number, or is a named place, is left as it is;
 * a number is only kept for the street that was typed, and a ZIP typed first
   is not a house number;
-* a typed unit ("Apt 4B") is kept the same way.
+* a typed unit ("Apt 4B") is kept the same way;
+* a client that picks a suggestion by its id alone (the mobile app) keeps the
+  number too, because the id carries what was typed.
 
 Every address here is made up.
 """
@@ -315,6 +317,87 @@ async def test_an_address_typed_in_full_and_looked_up_as_text_keeps_its_number()
             None, place_id=None, address="12 Sample Street, Tampa FL", session_token=None
         )
     assert parts.street == "12 Sample Street"
+
+
+# ── a client that hands back the suggestion id and nothing else ─────────────
+
+
+def test_a_typed_line_with_a_number_or_a_unit_rides_in_the_suggestion_id() -> None:
+    carried = typed.carry_in_place_id("geoapify:street-1", "  12 Sample   Street, Apt #4B ")
+    assert carried.startswith("geoapify:street-1~typed=")
+    assert " " not in carried and "#" not in carried and "," not in carried
+    assert typed.recall_from_place_id(carried) == ("geoapify:street-1", "12 Sample Street, Apt #4B")
+    # A unit alone is worth carrying: the building may be known and the unit not.
+    assert typed.recall_from_place_id(typed.carry_in_place_id("place-9", "Sample Street Suite 200"))[1] == "Sample Street Suite 200"
+
+
+def test_an_id_is_left_alone_when_there_is_nothing_to_carry() -> None:
+    assert typed.carry_in_place_id("geoapify:street-1", "Sample Street") == "geoapify:street-1"
+    assert typed.carry_in_place_id("geoapify:street-1", "") == "geoapify:street-1"
+    assert typed.carry_in_place_id("geoapify:street-1", None) == "geoapify:street-1"
+    assert typed.carry_in_place_id("", "12 Sample Street") == ""
+    assert typed.carry_in_place_id(None, "12 Sample Street") is None
+    # Never carried twice.
+    once = typed.carry_in_place_id("geoapify:street-1", "12 Sample Street")
+    assert typed.carry_in_place_id(once, "14 Sample Street") == once
+
+
+def test_an_id_that_carries_nothing_is_read_as_it_is() -> None:
+    assert typed.recall_from_place_id("geoapify:street-1") == ("geoapify:street-1", None)
+    assert typed.recall_from_place_id("  ") == (None, None)
+    assert typed.recall_from_place_id(None) == (None, None)
+    assert typed.recall_from_place_id("geoapify:street-1~typed=") == ("geoapify:street-1", None)
+
+
+def test_a_long_typed_line_is_carried_up_to_a_limit() -> None:
+    carried = typed.carry_in_place_id("geoapify:street-1", "12 Sample Street " + "x" * 400)
+    own, line = typed.recall_from_place_id(carried)
+    assert own == "geoapify:street-1"
+    assert line is not None and line.startswith("12 Sample Street") and len(line) <= 160
+
+
+async def test_a_pick_sent_by_its_id_alone_keeps_the_typed_number_and_unit() -> None:
+    # The mobile app's shape: the list is asked for, then the pick is resolved by id with no text.
+    details = {"features": [{"properties": {**STREET, "feature_type": "details"}, "geometry": {"coordinates": [-82.45, 27.95]}}]}
+    client, patches = _provider({
+        lookup.GEOAPIFY_AUTOCOMPLETE: {"results": [STREET, BUILDING]},
+        lookup.GEOAPIFY_PLACE_DETAILS: details,
+    })
+    with patches[0], patches[1]:
+        provider, rows = await lookup.address_autocomplete(None, "12 Sample Street Apt 4B", None)
+        picked = rows[0]["place_id"]
+        _provider_name, parts, _place = await lookup.address_resolve(None, place_id=picked, address=None, session_token=None)
+
+    assert provider == "geoapify"
+    assert picked.startswith("geoapify:street-1~typed=")
+    assert rows[1]["place_id"].startswith("geoapify:building-12~typed=")
+    assert parts.street == "12 Sample Street"
+    assert parts.line2 == "Apt 4B"
+    assert parts.full == "12 Sample Street Apt 4B, Tampa, FL 33602, United States of America"
+    # The provider is asked for its own id, never for ours.
+    assert client.asked[1] == (lookup.GEOAPIFY_PLACE_DETAILS, {**client.asked[1][1], "id": "street-1"})
+    assert all("typed" not in str(value) for value in client.asked[1][1].values())
+
+
+async def test_a_suggestion_for_a_line_with_no_number_keeps_the_providers_id() -> None:
+    _client, patches = _provider({lookup.GEOAPIFY_AUTOCOMPLETE: {"results": [STREET]}})
+    with patches[0], patches[1]:
+        _provider_name, rows = await lookup.address_autocomplete(None, "Sample Street", None)
+    assert rows[0]["place_id"] == "geoapify:street-1"
+
+
+async def test_what_the_form_sends_wins_over_what_the_id_carries() -> None:
+    details = {"features": [{"properties": {**STREET, "feature_type": "details"}, "geometry": {"coordinates": [-82.45, 27.95]}}]}
+    _client, patches = _provider({lookup.GEOAPIFY_PLACE_DETAILS: details})
+    with patches[0], patches[1]:
+        _provider_name, parts, _place = await lookup.address_resolve(
+            None,
+            place_id=typed.carry_in_place_id("geoapify:street-1", "12 Sample Street"),
+            address=None,
+            session_token=None,
+            typed="14 Sample Street",
+        )
+    assert parts.street == "14 Sample Street"
 
 
 def test_the_resolve_request_carries_what_was_typed() -> None:
