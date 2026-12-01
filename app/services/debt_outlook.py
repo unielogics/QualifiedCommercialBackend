@@ -97,6 +97,7 @@ def _apply(snapshot: DebtPaydownSnapshot, reading: dict[str, Any], *, today: dat
     snapshot.ready_since = (snapshot.ready_since if was_ready else today) if reading["status"] == debt_paydown.READY else None
     snapshot.computed_on = today
     snapshot.computed_at = now
+    snapshot.rules_version = debt_paydown.RULES_VERSION
     snapshot.debts = reading["debts"]
     snapshot.tracked = reading["tracked"]
     snapshot.as_of_earliest = date.fromisoformat(reading["as_of_earliest"]) if reading["as_of_earliest"] else None
@@ -153,22 +154,25 @@ async def is_due(db: AsyncSession, *, now: datetime | None = None) -> bool:
     return (now or datetime.now(UTC)) - latest >= RUN_EVERY
 
 
-async def has_reading(db: AsyncSession) -> bool:
-    return (await db.execute(select(DebtPaydownSnapshot.profile_id).limit(1))).first() is not None
+async def has_current_reading(db: AsyncSession) -> bool:
+    """Whether readings exist and all of them were made under today's rules."""
+    versions = set((await db.execute(select(DebtPaydownSnapshot.rules_version).distinct())).scalars())
+    return bool(versions) and versions == {debt_paydown.RULES_VERSION}
 
 
 async def run_scheduled_sweep(*, force: bool = False, first_only: bool = False) -> dict[str, int] | None:
     """The scheduler's nightly knock: does the work once a week, nothing otherwise.
 
     ``first_only`` is the knock made shortly after the process starts. It works
-    only while there has never been a reading, so the desk's list is not empty
-    until the first night; after that a restart in the working day does nothing.
+    only while there has never been a reading, or while the readings on file
+    were made under older rules (a threshold or a wording changed with this
+    release). Otherwise a restart in the working day does nothing.
     """
     from app.db import SessionLocal
 
     async with SessionLocal() as db:
         try:
-            if first_only and await has_reading(db):
+            if first_only and await has_current_reading(db):
                 await db.rollback()
                 return None
             if not force and not first_only and not await is_due(db):

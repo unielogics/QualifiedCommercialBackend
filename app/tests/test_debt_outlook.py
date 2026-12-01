@@ -410,6 +410,36 @@ async def test_the_knock_after_start_only_takes_the_first_reading(db, monkeypatc
     assert (await debt_outlook.run_scheduled_sweep(force=True))["files"] == 1
 
 
+async def test_readings_made_under_older_rules_are_taken_again_after_start(db, monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import app.db
+
+    @asynccontextmanager
+    async def session():
+        yield db
+
+    monkeypatch.setattr(app.db, "SessionLocal", session)
+    _intake, profile = await _file(db)
+    await _debt(db, profile)
+    await debt_outlook.sweep(db, today=TODAY, now=NOW)
+    reading = (await db.execute(select(DebtPaydownSnapshot))).scalar_one()
+    assert reading.rules_version == debt_paydown.RULES_VERSION
+    assert await debt_outlook.has_current_reading(db) is True
+    # A release changed a threshold or a wording: the reading on file is from the rules before it.
+    reading.rules_version = debt_paydown.RULES_VERSION - 1
+    reading.signals = [{"key": "advance_halfway", "label": "An older wording"}]
+    await db.flush()
+    assert await debt_outlook.has_current_reading(db) is False
+    again = await debt_outlook.run_scheduled_sweep(first_only=True)
+    assert again is not None and again["files"] == 1
+    await db.refresh(reading)
+    assert reading.rules_version == debt_paydown.RULES_VERSION
+    assert reading.signals[0]["label"] != "An older wording"
+    assert reading.ready_since == TODAY  # it has stood out since the first reading, not since the release
+    assert await debt_outlook.run_scheduled_sweep(first_only=True) is None
+
+
 def test_the_nightly_job_is_registered_once_and_in_the_small_hours():
     import inspect
 

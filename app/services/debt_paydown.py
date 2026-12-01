@@ -43,6 +43,11 @@ from typing import Any
 
 from app.services import debt_types
 
+#: Raise this whenever the thresholds or the wording of a signal change. A reading
+#: stores the version it was made under, and readings made under an older one are
+#: taken again shortly after the next start instead of waiting for the weekly run.
+RULES_VERSION = 2
+
 #: An advance this far repaid is one most funders will refinance or renew.
 ADVANCE_READY_PAID_PCT = 50.0
 #: All the file's balances together, down by this share since they were stated.
@@ -316,6 +321,10 @@ def project(row: Mapping[str, Any], *, today: date) -> dict[str, Any]:
         "paid_since_pct": None,
         "paid_pct": None,
         "paid_pct_basis": None,
+        # True when the row's own origination facts contradict the share repaid: the
+        # balance is well below what the payments since origination explain, so the
+        # amount or the date behind the share is in doubt. The share is still shown.
+        "paid_pct_doubtful": False,
         "payoff_on": None,
         "months_left": None,
         "paid_off": False,
@@ -361,6 +370,9 @@ def project(row: Mapping[str, Any], *, today: date) -> dict[str, Any]:
     )
     out["paid_pct"], out["paid_pct_basis"] = _paid_share(kind, original, factor, balance)
     out["origination"] = _origination(row, kind, payment, frequency, stated, as_of)
+    out["paid_pct_doubtful"] = bool(
+        kind == ADVANCE and out["paid_pct"] is not None and (out["origination"] or {}).get("reading") == "ahead"
+    )
 
     if out["status"] == ESTIMATED and balance > 0:
         _left, more = _run(balance, payment, _MAX_PAYMENTS, per_period_rate=per_period)
@@ -453,9 +465,14 @@ def outlook(rows: Iterable[Mapping[str, Any]], *, today: date) -> dict[str, Any]
             signals.append(_signal("paid_off", row, f"{lender} should be paid off by now{freed}", monthly=monthly))
             continue
         share = today_row["paid_pct"]
-        if today_row["kind"] == ADVANCE and share is not None and share >= ADVANCE_READY_PAID_PCT:
-            of = "the payback" if today_row["paid_pct_basis"] == "payback" else "the amount funded"
-            signals.append(_signal("advance_halfway", row, f"{lender} is about {share:.0f}% of {of} repaid", paid_pct=share))
+        # A share the row's own origination facts contradict is not raised: a file is not
+        # put in front of the desk on a figure the schedule itself puts in doubt.
+        if today_row["kind"] == ADVANCE and share is not None and share >= ADVANCE_READY_PAID_PCT and not today_row["paid_pct_doubtful"]:
+            # Of the payback when the factor is known. Without one the share is of the
+            # amount funded, which understates it, so the sentence says so.
+            basis = today_row["paid_pct_basis"]
+            of = "" if basis == "payback" else " (of the amount funded)"
+            signals.append(_signal("advance_halfway", row, f"{lender} is about {share:.0f}% repaid{of}", paid_pct=share, basis=basis))
         finish = _day(today_row["payoff_on"])
         if finish is not None and (finish - today).days <= PAYOFF_SOON_DAYS:
             signals.append(_signal("payoff_soon", row, f"{lender} finishes around {_words_for(finish)}", payoff_on=finish.isoformat()))

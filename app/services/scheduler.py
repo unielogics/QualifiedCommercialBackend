@@ -98,7 +98,8 @@ async def job_debt_paydown_sweep() -> None:
 
 
 async def job_debt_paydown_first_reading() -> None:
-    """Shortly after start: take the first reading if there has never been one."""
+    """Shortly after start: take a reading if there has never been one, or if the
+    readings on file were made under older rules."""
     from app.services.debt_outlook import run_scheduled_sweep
 
     await run_scheduled_sweep(first_only=True)

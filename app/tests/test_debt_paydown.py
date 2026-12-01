@@ -238,6 +238,21 @@ def test_a_balance_well_below_what_the_payments_would_leave_is_called_out_too():
     assert "Extra may have been paid" in today["note"]
 
 
+def test_a_share_repaid_that_the_origination_facts_contradict_is_not_a_signal():
+    # Funded a month before it was stated, yet already most of the way down: the amount or the date is off.
+    doubtful = _advance(originated_on=date(2026, 8, 3), balance=30_000)
+    today = paydown.project(doubtful, today=TODAY)
+    assert today["origination"]["reading"] == "ahead"
+    assert today["paid_pct"] > 50 and today["paid_pct_doubtful"] is True
+    result = paydown.outlook([doubtful, _loan()], today=TODAY)
+    assert "advance_halfway" not in {signal["key"] for signal in result["signals"]}
+    # The same advance with facts that agree is raised.
+    made = paydown.payments_between(date(2026, 3, 2), date(2026, 9, 1), "daily")
+    sound = _advance(originated_on=date(2026, 3, 2), balance=140_000 - made * 500)
+    assert paydown.project(sound, today=TODAY)["paid_pct_doubtful"] is False
+    assert "advance_halfway" in {signal["key"] for signal in paydown.outlook([sound], today=TODAY)["signals"]}
+
+
 def test_an_advance_with_no_factor_has_no_origination_reading():
     assert paydown.project(_advance(originated_on=date(2026, 3, 2), factor_rate=None), today=TODAY)["origination"] is None
 
@@ -250,6 +265,14 @@ def test_an_advance_past_halfway_makes_the_file_ready():
     assert result["status"] == paydown.READY
     assert [signal["key"] for signal in result["signals"]][0] == "advance_halfway"
     assert "Sample Funding" in result["headline"]
+
+
+def test_an_advance_measured_against_the_amount_funded_says_so():
+    known = paydown.outlook([_advance()], today=TODAY)["signals"][0]
+    assert known["label"].startswith("Sample Funding is about ") and known["label"].endswith("% repaid")
+    assert known["basis"] == "payback"
+    unknown = paydown.outlook([_advance(factor_rate=None)], today=TODAY)["signals"][0]
+    assert unknown["label"].endswith("% repaid (of the amount funded)") and unknown["basis"] == "original"
 
 
 def test_a_debt_that_should_be_gone_frees_its_payment():
@@ -303,7 +326,7 @@ def test_the_headline_is_whole_sentences_with_what_matters_most_first():
     result = paydown.outlook([_advance(), gone], today=TODAY)
     first, second, third = result["headline"].rstrip(".").split(". ")
     assert first == "Example Capital should be paid off by now: $10,500 a month of payments should have stopped"
-    assert second.startswith("Sample Funding is about ") and second.endswith("% of the payback repaid")
+    assert second.startswith("Sample Funding is about ") and second.endswith("% repaid")
     assert third.startswith("Balances are down about ")
     many = [_advance(id=f"a{index}", lender=f"Sample Funder {index}") for index in range(5)]
     assert paydown.outlook(many, today=TODAY)["headline"].endswith(". 3 more stand out on the file.")

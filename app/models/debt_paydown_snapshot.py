@@ -33,6 +33,8 @@ class DebtPaydownSnapshot(Base):
     status: Mapped[str] = mapped_column(String(12), nullable=False)
     #: The first day of the current unbroken run of `ready`; null otherwise.
     ready_since: Mapped[date | None] = mapped_column(Date)
+    #: The rules the reading was made under (`debt_paydown.RULES_VERSION`, 0291).
+    rules_version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     #: The day the estimate is for.
     computed_on: Mapped[date] = mapped_column(Date, nullable=False)
     computed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
