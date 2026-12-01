@@ -100,25 +100,52 @@ async def referral(payload: ReferralCreate, db: AsyncSession = Depends(get_db)):
     return await save_contact_referral(payload, db)
 
 
-async def save_contact_referral(payload: ReferralCreate, db: AsyncSession):
+async def save_contact_referral(payload: ReferralCreate, db: AsyncSession, *, merchant_context: dict | None = None):
     """Save contact-only intake; this never authorizes hosted financial intake."""
     existing = (await db.execute(select(ARFReferral).where(ARFReferral.idempotency_key == str(payload.idempotency_key)).with_for_update())).scalar_one_or_none()
     if existing:
         if existing.email.casefold() != str(payload.email).casefold():
             raise HTTPException(409, "Start a new contact request for another recipient")
         return {"status": "received", "message": "Your financing review request is already with our team."}
-    client = Client(name=payload.full_name.strip(), email=str(payload.email), phone=payload.phone, referral_source="arf_external")
-    bucket = Bucket(name=(payload.business_name or payload.full_name).strip(), client_name=payload.full_name.strip(), bucket_type="business_capital_referral", status="collecting_documents", purpose="Business financing review request")
+    category = "merchant_processing" if merchant_context else "arf_external"
+    program_key = category if merchant_context else payload.program_key
+    client = Client(name=payload.full_name.strip(), email=str(payload.email), phone=payload.phone, referral_source=category)
+    bucket = Bucket(
+        name=(payload.business_name or payload.full_name).strip(), client_name=payload.full_name.strip(),
+        bucket_type="business_capital_referral", status="collecting_documents",
+        purpose="Merchant processing fee review" if merchant_context else "Business financing review request",
+    )
     db.add_all([client, bucket])
     await db.flush()
-    profile = ApplicationProfile(client_id=client.id, primary_bucket_id=bucket.id, vertical="main_street", funding_category="arf_external", industry=payload.industry_key, is_draft=True)
+    profile = ApplicationProfile(
+        client_id=client.id, primary_bucket_id=bucket.id, vertical="main_street", funding_category=category,
+        industry=((merchant_context.get("label") or "")[:80] or None) if merchant_context else payload.industry_key,
+        naics_code=merchant_context.get("naics") if merchant_context else None,
+        is_draft=True,
+    )
     db.add(profile)
     await db.flush()
-    db.add(ARFReferral(idempotency_key=str(payload.idempotency_key), profile_id=profile.id, full_name=payload.full_name.strip(), email=str(payload.email), phone=payload.phone, business_name=payload.business_name, program_key=payload.program_key, industry_key=payload.industry_key, attribution={key: value for key, value in {"source": payload.source, "campaign": payload.campaign, "partner": payload.partner}.items() if value}, consent_version="arf-contact-referral-v1", consented_at=datetime.now(UTC)))
-    db.add(Activity(actor_label="public_referral", kind="arf.referral_captured", summary="ARF financing review contact request received", payload={"profile_id": str(profile.id), "channel": arf_channel.CHANNEL_KEY, "program_key": payload.program_key}))
+    attribution = {key: value for key, value in {
+        "source": payload.source, "campaign": payload.campaign, "partner": payload.partner,
+        "processing_activity": merchant_context,
+    }.items() if value}
+    db.add(ARFReferral(
+        idempotency_key=str(payload.idempotency_key), profile_id=profile.id, full_name=payload.full_name.strip(),
+        email=str(payload.email), phone=payload.phone, business_name=payload.business_name, program_key=program_key,
+        industry_key=merchant_context.get("id") if merchant_context else payload.industry_key,
+        attribution=attribution, consented_at=datetime.now(UTC),
+        consent_version="processing-fee-review-v1" if merchant_context else "arf-contact-referral-v1",
+    ))
+    db.add(Activity(
+        actor_label="public_referral",
+        kind="merchant_processing.fee_review" if merchant_context else "arf.referral_captured",
+        summary="Merchant processing fee review requested" if merchant_context else "ARF financing review contact request received",
+        payload={"profile_id": str(profile.id), "channel": category if merchant_context else arf_channel.CHANNEL_KEY,
+                 "program_key": program_key},
+    ))
     try:
         await email_marketing.enroll(db, email=payload.email, consent=payload.email_marketing_consent,
-                                     source="business_capital_referral", program=payload.program_key,
+                                     source="business_capital_referral", program=program_key,
                                      outcome="inquiry_received", client_id=client.id, locale=payload.locale)
         await db.commit()
     except IntegrityError:

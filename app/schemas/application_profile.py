@@ -139,6 +139,7 @@ class ProgramFitCandidate(BaseModel):
     priority: int = 0
     preference_score: int = 0
     preference_reasons: list[str] = Field(default_factory=list)
+    industry_intelligence: dict | None = None
     reasons: list[str] = Field(default_factory=list)
     scope_status: Literal["matched", "unknown", "outside_scope"] = "unknown"
     rule_state: Literal["pass", "fail", "unknown", "unavailable"] = "unavailable"

@@ -746,6 +746,9 @@ async def update_loan(
     before_stage = loan.stage
 
     changes = payload.model_dump(exclude_none=True)
+    from app.services.coverage_closing import guard_linked_funding_stage
+
+    await guard_linked_funding_stage(db, loan, changes.get("stage"))
     for k, v in changes.items():
         setattr(loan, k, v)
 
@@ -964,6 +967,9 @@ async def transition_stage(
     if loan is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Loan not found")
     old = loan.stage
+    from app.services.coverage_closing import guard_linked_funding_stage
+
+    await guard_linked_funding_stage(db, loan, payload.new_stage)
     loan.stage = payload.new_stage
     db.add(
         Activity(

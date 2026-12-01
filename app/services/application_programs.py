@@ -48,6 +48,7 @@ from app.models.funding_program import (
 from app.models.loan import Loan
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
+from app.models.working_capital_review import WorkingCapitalReview
 from app.schemas.application_profile import (
     ApplicationEvidenceOptionRead,
     ApplicationEvidenceSummary,
@@ -75,6 +76,7 @@ from app.services import (
     requirement_lifecycle,
 )
 from app.services import funding_programs as program_catalog
+from app.services import working_capital_program as quidity_catalog
 from app.services.activity_log import log_activity
 from app.services.bucket_evidence import (
     analysis_classifications,
@@ -193,6 +195,80 @@ FINANCIAL_FIT_FIELDS = frozenset({
     "liquid_assets", "business_age_years", "nsf_or_overdraft_count",
 })
 
+QUIDITY_EXTRA_FACTS = frozenset({
+    "monthly_revenue", "average_daily_balance", "sic_code", "guarantor_ownership_pct",
+    "guarantor_count", "competitor_payoff_positions", "net_proceeds_pct", "average_monthly_nsfs",
+    "negative_days", "business_activity_flags",
+})
+
+
+def _apply_quidity_program_facts(context: dict, bank_review: WorkingCapitalReview | None = None) -> None:
+    sources = context["fact_sources"]
+    facts = {}
+    conflicts = []
+    verification = (getattr(bank_review, "verification", None) or {}).get("facts") or {}
+    for key in sorted(quidity_catalog.FINANCIAL_FIELDS | QUIDITY_EXTRA_FACTS | {"naics_code"}):
+        original = "business_age_years" if key == "years_in_business" else key
+        source = sources.get(original, {})
+        if source.get("verification_status") == "verified":
+            facts[key] = context.get(original)
+        if key == "naics_code" and context.get("naics_code_valid"):
+            facts[key] = context.get("naics_code")
+        if key in verification and verification[key] is not None:
+            reviewed = verification[key]
+            if key == "business_activity_flags":
+                reviewed = tuple(sorted(reviewed))
+            reference = {"kind": "quidity_underwriter_review", "id": str(bank_review.id)}
+            if source.get("verification_status") == "conflicting" or (facts.get(key) is not None and facts[key] != reviewed):
+                facts.pop(key, None)
+                source = {"verification_status": "conflicting", "source_refs": [*source.get("source_refs", []), reference]}
+            else:
+                facts[key] = reviewed
+                source = {"verification_status": "verified", "source_refs": [*source.get("source_refs", []), reference]}
+        if source.get("verification_status") == "conflicting":
+            conflicts.append(f"Reconcile conflicting evidence for {key.replace('_', ' ')}.")
+        if key in quidity_catalog.FINANCIAL_FIELDS:
+            context[f"quidity_{key}"] = facts.get(key)
+            sources[f"quidity_{key}"] = source
+    facts["industry_review_verified"] = verification.get("industry_review_verified") is True and not conflicts
+    context["quidity_naics_code"] = facts.get("naics_code")
+    declared = getattr(bank_review, "applicant_data", None) or {}
+    declared_fields = [key for key in ("sic_code", "naics_code", "business_activity_flags")
+                       if key not in facts and declared.get(key)]
+    context["quidity_verified_facts"] = facts
+    context["quidity_declared_classification"] = {key: declared[key] for key in declared_fields}
+    context["quidity_conflicts"] = conflicts
+
+
+def _apply_quidity_version(context: dict, playbook) -> bool:
+    from app.services.quidity_working_capital import (
+        industry_intelligence,
+        industry_structure_screen,
+        private_metadata,
+    )
+
+    metadata = private_metadata(playbook.rules) if playbook else None
+    if metadata is None:
+        return False
+    facts = context.get("quidity_verified_facts", {})
+    declared = context.get("quidity_declared_classification", {})
+    declared_fields = sorted(declared)
+    conflicts = context.get("quidity_conflicts", [])
+    result = industry_structure_screen(facts, metadata)
+    intelligence = industry_intelligence({**declared, **facts}, metadata)
+    context["quidity_industry_intelligence"] = {**intelligence, "applicant_declared_fields": declared_fields}
+    structure_reasons = result["reasons"] if result["screen"] != "potential_fit" else []
+    context["quidity_screen_reasons"] = [*conflicts, *structure_reasons]
+    decision = {"potential_fit": True, "outside_guidelines": False, "review": None}[result["screen"]]
+    if conflicts and decision is True:
+        decision = None
+    context["quidity_working_capital_fit"] = decision
+    context["fact_sources"]["quidity_working_capital_fit"] = {
+        "verification_status": "unknown" if decision is None else "verified",
+        "source_refs": [{"kind": "quidity_working_capital_screen", "criteria_version": playbook.version}],
+    }
+    return True
+
 
 def _fit_fact_sources(context: dict, facts: list, files: list, analyses: dict, associations: dict | None = None) -> dict:
     """Require explicit staff-reviewed, current source facts for monetary fit.
@@ -203,8 +279,9 @@ def _fit_fact_sources(context: dict, facts: list, files: list, analyses: dict, a
     """
     inventory = {file.id: file for file in files}
     from app.services.document_associations import source_excluded
+    accepted_keys = FINANCIAL_FIT_FIELDS | QUIDITY_EXTRA_FACTS
     output = {key: {"verification_status": "provisional" if context.get(key) is not None else "unknown",
-                    "source_refs": []} for key in FINANCIAL_FIT_FIELDS}
+                    "source_refs": []} for key in accepted_keys}
     aliases = {"gross_revenue": "revenue", "annual_revenue": "annual_revenue",
                "estimated_credit_score": "credit_score", "nsf_count": "nsf_or_overdraft_count"}
     grouped: dict[str, list] = defaultdict(list)
@@ -214,7 +291,7 @@ def _fit_fact_sources(context: dict, facts: list, files: list, analyses: dict, a
             # Only the current source-bound reconciliation below can establish
             # this fact. A standalone accepted scalar lacks its period/basis.
             continue
-        if key not in FINANCIAL_FIT_FIELDS or fact.status != "accepted" or not fact.reviewed_by_user_id:
+        if key not in accepted_keys or fact.status != "accepted" or not fact.reviewed_by_user_id:
             continue
         source_file_id = getattr(fact, "source_file_id", None)
         analysis_id = getattr(fact, "source_analysis_id", None)
@@ -232,7 +309,13 @@ def _fit_fact_sources(context: dict, facts: list, files: list, analyses: dict, a
         elif analysis_id is not None or getattr(fact, "extraction_method", "document_ai") == "document_ai":
             continue
         raw = fact.value.get("value") if isinstance(fact.value, dict) else fact.value
-        value = _float(raw if raw is not None else fact.normalized_value)
+        raw = raw if raw is not None else fact.normalized_value
+        if key == "sic_code":
+            value = str(raw).strip() if re.fullmatch(r"[0-9]{4}", str(raw).strip()) else None
+        elif key == "business_activity_flags":
+            value = tuple(sorted(set(raw))) if isinstance(raw, list) and all(isinstance(flag, str) for flag in raw) else None
+        else:
+            value = _float(raw)
         if value is not None:
             grouped[key].append((value, fact))
     for key, rows in grouped.items():
@@ -700,6 +783,20 @@ async def profile_fit_context(db: AsyncSession, profile: ApplicationProfile) -> 
         ApplicationExtractedFact.status == "accepted",
     ))).scalars().all())
     context["fact_sources"] = _fit_fact_sources(context, reviewed_facts, files, latest_analyses, associations)
+    # A staff member can start a review from an existing file without changing
+    # the file's original funding category. The foreign key is the association.
+    quidity_review = (await db.execute(
+        select(WorkingCapitalReview).where(WorkingCapitalReview.profile_id == profile.id)
+    )).scalar_one_or_none()
+    _apply_quidity_program_facts(context, quidity_review)
+    quidity_naics = context["quidity_naics_code"]
+    if quidity_naics and quidity_naics != context.get("naics_code"):
+        context["quidity_naics_valid"] = (await db.execute(select(ApplicationTaxonomyEntry.id).where(
+            ApplicationTaxonomyEntry.level == 6, ApplicationTaxonomyEntry.code == quidity_naics,
+            ApplicationTaxonomyEntry.status.in_(["official", "approved"]),
+        ).limit(1))).scalar_one_or_none() is not None
+    else:
+        context["quidity_naics_valid"] = bool(quidity_naics and context.get("naics_code_valid"))
     for field in ("mca_funding_active_count", "mca_funding_has_modified_mca",
                   "mca_funding_prior_year_ordinary_income", "mca_funding_last_six_months_complete"):
         context["fact_sources"][field] = {
@@ -1186,7 +1283,7 @@ async def published_candidates(
                 }
             )
     fact_sources = context.get("fact_sources") or {}
-    evaluation_context = evaluation_values(context, fact_sources)
+    file_values = evaluation_values(context, fact_sources)
     intent_outside_lending = context.get("intent_kind") in {"non_lending", "route_out"}
 
     catalog = await program_catalog.catalog_rows(db)
@@ -1197,8 +1294,17 @@ async def published_candidates(
 
     candidates: list[ProgramFitCandidate] = []
     for item in catalog:
-        scope_state, scope_reasons = _catalog_scope_match(scopes.get(item.id, []), evaluation_context)
+        evaluation_context = file_values
         playbook = latest.get(item.id)
+        if item.program_key == quidity_catalog.PROGRAM_KEY:
+            if playbook is not None and not _apply_quidity_version(context, playbook):
+                playbook = None
+            evaluation_context = {
+                **file_values, "naics_code": context.get("quidity_naics_code"),
+                "naics_code_valid": context.get("quidity_naics_valid", False),
+                "quidity_working_capital_fit": context.get("quidity_working_capital_fit"),
+            }
+        scope_state, scope_reasons = _catalog_scope_match(scopes.get(item.id, []), evaluation_context)
         if playbook is None:
             candidates.append(
                 ProgramFitCandidate(
@@ -1338,6 +1444,8 @@ async def published_candidates(
             recommendation_status = "not_eligible"
             reasons = result.reasons
             eligible = False
+        if item.program_key == quidity_catalog.PROGRAM_KEY and has_fit_rule and rules_valid:
+            reasons = [*context.get("quidity_screen_reasons", []), *reasons]
         preference_score, preference_reasons = (
             evaluate_recommendation_preferences(playbook.rules, evaluation_context)
             if eligible else (0, [])
@@ -1360,6 +1468,7 @@ async def published_candidates(
                 priority=priority,
                 preference_score=preference_score,
                 preference_reasons=preference_reasons,
+                industry_intelligence=context.get("quidity_industry_intelligence") if item.program_key == quidity_catalog.PROGRAM_KEY else None,
                 reasons=list(dict.fromkeys([*reasons, *estimate_notes(fact_sources, _rule_fields((playbook.rules or {}).get("fit")))])),
                 scope_status="matched" if scope_state is True else "unknown" if scope_state is None else "outside_scope",
                 rule_state=rule_state,
@@ -1381,7 +1490,7 @@ async def published_candidates(
                 ])),
                 # A person looks at any verdict that rests on a fact nobody reviewed:
                 # an estimate, a snapshot figure, the intake's own declaration.
-                requires_review=bool(mca_blocked) or any(
+                requires_review=item.program_key == quidity_catalog.PROGRAM_KEY or bool(mca_blocked) or any(
                     _context_field(context, field) is not None
                     and (field in FINANCIAL_FIT_FIELDS and (fact_sources.get(field) or {}).get("verification_status") != "verified")
                     for field in [*missing_fields, *(missing_scope_fields if scope_state is None else []),

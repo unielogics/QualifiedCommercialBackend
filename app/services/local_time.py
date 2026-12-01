@@ -58,7 +58,9 @@ def local_stamp(value: datetime, tz: ZoneInfo | None = None, *, fmt: str = "%b %
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
     local = value.astimezone(tz)
-    text = local.strftime(fmt)
+    # The unpadded day and hour modifiers used on client-facing deadlines
+    # are not implemented by the Windows strftime runtime.
+    text = local.strftime(fmt.replace("%-d", str(local.day)).replace("%-I", str(local.hour % 12 or 12)))
     return f"{text} {zone_label(tz, value)}" if label else text
 
 

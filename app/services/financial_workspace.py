@@ -140,7 +140,7 @@ def validate_body(kind: str, raw: dict) -> dict:
         for row in body.get("debts") or []:
             if "debt_type" in row:
                 row["debt_type"] = financial_statements.normalize_debt_type(row["debt_type"])
-            if row.get("status", "active") not in {"active", "dismissed", "duplicate"}:
+            if row.get("status", "active") not in {"active", "dismissed", "duplicate", "paid_off"}:
                 raise HTTPException(422, "Invalid debt row status")
             if row.get("duplicate_of_id") and _uuid(row["duplicate_of_id"]) is None:
                 raise HTTPException(422, "Invalid duplicate row")
@@ -632,7 +632,7 @@ def _check_revision(draft: FinancialFormDraft, expected_revision: int) -> None:
         raise HTTPException(409, {"code": "financial_draft_conflict", "current_revision": draft.revision, "message": "This draft changed. Reload before saving."})
 
 
-async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, body: dict) -> None:
+async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, body: dict, *, payoff_ids=frozenset()) -> None:
     from app.dealer_os.models import DealerDebt, DealerDocument
 
     rows = body.get("debts") or []
@@ -641,6 +641,13 @@ async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, bod
     if any(row.profile_id != profile.id for row in existing):
         raise HTTPException(404, "Debt row not found")
     by_id = {str(row["id"]): row for row in rows}
+    recorded_payoffs = {row.id for row in existing if getattr(row, "status", None) == "paid_off"}
+    for row in rows:
+        row_id = _uuid(row["id"])
+        if row.get("status") == "paid_off" and row_id not in recorded_payoffs | payoff_ids:
+            raise HTTPException(409, "Record a confirmed payoff through the loan closing.")
+        if row_id in recorded_payoffs and row.get("status") != "paid_off":
+            raise HTTPException(409, "An obligation paid at closing cannot be reopened by restoring a schedule.")
     file_ids = set()
     selected_payoff_ids = set()
     document_ids = set()
@@ -661,8 +668,8 @@ async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, bod
                     raise HTTPException(422, f"Invalid {key}") from None
         if row.get("status") == "duplicate":
             target = by_id.get(str(row.get("duplicate_of_id")))
-            if target is None or target is row or target.get("status", "active") != "active" or target.get("duplicate_of_id"):
-                raise HTTPException(422, "A duplicate must point to another active row in this schedule")
+            if target is None or target is row or target.get("status", "active") not in {"active", "paid_off"} or target.get("duplicate_of_id"):
+                raise HTTPException(422, "A duplicate must point to a recognized obligation in this schedule")
         elif row.get("duplicate_of_id"):
             raise HTTPException(422, "Only duplicate rows may reference another debt")
         links = row.get("evidence_links") or row.get("documents") or []
@@ -680,7 +687,8 @@ async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, bod
                 raise HTTPException(422, "This document is already linked to the obligation")
             seen_links.add(identity)
             if link.get("is_current"):
-                selected_payoff_ids.add(_uuid(link["file_id"]))
+                if row.get("status") != "paid_off":
+                    selected_payoff_ids.add(_uuid(link["file_id"]))
                 current_payoffs += 1
                 if link["role"] != "payoff" or current_payoffs > 1:
                     raise HTTPException(422, "Choose exactly one current payoff letter")
@@ -715,9 +723,12 @@ async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, bod
             raise HTTPException(409, "Review and select the latest usable payoff document before saving. Failed, rejected, or mismatched sources cannot be used.")
 
 
-async def stage_draft(db: AsyncSession, profile: ApplicationProfile, family: FinancialFormFamily, draft: FinancialFormDraft, body: dict, *, actor: Any = None) -> FinancialFormDraft:
+async def stage_draft(db: AsyncSession, profile: ApplicationProfile, family: FinancialFormFamily, draft: FinancialFormDraft, body: dict, *, actor: Any = None, payoff_ids=frozenset()) -> FinancialFormDraft:
     if family.kind == "debt_schedule":
         body = copy.deepcopy(body)
+        from app.services.financial_debt_actions import preserve_closing_history
+
+        preserve_closing_history(body, draft.body)
         before = {str(row.get("id")): row for row in draft.body.get("debts") or []}
         normalized_rows = []
         sources = dict(body.get("field_sources") or {})
@@ -752,7 +763,7 @@ async def stage_draft(db: AsyncSession, profile: ApplicationProfile, family: Fin
                 previous = before.get(str(row["id"]))
                 if previous and any(row.get(key) != previous.get(key) for key in financial_statements.DEBT_COLUMNS):
                     row["origin"] = "admin"
-        await validate_debt_scope(db, profile, validated)
+        await validate_debt_scope(db, profile, validated, payoff_ids=payoff_ids)
     draft.body = validated
     draft.revision += 1
     draft.updated_at = now()
@@ -766,6 +777,32 @@ async def save_draft(db: AsyncSession, profile: ApplicationProfile, *, kind: str
     _check_revision(draft, expected_revision)
     await stage_draft(db, profile, family, draft, body, actor=actor)
     return await load_workspace(db, profile, kind=kind, family_id=family.id, actor=actor)
+
+
+async def _check_serviced_exclusions(db, profile, existing, incoming):
+    from app.models.coverage_closing import CoverageClosing
+    from app.services.loan_servicing_payments import servicing_summaries
+
+    dismissed = []
+    for row in existing:
+        if row.status == "paid_off" or not (row.evidence or {}).get("servicing_loan_id"):
+            continue
+        proposed = incoming.get(str(row.id))
+        if proposed is None or proposed.get("status") == "duplicate":
+            raise HTTPException(409, "Keep each serviced loan on the schedule. A fully paid loan can be marked removed.")
+        if proposed.get("status") == "dismissed":
+            dismissed.append(row.id)
+    if not dismissed:
+        return
+    loans = (await db.scalars(select(CoverageClosing).where(
+        CoverageClosing.profile_id == profile.id, CoverageClosing.debt_id.in_(dismissed),
+        CoverageClosing.status == "closed",
+    ).order_by(CoverageClosing.id).with_for_update())).all()
+    ledger = await servicing_summaries(db, loans)
+    paid = {loan.debt_id for loan in loans if ledger[loan.id]["installment_count"]
+            and ledger[loan.id]["remaining_scheduled_cents"] == 0}
+    if set(dismissed) != paid:
+        raise HTTPException(409, "This serviced loan has unpaid installments. Restore its schedule row and review Loans for returned or outstanding payments.")
 
 
 async def _project(db: AsyncSession, profile: ApplicationProfile, family: FinancialFormFamily, body: dict, facts: dict, *, actor: Any, submit: bool, pdf_file_id: UUID) -> None:
@@ -819,6 +856,8 @@ async def _project(db: AsyncSession, profile: ApplicationProfile, family: Financ
 
     existing = list((await db.execute(select(DealerDebt).where(DealerDebt.profile_id == profile.id))).scalars().all())
     by_id = {str(row.id): row for row in existing}
+    incoming = {str(row["id"]): row for row in body.get("debts") or []}
+    await _check_serviced_exclusions(db, profile, existing, incoming)
     included = set()
     projected = []
     restated = []
@@ -908,7 +947,7 @@ def _write_pdf(key: str, pdf: bytes) -> None:
     _put_bucket_object(key, "application/pdf", pdf)
 
 
-async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind: str, expected_revision: int, idempotency_key: str, family_id: UUID | None = None, base_version_id: UUID | None = None, actor: Any = None, submit: bool = False) -> dict:
+async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind: str, expected_revision: int, idempotency_key: str, family_id: UUID | None = None, base_version_id: UUID | None = None, actor: Any = None, submit: bool = False, payoff_ids=frozenset()) -> dict:
     family, draft = await resolve_family(db, profile, kind=kind, family_id=family_id, actor=actor)
     prior = (await db.execute(select(FinancialFormVersion).where(FinancialFormVersion.family_id == family.id, FinancialFormVersion.idempotency_key == idempotency_key))).scalar_one_or_none()
     if prior:
@@ -991,7 +1030,12 @@ async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind
 
         await validate_published_evidence(db, profile=profile, family=family, body=body)
     if kind == "debt_schedule":
-        await validate_debt_scope(db, profile, body)
+        from app.services.financial_debt_actions import preserve_closing_history
+
+        accepted_profile_schedule = await accepted_debt_schedule_snapshot(db, profile.id)
+        if accepted_profile_schedule is not None:
+            preserve_closing_history(body, accepted_profile_schedule.body)
+        await validate_debt_scope(db, profile, body, payoff_ids=payoff_ids)
     facts = facts_for_body(kind, body)
     if kind == "operating_plan":
         evaluation = earnings_improvement.evaluate(body, operating_context)
@@ -1013,7 +1057,6 @@ async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind
     if kind == "debt_schedule":
         completion = debt_schedule_completion(body)
         previous = next((version for version in versions if version.id == family.current_version_id), None)
-        accepted_profile_schedule = await accepted_debt_schedule_snapshot(db, profile.id) if not completion["complete"] else None
         if not completion["complete"] and (submit or accepted_profile_schedule is not None or previous is not None and debt_schedule_completion(previous.body)["complete"]):
             raise HTTPException(422, {"code": "debt_schedule_incomplete", "message": "Complete the listed lender, balance and monthly payment fields before saving over the accepted schedule. Your draft is retained.", **completion})
         filed = completion["complete"]

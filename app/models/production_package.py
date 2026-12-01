@@ -59,11 +59,15 @@ def _user_ref() -> Mapped[uuid.UUID | None]:
 class ProductionPackage(TimestampMixin, Base):
     __tablename__ = "production_packages"
     __table_args__ = (
-        # Stage one keeps its shipped semantics (one row per profile, void is
-        # terminal); only a voided FINAL may be redrafted.
+        # A business has one commitment and at most one final being prepared.
+        # Each funded facility retains its own executed final on its term sheet.
         Index(
             "uq_production_packages_profile_stage_live", "profile_id", "stage", unique=True,
-            postgresql_where=text("stage = 1 OR status <> 'void'"),
+            postgresql_where=text("stage = 1 OR status NOT IN ('void', 'executed')"),
+        ),
+        Index(
+            "uq_production_final_per_sheet", "term_sheet_id", unique=True,
+            postgresql_where=text("stage = 2 AND status <> 'void'"),
         ),
         # The intake room's gate query stays single-row by construction.
         Index(
@@ -280,6 +284,7 @@ class ProductionTermSheet(TimestampMixin, Base):
     drafted. Append-only versions; one `current` row per profile."""
 
     __tablename__ = "production_term_sheets"
+    coverage_plan_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     __table_args__ = (
         UniqueConstraint("profile_id", "version", name="uq_production_term_sheets_version"),
         Index("ix_production_term_sheets_profile", "profile_id"),

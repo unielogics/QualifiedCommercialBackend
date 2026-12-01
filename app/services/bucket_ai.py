@@ -5137,6 +5137,8 @@ async def _published_program_screen(db: AsyncSession, profile: ApplicationProfil
                 "criteria_status": candidate.criteria_status,
                 "criteria_version": getattr(candidate, "playbook_version", None),
                 "financial_checks": _program_financial_checks(candidate),
+                **({"industry_intelligence": candidate.industry_intelligence}
+                   if getattr(candidate, "industry_intelligence", None) else {}),
                 "reasons": list(candidate.reasons or [])[:PROGRAM_SCREEN_MAX_ITEMS],
                 "evidence_gaps": list(candidate.evidence_gaps or [])[:PROGRAM_SCREEN_MAX_ITEMS],
                 "description": _clip_program_description(

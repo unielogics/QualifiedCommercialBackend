@@ -122,9 +122,25 @@ def conditions_text_lines(value: Any) -> list[str]:
 async def terms_conditions(db: AsyncSession, profile: ApplicationProfile) -> list[str]:
     """The conditions on the terms in force: the dealer's production term
     sheet when there is one, else the current client terms."""
+    record = getattr(profile, "accepted_terms_ref", None)
+    if isinstance(record, dict) and record.get("id"):
+        from app.models.application_terms import ApplicationTermSheet
+        from app.models.production_package import ProductionTermSheet
+
+        kinds = {"client_terms": ApplicationTermSheet, "application_term_sheet": ApplicationTermSheet,
+                 "production_term_sheet": ProductionTermSheet}
+        model = kinds.get(record.get("kind"))
+        try:
+            source_id = uuid.UUID(str(record["id"]))
+        except ValueError:
+            source_id = None
+        if model and source_id:
+            source = await db.get(model, source_id)
+            if source and source.profile_id == profile.id and source.version == record.get("version"):
+                return conditions_text_lines(source.conditions)
     try:
         from app.services.production_term_sheets import (
-            current_term_sheet as current_production_sheet,
+            current_sheet as current_production_sheet,
         )
 
         sheet = await current_production_sheet(db, profile.id)
@@ -171,6 +187,10 @@ async def read(db: AsyncSession, profile: ApplicationProfile) -> dict[str, Any]:
 async def write(
     db: AsyncSession, profile: ApplicationProfile, items: list[dict[str, Any]], *, by: str | None
 ) -> dict[str, Any]:
+    from app.services.financial_workspace import lock_financial_profile
+
+    await lock_financial_profile(db, profile)
+    await db.refresh(profile)
     profile.closing_stipulations = merge_items(
         list(profile.closing_stipulations or []), items, by=by
     )
@@ -179,6 +199,10 @@ async def write(
 
 
 async def seed(db: AsyncSession, profile: ApplicationProfile, *, by: str | None) -> dict[str, Any]:
+    from app.services.financial_workspace import lock_financial_profile
+
+    await lock_financial_profile(db, profile)
+    await db.refresh(profile)
     conditions = await terms_conditions(db, profile)
     profile.closing_stipulations = seed_items(
         list(profile.closing_stipulations or []), conditions, by=by

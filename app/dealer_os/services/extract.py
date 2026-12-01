@@ -787,7 +787,7 @@ async def _route_debt_rows(
         if row is None and key:
             row = next((r for k, r in keyed if key_matches(k, key)), None)
         if row is not None:
-            if row.origin == "admin" or row.status in {"dismissed", "deleted", "duplicate"} or row.duplicate_of_id:
+            if row.origin == "admin" or row.status in {"dismissed", "deleted", "duplicate", "paid_off"} or row.duplicate_of_id:
                 continue  # a human owns it (or killed it) — extraction never wins
             changed = False
             for field in _DEBT_CONTRACT_FIELDS:

@@ -1,10 +1,16 @@
 from copy import deepcopy
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 
-from app.services.financial_debt_actions import active_debt, apply_debt_action
+from app.services.financial_debt_actions import (
+    active_debt,
+    apply_debt_action,
+    preserve_closing_history,
+)
 
 
 def _body():
@@ -12,6 +18,44 @@ def _body():
         {"id": str(uuid4()), "lender": "Example", "balance": "100", "monthly_payment": "10", "status": "active", "origin": "client_form"},
         {"id": str(uuid4()), "lender": "Example LLC", "balance": "100", "monthly_payment": "10", "status": "active", "origin": "admin"},
     ]}
+
+
+def test_paid_debt_and_alias_are_immutable_but_forms_can_omit_them():
+    body = _body()
+    first, second = body["debts"]
+    first.update(status="paid_off", balance="0.00")
+    second.update(status="duplicate", duplicate_of_id=first["id"])
+    fresh = {"id": str(uuid4()), "lender": "New facility", "balance": "50"}
+    incoming = {"debts": [fresh]}
+    preserve_closing_history(incoming, body)
+    assert incoming == {"debts": [fresh, first, second]}
+    for row in (first, second):
+        with pytest.raises(HTTPException, match="read-only"):
+            apply_debt_action(body, {"op": "restore", "row_id": row["id"]})
+        with pytest.raises(HTTPException, match="read-only"):
+            preserve_closing_history({"debts": [{**row, "balance": "1000"}]}, body)
+
+
+async def test_paid_servicing_row_can_be_dismissed_and_restored_after_a_return(monkeypatch):
+    from app.services import financial_workspace as workspace
+    from app.services import loan_servicing_payments
+
+    loan = SimpleNamespace(id=uuid4(), debt_id=uuid4())
+    row = SimpleNamespace(id=loan.debt_id, status="active", evidence={"servicing_loan_id": str(loan.id)})
+    profile = SimpleNamespace(id=uuid4())
+    db = SimpleNamespace(scalars=AsyncMock(return_value=Mock(all=lambda: [loan])))
+    summary = {"installment_count": 12, "remaining_scheduled_cents": 0}
+    monkeypatch.setattr(loan_servicing_payments, "servicing_summaries", AsyncMock(return_value={loan.id: summary}))
+    retired = {"id": str(row.id), "status": "dismissed", "evidence": row.evidence}
+    await workspace._check_serviced_exclusions(db, profile, [row], {str(row.id): retired})
+    incoming = {"debts": []}
+    preserve_closing_history(incoming, {"debts": [retired]})
+    assert incoming == {"debts": [retired]}
+    row.status = "dismissed"
+    summary["remaining_scheduled_cents"] = 80000
+    with pytest.raises(HTTPException, match="Restore"):
+        await workspace._check_serviced_exclusions(db, profile, [row], {str(row.id): retired})
+    await workspace._check_serviced_exclusions(db, profile, [row], {str(row.id): {**retired, "status": "active"}})
 
 
 def test_duplicate_retains_source_values_and_identity_without_changing_survivor():

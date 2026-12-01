@@ -3008,9 +3008,17 @@ async def recorded_terms_for_profile(
     DSCR block uses): the dealer's production term sheet when there is one,
     else the current client terms. Both instruments live on the Underwriting
     tab; the cockpit mirrors whichever is in force."""
+    from app.models.coverage_closing import CoverageClosing
     from app.services import plan_terms_link as link
 
-    if sheet is not None:
+    async def funded(kind, source):
+        return (await db.scalar(select(CoverageClosing.id).where(
+            CoverageClosing.profile_id == profile.id, CoverageClosing.status == "closed",
+            CoverageClosing.term_kind == kind, CoverageClosing.term_sheet_id == source.id,
+            CoverageClosing.term_sheet_version == source.version,
+        ))) is not None
+
+    if sheet is not None and not await funded("production_term_sheet", sheet):
         recorded = link.recorded_from_production_sheet(sheet)
         proposed = term_sheet_terms(sheet)
         proposed["recorded_terms_ref"] = {key: recorded.get(key) for key in ("kind", "id", "version", "label")}
@@ -3021,6 +3029,8 @@ async def recorded_terms_for_profile(
         row = await current_client_terms(db, profile.id)
     except Exception:  # noqa: BLE001 - the client terms are one source among several
         row = None
+    if row is not None and await funded("application_term_sheet", row):
+        return None, None
     recorded = link.recorded_from_client_terms(row)
     if recorded is None:
         return None, None

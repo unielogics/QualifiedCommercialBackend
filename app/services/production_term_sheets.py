@@ -55,6 +55,28 @@ async def current_sheet(db: AsyncSession, profile_id: UUID) -> ProductionTermShe
     ).scalar_one_or_none()
 
 
+async def final_for_terms(db, profile_id, sheet):
+    if sheet is None:
+        return None
+    return (await db.execute(
+        select(ProductionPackage).where(
+            ProductionPackage.profile_id == profile_id,
+            ProductionPackage.stage == 2,
+            ProductionPackage.term_sheet_id == sheet.id,
+            ProductionPackage.status != "void",
+        )
+    )).scalar_one_or_none()
+
+
+async def executed_facility_terms(db, profile_id, sheet, final) -> bool:
+    """A new facility can have new terms once the prior signed loan was posted."""
+    if not sheet or not final or final.status != "executed" or sheet.consumed_by_package_id != final.id:
+        return False
+    from app.services.loan_servicing_payments import servicing_facility_for_sheet
+
+    return await servicing_facility_for_sheet(db, profile_id, sheet.id) is not None
+
+
 async def sheet_history(db: AsyncSession, profile_id: UUID) -> list[ProductionTermSheet]:
     return list(
         (
@@ -420,16 +442,10 @@ async def record_sheet(
     if previous is not None:
         previous = await db.get(ProductionTermSheet, previous.id, with_for_update=True)
     # A final that is out for signature or executed pins its terms.
-    child = (
-        await db.execute(
-            select(ProductionPackage).where(
-                ProductionPackage.profile_id == profile.id, ProductionPackage.stage == 2, ProductionPackage.status != "void"
-            )
-        )
-    ).scalar_one_or_none()
+    child = await final_for_terms(db, profile.id, previous)
     if child is not None and child.status == "out_for_signature":
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "final_out_for_signature", "message": "Reopen the final before changing the terms."})
-    if child is not None and child.status == "executed":
+    if child is not None and child.status == "executed" and not await executed_facility_terms(db, profile.id, previous, child):
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "final_executed", "message": "The final has been executed; its terms are fixed."})
     version = (previous.version + 1) if previous is not None else 1
     if previous is not None:
@@ -437,7 +453,10 @@ async def record_sheet(
         previous.superseded_at = now
         previous.superseded_by_user_id = user.id
         await db.flush()
+    from app.services.coverage_closing import freeze_plan
+
     sheet = ProductionTermSheet(
+        coverage_plan_snapshot=await freeze_plan(db, profile),
         profile_id=profile.id, version=version, status="current",
         funding_party_kind=str(body.get("funding_party_kind")), lender_id=UUID(str(body["lender_id"])) if body.get("lender_id") else None,
         funding_party_name=str(body.get("funding_party_name")).strip()[:180], facility_type=str(body.get("facility_type"))[:48],
@@ -482,9 +501,18 @@ async def record_sheet(
 
 async def withdraw_sheet(db: AsyncSession, *, profile: ApplicationProfile, user: User, reason: str) -> ProductionTermSheet:
     require_term_role(user)
+    from app.services.application_terms import lock_profile_terms
+
+    await lock_profile_terms(db, profile.id)
     sheet = await current_sheet(db, profile.id)
     if sheet is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No term sheet on file")
+    if sheet.coverage_plan_snapshot is not None:
+        from app.services.coverage_closing import PRODUCTION, get_facility
+
+        facility = await get_facility(db, profile, PRODUCTION, sheet.id, lock=True)
+        if facility and facility.status == "closed":
+            raise HTTPException(409, "This term sheet belongs to a funded loan and is retained in servicing.")
     in_use = (
         await db.execute(
             select(ProductionPackage.id).where(ProductionPackage.term_sheet_id == sheet.id, ProductionPackage.status != "void").limit(1)

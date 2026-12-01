@@ -9,6 +9,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.schemas.requirement_review import DocumentReviewChecks
 
+PRIVATE_WORKING_CAPITAL_KEY = "quidity_working_capital"
+
 
 class FundingProgramScopeRead(BaseModel):
     id: UUID
@@ -148,6 +150,13 @@ class PublicFundingProgramCatalogItem(BaseModel):
     display_order: int
     verticals: list[Literal["real_estate", "dealer", "main_street", "mca"]]
     commercial_terms: FundingProgramCommercialTermsRead | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def withhold_private_terms(cls, values):
+        if isinstance(values, dict) and values.get("program_key") == PRIVATE_WORKING_CAPITAL_KEY:
+            return {**values, "commercial_terms": None}
+        return values
 
 
 class FundingProgramScopeWrite(BaseModel):

@@ -1088,6 +1088,9 @@ async def update_application_underwriting(
     if not changes:
         fee_cap_review = await funding_programs.qc_fee_cap_review_for_profile(db, profile)
         return _underwriting_read(profile, fee_cap_review=fee_cap_review, financing_projection=await read_financing(db, profile))
+    from app.services.coverage_closing import guard_legacy_edit
+
+    await guard_legacy_edit(db, profile, changes)
     await apply_underwriting_changes(db, profile, user, changes)
     # Validate the exact response before committing. A response-model error
     # must never report failure after the lifecycle change already persisted.
@@ -2707,6 +2710,7 @@ async def put_closing_stipulations(
     db: AsyncSession = Depends(get_db),
 ) -> ClosingStipulationsRead:
     """The list as the desk keeps it; an item left out is kept as waived."""
+    _require_underwriting_actor(user)
     profile = await profiles.load_profile(db, profile_id, user)
     block = await closing_stipulations.write(
         db, profile, [item.model_dump() for item in payload.items], by=str(getattr(user, "id", "") or "") or None
@@ -2722,6 +2726,7 @@ async def seed_closing_stipulations(
     db: AsyncSession = Depends(get_db),
 ) -> ClosingStipulationsRead:
     """Add the conditions on the accepted terms as open stipulations, once each."""
+    _require_underwriting_actor(user)
     profile = await profiles.load_profile(db, profile_id, user)
     block = await closing_stipulations.seed(db, profile, by=str(getattr(user, "id", "") or "") or None)
     await db.commit()

@@ -18,6 +18,7 @@ from app.services.loan_repayment_display import configured_structure_label, repa
 from app.services.loan_terms_visuals import (
     LOAN_VISUALS_CSS,
     closing_preparation_html,
+    coverage_payoffs_html,
     payment_phases_html,
     schedule_visuals_html,
 )
@@ -359,6 +360,7 @@ def render_term_sheet_html(
     {collateral_html}
     {render_budget_html(budget)}
     {closing_preparation_html(version=sheet.version, prepared=_date(sheet.entered_at), expires=_date(structure.get("expires_on")) if structure.get("expires_on") else None, collateral_revision=extra.get("collateral_revision"), budget_revision=extra.get("deal_budget_revision"), collateral_snapshot=extra.get("collateral_snapshot"), budget=budget, conditions=_condition_lines(sheet.conditions))}
+    {coverage_payoffs_html(getattr(sheet, "coverage_plan_snapshot", None))}
     <h2>Estimated timing</h2>
     <div class="schedule">{schedule}</div>
     <p class="fine">Estimated dates may change with funding timing and final closing terms.</p>

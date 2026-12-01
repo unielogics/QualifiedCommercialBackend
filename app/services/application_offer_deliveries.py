@@ -181,6 +181,11 @@ class ResolvedOffer:
         """Structured values frozen alongside the exact client-visible lines."""
 
         summary: dict[str, Any] = {"lines": list(self.lines)}
+        snapshot = getattr(self.source, "coverage_plan_snapshot", None)
+        if self.kind in {"application_term_sheet", "production_term_sheet"} and snapshot is not None:
+            from app.services.coverage_closing import plan_digest, public_payoffs
+
+            summary.update(coverage_plan_sha256=plan_digest(snapshot), coverage_payoffs=public_payoffs(snapshot))
         if self.kind == "production_term_sheet":
             summary.update(
                 accepted_amount=str(self.source.approved_amount),
@@ -493,7 +498,21 @@ async def resolve_offers(
             )
     if not resolved:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Select at least one offer.")
+    from app.services.coverage_closing import public_payoffs
+
+    for offer in resolved:
+        snapshot = getattr(offer.source, "coverage_plan_snapshot", None)
+        if snapshot:
+            if snapshot.get("blockers"):
+                raise HTTPException(409, snapshot["blockers"][0])
+            offer.lines.extend(coverage_payoff_lines(public_payoffs(snapshot)))
     return resolved
+
+
+def coverage_payoff_lines(payoffs):
+    if not payoffs:
+        return ["Coverage plan: no existing loans selected for payoff."]
+    return [f"Payoff at closing: {row['lender']} — {_money(row['balance'])}" for row in payoffs]
 
 
 def draft_fingerprint(resolved: list[ResolvedOffer]) -> str:
@@ -847,6 +866,7 @@ def item_read(
     status_value = "expired" if expired else item.decision_status
     document = f"{base_url}/items/{item.id}/document"
     return OfferDeliveryItemRead(
+        coverage_payoffs=(getattr(item, "canonical_summary", None) or {}).get("coverage_payoffs"),
         id=item.id,
         item_key=item.item_key,
         source_id=getattr(item, "source_id", None),
@@ -967,7 +987,8 @@ async def record_response(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "This attachment does not require a decision."
         )
-    if response == "accepted" and item.kind in {"application_term_sheet", "production_term_sheet"} and isinstance(db, AsyncSession):
+    term_response = item.kind in {"application_term_sheet", "production_term_sheet"}
+    if term_response and isinstance(db, AsyncSession):
         # Deliveries have separate row locks. Serialize their shared profile
         # projection and refresh the immutable item before deciding, so a
         # concurrent newer delivery cannot be overwritten by stale state.
@@ -1009,6 +1030,10 @@ async def record_response(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "The response time cannot be in the future."
         )
+    if term_response and (item.canonical_summary or {}).get("coverage_plan_sha256"):
+        from app.services.coverage_closing import record_decision
+
+        await record_decision(db, profile, item, response, responded_at)
     item.decision_status = response
     item.responded_at = responded_at
     item.responded_name = responder_name.strip()

@@ -17066,6 +17066,12 @@ async def create_debt(
     return row
 
 
+async def _require_editable_dealer_debt(db: AsyncSession, row: DealerDebt) -> None:
+    target = await db.get(DealerDebt, row.duplicate_of_id) if row.duplicate_of_id else None
+    if row.status == "paid_off" or target is not None and target.status == "paid_off":
+        raise HTTPException(409, "An obligation paid at closing is read-only.")
+
+
 @router.patch("/dealers/{dealer_id}/debts/{debt_id}", response_model=DebtRead)
 async def patch_debt(
     dealer_id: UUID,
@@ -17092,6 +17098,7 @@ async def patch_debt(
     ).scalar_one_or_none()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Debt row not found for this client")
+    await _require_editable_dealer_debt(db, row)
     patch = body.model_dump(exclude_unset=True)
     before = {k: getattr(row, k) for k in patch}
     for k, v in patch.items():
@@ -17138,6 +17145,7 @@ async def delete_debt(
     ).scalar_one_or_none()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Debt row not found for this client")
+    await _require_editable_dealer_debt(db, row)
     row.status = "dismissed"
     await log_action(db, dealer.id, user, "debts.delete", "debt", entity_id=debt_id)
     await db.commit()

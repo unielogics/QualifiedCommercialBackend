@@ -24,7 +24,7 @@ from app.schemas.application_terms import (
     LoanTypeOption,
 )
 from app.services import application_profiles as profiles
-from app.services import deal_budget, file_contacts, funding_programs, investor_collateral
+from app.services import deal_budget, file_contacts, investor_collateral
 from app.services.funding_requests import current_for_profile, intake_requested_amount
 from app.services.loan_dates import (
     add_business_days,
@@ -423,8 +423,9 @@ def _calculation(
 
 async def loan_type_options(db: AsyncSession, profile: ApplicationProfile) -> list[LoanTypeOption]:
     from app.services.lender_products import MANUAL_FINANCING_PRODUCTS
+    from app.services.public_funding_programs import public_catalog
 
-    catalog = await funding_programs.public_catalog(db)
+    catalog = await public_catalog(db)
     compatible = [row for row in catalog if profile.vertical in row.verticals]
     result = [
         LoanTypeOption(value=row.program_key, label=row.name, description=row.short_description)
@@ -771,7 +772,10 @@ async def save_terms(
     if current is not None:
         current.is_current = False
         current.status = "superseded"
+    from app.services.coverage_closing import freeze_plan
+
     row = ApplicationTermSheet(
+        coverage_plan_snapshot=await freeze_plan(db, profile),
         profile_id=profile.id,
         version=(current.version + 1 if current else 1),
         is_current=True,

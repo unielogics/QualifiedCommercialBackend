@@ -753,7 +753,7 @@ async def load_metric_inputs(
                 reconciled_rows = (
                     (await db.execute(select(DealerDebt).where(
                         DealerDebt.dealer_id == dealer_id,
-                        DealerDebt.status.in_(["dismissed", "deleted", "duplicate"]),
+                        DealerDebt.status.in_(["dismissed", "deleted", "duplicate", "paid_off"]),
                     ))).scalars().all()
                 )
                 reconciled_keys = [r.vendor_key for r in reconciled_rows if r.vendor_key]

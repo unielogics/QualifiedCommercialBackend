@@ -560,6 +560,7 @@ def build_review(rows: list[Any], documents: list[dict[str, Any]]) -> dict[str, 
     dismissed row it is removed; with none it is only read.
     """
     document_items, sources = document_lines(documents)
+    closed_ids = _closed_ids(rows)
     ordered = sorted(
         rows,
         key=lambda row: (
@@ -587,6 +588,8 @@ def build_review(rows: list[Any], documents: list[dict[str, Any]]) -> dict[str, 
     removed: list[dict[str, Any]] = []
     for item in document_items:
         row = take(item["lender"])
+        if row is not None and str(row.id) in closed_ids:
+            continue
         state = "read" if row is None else "removed" if row.status != "active" else "on_schedule"
         line = _line_from(item["key"], row=row, document_line=item, state=state)
         (removed if state == "removed" else lines).append(line)
@@ -597,7 +600,7 @@ def build_review(rows: list[Any], documents: list[dict[str, Any]]) -> dict[str, 
         if row.status == "active":
             lines.append(_line_from(f"row:{row.id}", row=row, document_line=None, state="on_schedule"))
 
-    history = [row for row in ordered if str(row.id) not in claimed and row.status != "active"]
+    history = [row for row in ordered if str(row.id) not in claimed | closed_ids and row.status != "active"]
     history.sort(key=lambda row: str(getattr(row, "updated_at", "") or getattr(row, "created_at", "") or ""), reverse=True)
     for row in history[:_REMOVED_ROW_LIMIT]:
         removed.append(_line_from(f"row:{row.id}", row=row, document_line=None, state="removed"))
@@ -855,6 +858,11 @@ def _figures_of(line: Any) -> dict[str, Any]:
     return figures
 
 
+def _closed_ids(rows: list[Any]) -> set[str]:
+    paid = {str(row.id) for row in rows if row.status == "paid_off"}
+    return paid | {str(row.id) for row in rows if str(getattr(row, "duplicate_of_id", None)) in paid}
+
+
 def _find_existing(rows: list[Any], lender: str, claimed: set[str]) -> Any | None:
     """A row already on the file for this lender, for a line the client sent
     without a row id (the same save sent twice must not add twice)."""
@@ -889,6 +897,7 @@ async def apply_review(
     if snapshot is not None:
         return await _apply_managed_review(db, profile, user, lines, snapshot)
     rows = await load_rows(db, profile)
+    closed_ids = _closed_ids(rows)
     document_items, _sources = document_lines(await schedule_documents(db, profile))
     by_key = {item["key"]: item for item in document_items}
     by_id = {str(row.id): row for row in rows}
@@ -906,6 +915,8 @@ async def apply_review(
         if row is None:
             row = _find_existing(rows, line.lender, claimed)
         if row is not None:
+            if str(row.id) in closed_ids:
+                raise HTTPException(409, "This obligation belongs to a recorded payoff. Review the closing history.")
             claimed.add(str(row.id))
 
         if line.keep:

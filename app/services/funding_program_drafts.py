@@ -38,6 +38,7 @@ from app.models.user import User
 from app.schemas.funding_program import FundingProgramScopeWrite, FundingProgramVersionCreate
 from app.services import funding_programs
 from app.services.funding_program_baselines import suggested_baseline
+from app.services.working_capital_program import PROGRAM_KEY as PRIVATE_WORKING_CAPITAL
 
 log = logging.getLogger(__name__)
 
@@ -271,6 +272,9 @@ async def plan_review_drafts(
         plan.append(entry)
         if program.id in published:
             entry.reason = f"published version {published[program.id].version} exists"
+            continue
+        if program.program_key == PRIVATE_WORKING_CAPITAL:
+            entry.reason = "Privately configured through Programs"
             continue
         if is_protected_program(program.program_key):
             entry.reason = "protected hand-authored program (arf_*)"

@@ -4,7 +4,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -23,8 +23,16 @@ from app.schemas.funding_program import (
     PublicFundingProgramCatalogItem,
 )
 from app.schemas.funding_program_baseline import FundingProgramBaselineRead
-from app.services import application_programs, capital_readiness, funding_programs
+from app.services import (
+    application_programs,
+    capital_readiness,
+    funding_programs,
+    public_funding_programs,
+    working_capital_import,
+    working_capital_program,
+)
 from app.services.funding_program_baselines import suggested_baseline
+from app.services.working_capital_program import PROGRAM_KEY as PRIVATE_WORKING_CAPITAL
 
 public_router = APIRouter(prefix="/public/funding-programs", tags=["funding-programs"])
 admin_router = APIRouter(prefix="/admin/funding-programs", tags=["funding-programs"])
@@ -34,7 +42,7 @@ admin_router = APIRouter(prefix="/admin/funding-programs", tags=["funding-progra
 async def list_public_funding_programs(
     db: AsyncSession = Depends(get_db),
 ) -> list[PublicFundingProgramCatalogItem]:
-    return await funding_programs.public_catalog(db)
+    return await public_funding_programs.public_catalog(db)
 
 
 @admin_router.get("", response_model=list[FundingProgramCatalogItem])
@@ -58,8 +66,46 @@ async def get_funding_program_baseline(
         FundingProgramScopeWrite.model_validate(row, from_attributes=True).model_dump()
         for row in grouped.get(program.id, [])
     ]
+    if program_key == PRIVATE_WORKING_CAPITAL:
+        version = await working_capital_program.published_version_with_requirements(db, program.id)
+        if version:
+            provenance = version.rules.get("baseline") or {}
+            return FundingProgramBaselineRead.model_validate({
+                "program_key": program_key,
+                "name": program.name,
+                "version": str(version.version),
+                "source_urls": provenance.get("source_urls", []),
+                "source_notes": provenance.get("source_notes", []),
+                "rules": version.rules,
+                "financial_limits": version.financial_limits,
+                "requirements": [item.model_dump() for item in version.requirements],
+                "scopes": scopes,
+                "needs_review": True,
+            })
+        return FundingProgramBaselineRead.model_validate(working_capital_program.unconfigured_baseline(program.name, scopes))
     return FundingProgramBaselineRead.model_validate(
         suggested_baseline(program_key, name=program.name, current_scopes=scopes)
+    )
+
+
+@admin_router.post("/private-import", response_model=working_capital_import.PrivateProgramImportResult)
+async def import_private_program(
+    request: Request,
+    user: User = Depends(require_role(Role.SUPER_ADMIN)),
+    db: AsyncSession = Depends(get_db),
+    publish: bool = False,
+    create_only: bool = False,
+    expected_criteria_version: int | None = Query(None, ge=0),
+    expected_terms_version: int | None = Query(None, ge=0),
+    expected_digest: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
+    expected_catalog_digest: str | None = Query(None, pattern=r"^[a-f0-9]{64}$"),
+) -> working_capital_import.PrivateProgramImportResult:
+    """Validate a staff JSON export. Publishing requires the matching preview digest and version numbers."""
+    payload, upload_digest = await working_capital_import.read_import(request)
+    return await working_capital_import.import_configuration(
+        db, user, payload, upload_digest, publish=publish, create_only=create_only,
+        expected_criteria_version=expected_criteria_version, expected_terms_version=expected_terms_version,
+        expected_digest=expected_digest, expected_catalog_digest=expected_catalog_digest,
     )
 
 
@@ -78,6 +124,12 @@ async def create_funding_program(
     return await funding_programs.admin_catalog(db)
 
 
+async def _editable_program(db: AsyncSession, program_key: str):
+    if program_key == PRIVATE_WORKING_CAPITAL:
+        return await working_capital_program.locked_program(db)
+    return await funding_programs.catalog_item_or_404(db, program_key)
+
+
 @admin_router.patch("/{program_key}", response_model=list[FundingProgramCatalogItem])
 async def update_funding_program(
     program_key: str,
@@ -85,7 +137,7 @@ async def update_funding_program(
     user: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
-    program = await funding_programs.catalog_item_or_404(db, program_key)
+    program = await _editable_program(db, program_key)
     await funding_programs.update_program(db, program, payload, user)
     await db.commit()
     return await funding_programs.admin_catalog(db)
@@ -102,7 +154,7 @@ async def create_funding_program_version(
     user: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
-    program = await funding_programs.catalog_item_or_404(db, program_key)
+    program = await _editable_program(db, program_key)
     await funding_programs.create_version(db, program, payload, user)
     await db.commit()
     return await funding_programs.admin_catalog(db)
@@ -119,7 +171,7 @@ async def create_funding_program_commercial_terms(
     user: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
-    program = await funding_programs.catalog_item_or_404(db, program_key)
+    program = await _editable_program(db, program_key)
     await funding_programs.create_commercial_terms(db, program, payload, user)
     await db.commit()
     return await funding_programs.admin_catalog(db)
@@ -136,7 +188,7 @@ async def publish_funding_program_commercial_terms(
     user: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
-    program = await funding_programs.catalog_item_or_404(db, program_key)
+    program = await _editable_program(db, program_key)
     await funding_programs.publish_commercial_terms(
         db, program, terms_id, payload.reason, user
     )
@@ -155,7 +207,9 @@ async def publish_funding_program_version(
     user: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
-    program = await funding_programs.catalog_item_or_404(db, program_key)
+    program = await _editable_program(db, program_key)
+    if program_key == PRIVATE_WORKING_CAPITAL:
+        await working_capital_program.validate_criteria_for_publication(db, program, playbook_id)
     await funding_programs.publish_version(db, program, playbook_id, payload.reason, user)
     await db.commit()
     return await funding_programs.admin_catalog(db)
@@ -171,7 +225,7 @@ async def retire_funding_program(
     user: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
-    program = await funding_programs.catalog_item_or_404(db, program_key)
+    program = await _editable_program(db, program_key)
     await funding_programs.retire_program(db, program, payload, user)
     # Readiness keeps a stored program_opportunities copy that an AI prompt
     # reads back, so retiring without refreshing leaves the model describing a

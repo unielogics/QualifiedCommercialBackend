@@ -223,17 +223,12 @@ async def _load_family(db: AsyncSession, access: PackageAccess) -> None:
     pkg = access.package
     if int(getattr(pkg, "stage", 1) or 1) == 1:
         access.parent = None
-        access.child = (
-            await db.execute(
-                select(ProductionPackage).where(
-                    ProductionPackage.parent_package_id == pkg.id, ProductionPackage.status != "void"
-                )
-            )
-        ).scalar_one_or_none()
+        access.term_sheet = await sheets_svc.current_sheet(db, access.profile.id)
+        access.child = await sheets_svc.final_for_terms(db, access.profile.id, access.term_sheet)
     else:
         access.parent = await db.get(ProductionPackage, pkg.parent_package_id) if pkg.parent_package_id else None
         access.child = None
-    access.term_sheet = await sheets_svc.current_sheet(db, access.profile.id)
+        access.term_sheet = await db.get(ProductionTermSheet, pkg.term_sheet_id) if pkg.term_sheet_id else None
 
 
 async def resolve_package(db: AsyncSession, profile_id: UUID, user: User) -> PackageAccess:
@@ -1408,7 +1403,13 @@ async def serialize(db: AsyncSession, access: PackageAccess) -> ProductionPackag
                 select(ProductionPackage).where(ProductionPackage.parent_package_id == package.id).order_by(ProductionPackage.created_at.desc())
             )
         ).scalars().all()
-        previous_finals = [{"id": str(r.id), "status": r.status, "created_at": r.created_at.isoformat(), "voided_at": r.voided_at.isoformat() if r.voided_at else None} for r in rows if r.status == "void"]
+        previous_finals = [
+            {"id": str(r.id), "status": r.status, "created_at": r.created_at.isoformat(),
+             "voided_at": r.voided_at.isoformat() if r.voided_at else None}
+            for r in rows if r.status == "void" or (
+                r.status == "executed" and (access.child is None or r.id != access.child.id)
+            )
+        ]
     term_sheet_read = _term_sheet_read(access.term_sheet, names) if operator and access.term_sheet is not None else None
     sof = await signatures_on_file_status(db, access) if operator else {}
     recipient_preview = None
@@ -1510,11 +1511,16 @@ async def term_sheet_state(db: AsyncSession, access: PackageAccess) -> dict[str,
     parent = access.package if int(getattr(access.package, "stage", 1) or 1) == 1 else access.parent
     defaults = await sheets_svc.defaults(db, access.profile, parent)
     current = next((r for r in history_rows if r.status == "current"), None)
+    can_edit = access.is_operator and access.role in SEND_ROLES
+    if can_edit and current:
+        final = await sheets_svc.final_for_terms(db, access.profile.id, current)
+        if final and final.status in {"out_for_signature", "executed"}:
+            can_edit = await sheets_svc.executed_facility_terms(db, access.profile.id, current, final)
     return {
         "current": _term_sheet_read(current, names) if current is not None else None,
         "history": [_term_sheet_read(r, names) for r in history_rows],
         "defaults": defaults["values"], "defaults_source": defaults["sources"], "lenders": defaults["lenders"],
-        "can_edit": access.is_operator and access.role in SEND_ROLES,
+        "can_edit": can_edit,
         "facility_types": list(pa.FACILITY_TYPES), "funding_party_kinds": list(pa.FUNDING_PARTIES),
         "facility_kinds": list(term_structure.FACILITY_KINDS),
         "repayment_structures": list(term_structure.REPAYMENT_STRUCTURES),
@@ -1646,22 +1652,21 @@ async def reapply_terms(db: AsyncSession, child: ProductionPackage, sheet: Produ
 
 async def draft_final(db: AsyncSession, access: PackageAccess) -> PackageAccess:
     """Create the stage-two child from the executed stage-one revision and the current term sheet."""
-    parent = await db.get(ProductionPackage, access.package.id, with_for_update=True)
     if not (access.is_operator and access.role in SEND_ROLES):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Super-admin or underwriter role required to draft the final")
+    from app.services.application_terms import lock_profile_terms
+
+    await lock_profile_terms(db, access.profile.id)
+    parent = await db.get(ProductionPackage, access.package.id, with_for_update=True)
     if int(parent.stage or 1) != 1 or parent.status != "executed" or not parent.frozen_revision_id:
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "stage_one_not_executed", "message": "Execute the production commitment before drafting the final."})
     source = await db.get(ProductionPackageRevision, parent.frozen_revision_id)
     if source is None or source.status != "executed":
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "stage_one_not_executed", "message": "The executed stage-one revision is missing."})
-    existing = (
-        await db.execute(
-            select(ProductionPackage).where(ProductionPackage.parent_package_id == parent.id, ProductionPackage.status != "void")
-        )
-    ).scalar_one_or_none()
+    sheet = await sheets_svc.current_sheet(db, access.profile.id)
+    existing = await sheets_svc.final_for_terms(db, access.profile.id, sheet)
     if existing is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "final_exists", "final_package_id": str(existing.id), "message": "A final package already exists."})
-    sheet = await sheets_svc.current_sheet(db, access.profile.id)
     if sheet is None:
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "terms_missing", "message": "Record the term sheet first — the final package is drafted from it."})
     snapshot = source.snapshot or {}

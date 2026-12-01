@@ -2271,7 +2271,11 @@ async def transfer_dispatch_readiness(
         ):
             return source, mandate, "; ".join(readiness.blockers) or "Fee release is no longer authorized"
     elif transfer.installment_id:
-        installment = await db.get(PaymentInstallment, transfer.installment_id)
+        installment = await db.get(PaymentInstallment, transfer.installment_id, with_for_update=True, populate_existing=True)
+        from app.services.loan_servicing_payments import servicing_collection_blocker
+
+        if installment and (blocker := await servicing_collection_blocker(db, installment, ignore_transfer_id=transfer.id)):
+            return source, mandate, blocker
         plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id) if installment else None
         if (
             installment is None
@@ -2427,6 +2431,11 @@ async def materialize_due_installment_transfers(
         plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id)
         if not plan:
             continue
+        from app.services.loan_servicing_payments import servicing_collection_blocker
+
+        if await servicing_collection_blocker(db, installment):
+            installment.status = "credited_elsewhere"
+            continue
         mandate = (
             await db.execute(
                 select(AchMandate).where(
@@ -2535,7 +2544,11 @@ async def retry_transfer(
     if not source or source.status != "verified" or source.revoked_at:
         raise HTTPException(status.HTTP_409_CONFLICT, "A verified bank account is required")
     if original.installment_id:
-        installment = await db.get(PaymentInstallment, original.installment_id)
+        installment = await db.get(PaymentInstallment, original.installment_id, with_for_update=True, populate_existing=True)
+        from app.services.loan_servicing_payments import servicing_collection_blocker
+
+        if installment and (blocker := await servicing_collection_blocker(db, installment)):
+            raise HTTPException(409, blocker)
         plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id) if installment else None
         if not installment or not plan or plan.status != "active" or mandate.private_plan_id != plan.id:
             raise HTTPException(status.HTTP_409_CONFLICT, "Private-funding schedule is not active")
@@ -2966,8 +2979,12 @@ async def apply_plaid_transfer_event(db: AsyncSession, event: dict[str, Any]) ->
                 if installment:
                     installment.status = "completed"
                     installment.completed_at = event_time or _now()
-                    plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id)
-                    if plan:
+                    plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id, with_for_update=True, populate_existing=True)
+                    if plan and getattr(plan, "servicing_facility_id", None):
+                        from app.services.loan_servicing_payments import refresh_servicing_plan
+
+                        await refresh_servicing_plan(db, plan)
+                    elif plan:
                         next_installment = (
                             await db.execute(
                                 select(PaymentInstallment)
@@ -2997,8 +3014,12 @@ async def apply_plaid_transfer_event(db: AsyncSession, event: dict[str, Any]) ->
                 installment = await db.get(PaymentInstallment, transfer.installment_id)
                 if installment:
                     installment.status = "returned"
-                    plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id)
-                    if plan:
+                    plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id, with_for_update=True, populate_existing=True)
+                    if plan and getattr(plan, "servicing_facility_id", None):
+                        from app.services.loan_servicing_payments import refresh_servicing_plan
+
+                        await refresh_servicing_plan(db, plan, returned=True)
+                    elif plan:
                         plan.status = "paused"
                         plan.paused_at = event_time or _now()
                         plan.record_version += 1
@@ -3617,6 +3638,24 @@ def preview_private_term_sheet(sheet: ProductionTermSheet | None) -> PrivateSche
     )
 
 
+async def _sheet_supports_collection(db, sheet, profile_id, *, plan=None):
+    """Current terms or the distinct executed terms retained on this funded loan."""
+    if not sheet or sheet.profile_id != profile_id:
+        return False
+    if plan and (sheet.id != plan.production_term_sheet_id or sheet.version != plan.production_term_sheet_version):
+        return False
+    if sheet.status == "current":
+        return True
+    if sheet.status != "superseded" or (plan and not getattr(plan, "servicing_facility_id", None)):
+        return False
+    from app.services.loan_servicing_payments import _plan_matches, servicing_facility_for_sheet
+
+    facility = await servicing_facility_for_sheet(db, profile_id, sheet.id)
+    if not facility or facility.refinanced_by_id:
+        return False
+    return plan is None or (plan.servicing_facility_id == facility.id and _plan_matches(plan, facility))
+
+
 async def private_schedule_preview(
     db: AsyncSession,
     *,
@@ -3638,7 +3677,7 @@ async def private_schedule_preview(
                 .limit(1)
             )
         ).scalar_one_or_none()
-    if sheet is not None and sheet.status != "current":
+    if sheet is not None and not await _sheet_supports_collection(db, sheet, profile_id):
         return PrivateSchedulePreview(
             production_term_sheet_id=sheet.id,
             production_term_sheet_version=sheet.version,
@@ -3718,23 +3757,17 @@ async def _private_plan_runtime_blocker(
         or str(mandate.ach_class).upper() != "CCD"
     ):
         return "Current verified business payment account is required"
-    current_sheet = (
-        await db.execute(
-            select(ProductionTermSheet).where(
-                ProductionTermSheet.profile_id == plan.application_profile_id,
-                ProductionTermSheet.status == "current",
-            )
-        )
-    ).scalar_one_or_none()
-    if (
-        current_sheet is None
-        or current_sheet.id != plan.production_term_sheet_id
-        or current_sheet.version != plan.production_term_sheet_version
-    ):
+    current_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
+    if not await _sheet_supports_collection(db, current_sheet, plan.application_profile_id, plan=plan):
         return "Production Term Sheet changed; replace and reauthorize the schedule"
     if not await _private_agreement_is_current(db, plan=plan):
         return "Executed stage-two production agreement changed or is unavailable"
-    confirmation = await _current_confirmation(db, plan.application_profile_id)
+    from app.services.servicing_funding import awaiting_close, plan_confirmation
+
+    if awaiting_close(current_sheet, plan):
+        return "Confirm the coverage plan closing before collecting loan installments"
+
+    confirmation = await plan_confirmation(db, plan)
     if confirmation is None or confirmation.id != plan.funding_confirmation_id:
         return "Actual funding confirmation changed; review the schedule"
     qc_names = {"qualified commercial", "qualified commercial llc"}
@@ -3859,7 +3892,7 @@ async def create_private_plan(
                 ).limit(1)
             )
         ).scalar_one_or_none()
-    if not sheet or sheet.profile_id != profile.id or sheet.status != "current":
+    if not await _sheet_supports_collection(db, sheet, profile.id):
         raise HTTPException(status.HTTP_409_CONFLICT, "The current Production Term Sheet is required")
     funder_type = _private_funder_type(sheet)
     if funder_type not in PRIVATE_FUNDER_TYPES:
@@ -3880,6 +3913,8 @@ async def create_private_plan(
     agreement_reference = f"production-package:{package.id}"
     agreement_sha256 = str(package.executed_pdf_sha256).lower()
     creditor_name = (payload.creditor_name or sheet.funding_party_name).strip()
+    if creditor_name.casefold() != sheet.funding_party_name.strip().casefold():
+        raise HTTPException(422, "The collection creditor must match the executed agreement.")
     authority = None
     payee_name = payload.payee_name.strip() if payload.payee_name else None
     settlement_destination_ref = (
@@ -3915,8 +3950,17 @@ async def create_private_plan(
             )
         payee_name = authority.payee_name
         settlement_destination_ref = authority.settlement_destination_ref
-    confirmation = await _current_confirmation(db, profile.id)
     schedule, term_schedule = _term_sheet_schedule(sheet, payload)
+    from app.services.loan_servicing_payments import servicing_facility_for_sheet
+    from app.services.servicing_funding import loan_confirmation
+
+    facility = await servicing_facility_for_sheet(db, profile.id, sheet.id, lock=True)
+    if facility and facility.refinanced_by_id:
+        raise HTTPException(409, "This facility has already been refinanced.")
+    facility_id = facility.id if facility else None
+    confirmation = await loan_confirmation(db, profile.id, facility) if facility else await _current_confirmation(db, profile.id)
+    if facility and not confirmation:
+        raise HTTPException(409, "Reconcile the recorded funding confirmation for this facility before preparing ACH.")
     latest = (
         await db.execute(
             select(PrivateFundingPaymentPlan)
@@ -3927,6 +3971,13 @@ async def create_private_plan(
         )
     ).scalar_one_or_none()
     version = (latest.version + 1) if latest else 1
+    # Version numbers are unique across the file. Authorization and replacement
+    # are scoped to the individual facility (older unlinked schedules share a group).
+    scope = PrivateFundingPaymentPlan.servicing_facility_id == facility_id
+    if latest and latest.servicing_facility_id != facility_id:
+        latest = (await db.scalars(select(PrivateFundingPaymentPlan).where(
+            PrivateFundingPaymentPlan.application_profile_id == profile.id, scope,
+        ).order_by(PrivateFundingPaymentPlan.version.desc()).limit(1).with_for_update())).one_or_none()
     snapshot = {
         "funder_type": funder_type,
         "funding_party_name": sheet.funding_party_name,
@@ -3953,6 +4004,7 @@ async def create_private_plan(
         and latest.production_term_sheet_version == sheet.version
         and latest.schedule_sha256 == schedule_sha256
         and latest.agreement_reference == agreement_reference
+        and latest.funding_confirmation_id == (confirmation.id if confirmation else None)
         and latest.production_package_id == package.id
         and latest.production_package_revision_id == package.frozen_revision_id
         and latest.agreement_sha256 == agreement_sha256
@@ -3967,6 +4019,7 @@ async def create_private_plan(
             select(PrivateFundingPaymentPlan)
             .where(
                 PrivateFundingPaymentPlan.application_profile_id == profile.id,
+                scope,
                 PrivateFundingPaymentPlan.status.in_({"draft", "authorized", "active", "paused"}),
             )
             .with_for_update()
@@ -3979,6 +4032,7 @@ async def create_private_plan(
         client_id=profile.client_id,
         loan_id=profile.loan_id,
         production_term_sheet_id=sheet.id,
+        servicing_facility_id=facility_id,
         production_term_sheet_version=sheet.version,
         production_package_id=package.id,
         production_package_revision_id=package.frozen_revision_id,
@@ -4005,8 +4059,12 @@ async def create_private_plan(
     )
     db.add(row)
     await db.flush()
-    for sequence, (due, amount) in enumerate(schedule, 1):
-        db.add(PaymentInstallment(plan_id=row.id, sequence=sequence, due_date=due, amount_cents=amount))
+    installments = [PaymentInstallment(plan_id=row.id, sequence=sequence, due_date=due, amount_cents=amount)
+                    for sequence, (due, amount) in enumerate(schedule, 1)]
+    from app.services.loan_servicing_payments import bind_new_ach_plan
+
+    await bind_new_ach_plan(db, row, installments)
+    db.add_all(installments)
     await log_event(
         db,
         profile_id=profile.id,
@@ -4048,7 +4106,9 @@ async def activate_private_plan(
         raise HTTPException(status.HTTP_409_CONFLICT, "Payment plan changed; reload before activating")
     if plan.status not in {"draft", "authorized", "paused"}:
         raise HTTPException(status.HTTP_409_CONFLICT, "Payment plan cannot be activated from its current status")
-    confirmation = await _current_confirmation(db, plan.application_profile_id)
+    from app.services.servicing_funding import awaiting_close, plan_confirmation
+
+    confirmation = await plan_confirmation(db, plan)
     if not confirmation:
         raise HTTPException(status.HTTP_409_CONFLICT, "Actual funding confirmation is required")
     if plan.funding_confirmation_id != confirmation.id:
@@ -4057,17 +4117,15 @@ async def activate_private_plan(
             "Actual funding confirmation changed; replace and reauthorize the schedule",
         )
     current_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
-    if (
-        not current_sheet
-        or current_sheet.status != "current"
-        or current_sheet.version != plan.production_term_sheet_version
-    ):
+    if not await _sheet_supports_collection(db, current_sheet, plan.application_profile_id, plan=plan):
         raise HTTPException(status.HTTP_409_CONFLICT, "The payment schedule is not based on the exact current term sheet")
     if not await _private_agreement_is_current(db, plan=plan):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "The executed stage-two production agreement changed or is unavailable",
         )
+    if awaiting_close(current_sheet, plan):
+        raise HTTPException(409, "Confirm the coverage plan closing before activating ACH.")
     qc_names = {"qualified commercial", "qualified commercial llc"}
     is_external = (
         plan.funding_party_kind.strip().lower() not in qc_names
@@ -4143,6 +4201,7 @@ async def activate_private_plan(
             select(PrivateFundingPaymentPlan.id)
             .where(
                 PrivateFundingPaymentPlan.application_profile_id == plan.application_profile_id,
+                PrivateFundingPaymentPlan.servicing_facility_id == plan.servicing_facility_id,
                 PrivateFundingPaymentPlan.status == "active",
                 PrivateFundingPaymentPlan.id != plan.id,
             )
@@ -4312,6 +4371,7 @@ async def build_summary(
     *,
     profile: ApplicationProfile,
     permissions: PaymentPermissions,
+    production_term_sheet_id: UUID | None = None,
 ) -> PaymentSummary:
     cap_review = await funding_programs.qc_fee_cap_review_for_profile(db, profile)
     economics = economics_snapshot(profile).model_copy(update={
@@ -4369,13 +4429,10 @@ async def build_summary(
 
         debit_notice = await ach_fee_workflow.current_debit_notice(db, obligation.id)
         await ach_fee_workflow.sync_notice_delivery(db, debit_notice)
-    plans = (
-        await db.execute(
-            select(PrivateFundingPaymentPlan)
-            .where(PrivateFundingPaymentPlan.application_profile_id == profile.id)
-            .order_by(PrivateFundingPaymentPlan.version.desc())
-        )
-    ).scalars().all()
+    plan_query = select(PrivateFundingPaymentPlan).where(PrivateFundingPaymentPlan.application_profile_id == profile.id)
+    if production_term_sheet_id:
+        plan_query = plan_query.where(PrivateFundingPaymentPlan.production_term_sheet_id == production_term_sheet_id)
+    plans = (await db.execute(plan_query.order_by(PrivateFundingPaymentPlan.version.desc()))).scalars().all()
     installments: list[PaymentInstallment] = []
     if plans:
         installments = (
@@ -4503,13 +4560,18 @@ async def build_summary(
             released_at=transfer.created_at if transfer else None,
         )
 
-    current_sheet = (
-        await db.execute(
-            select(ProductionTermSheet)
-            .where(ProductionTermSheet.profile_id == profile.id, ProductionTermSheet.status == "current")
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    if production_term_sheet_id:
+        current_sheet = await db.get(ProductionTermSheet, production_term_sheet_id)
+        if not await _sheet_supports_collection(db, current_sheet, profile.id):
+            current_sheet = None
+    else:
+        current_sheet = (
+            await db.execute(
+                select(ProductionTermSheet)
+                .where(ProductionTermSheet.profile_id == profile.id, ProductionTermSheet.status == "current")
+                .limit(1)
+            )
+        ).scalar_one_or_none()
     private_eligible = bool(current_sheet and _private_funder_type(current_sheet) in PRIVATE_FUNDER_TYPES)
     private_reason = None
     if not current_sheet:
@@ -4560,7 +4622,12 @@ async def build_summary(
             activation_blockers.append(
                 "Executed stage-two production agreement is missing or changed"
             )
-        if not confirmation:
+        from app.services.servicing_funding import awaiting_close, plan_confirmation
+
+        plan_funding = await plan_confirmation(db, plan) if getattr(plan, "servicing_facility_id", None) else confirmation
+        if awaiting_close(current_sheet, plan):
+            activation_blockers.append("Confirm the coverage plan closing before activating ACH.")
+        if not plan_funding or plan.funding_confirmation_id != plan_funding.id:
             activation_blockers.append("Actual funding confirmation is required")
         if not plan_mandate or not _mandate_is_current(plan_mandate):
             activation_blockers.append("Client business ACH authorization is required")
@@ -4577,12 +4644,8 @@ async def build_summary(
             or not _mandate_matches_source(plan_mandate, plan_source)
         ):
             activation_blockers.append("Verified business payment account is required")
-        exact_current_sheet = bool(
-            current_sheet
-            and current_sheet.id == plan.production_term_sheet_id
-            and current_sheet.version == plan.production_term_sheet_version
-            and current_sheet.status == "current"
-        )
+        plan_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
+        exact_current_sheet = await _sheet_supports_collection(db, plan_sheet, profile.id, plan=plan)
         if not exact_current_sheet:
             activation_blockers.append(
                 "Schedule must be replaced from the exact current Production Term Sheet"
