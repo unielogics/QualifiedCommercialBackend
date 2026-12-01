@@ -113,6 +113,7 @@ from app.routers import (
     resource_nurture_routes,
     search,
     servicing_portfolio,
+    small_business_loans,
     submission_batches,
     users,
     worksheets,
@@ -361,6 +362,8 @@ for r in [
     merchant_offers.router,
     quidity_reviews.public,
     quidity_reviews.admin,
+    small_business_loans.router,
+    small_business_loans.admin,
     production_packages.link_router,  # before the package router: /link/{token} is not a package id
     production_packages.router,
     production_packages.public_router,
