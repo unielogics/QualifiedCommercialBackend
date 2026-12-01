@@ -23,10 +23,10 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
-from app.models._mixins import TimestampMixin
+from app.models._mixins import TermLedgerDocumentsMixin, TimestampMixin
 
 
-class ApplicationTermSheet(TimestampMixin, Base):
+class ApplicationTermSheet(TermLedgerDocumentsMixin, TimestampMixin, Base):
     """An immutable, versioned client-facing offer for an application file."""
 
     __tablename__ = "application_term_sheets"

@@ -6,7 +6,7 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,6 +15,7 @@ from app.deps import CurrentUser
 from app.services import application_profiles
 from app.services import servicing_documents as documents
 from app.services import servicing_portfolio as portfolio
+from app.services import term_ledger_documents as ledger_documents
 
 router = APIRouter(prefix="/servicing/loans", tags=["loan-servicing"])
 Db = Annotated[AsyncSession, Depends(get_db)]
@@ -71,6 +72,18 @@ async def get_executed_document(
     await db.commit()
     response.headers["Cache-Control"] = "private, no-store"
     return result
+
+
+@router.get("/{loan_id}/terms-documents/{kind}.pdf")
+async def download_servicing_terms_document(
+    loan_id: UUID, kind: ledger_documents.DocumentKind, user: CurrentUser, db: Db,
+) -> Response:
+    loan, profile = await portfolio.load_servicing_file(db, loan_id, user)
+    if not loan.term_sheet_id or not loan.term_sheet_version:
+        raise HTTPException(404, "This loan has no recorded terms version")
+    return await ledger_documents.pdf_response(
+        db, profile.id, loan.term_kind, loan.term_sheet_id, kind, expected_version=loan.term_sheet_version,
+    )
 
 
 @router.get("/{loan_id}/contract-files")

@@ -38,7 +38,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
-from app.models._mixins import TimestampMixin
+from app.models._mixins import TermLedgerDocumentsMixin, TimestampMixin
 
 PACKAGE_STATUSES: tuple[str, ...] = ("draft", "out_for_signature", "executed", "void")
 REVISION_STATUSES: tuple[str, ...] = ("out_for_signature", "executed", "void")
@@ -279,7 +279,7 @@ class ProductionPackageSignature(TimestampMixin, Base):
     placed_by_user_id: Mapped[uuid.UUID | None] = _user_ref()
 
 
-class ProductionTermSheet(TimestampMixin, Base):
+class ProductionTermSheet(TermLedgerDocumentsMixin, TimestampMixin, Base):
     """The loan terms, recorded by the desk before the final package can be
     drafted. Append-only versions; one `current` row per profile."""
 

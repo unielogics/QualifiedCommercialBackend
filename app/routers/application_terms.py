@@ -7,7 +7,7 @@ import hashlib
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from app.schemas.application_terms import (
 )
 from app.services import application_profiles as profiles
 from app.services import application_terms, file_contacts
+from app.services import term_ledger_documents as ledger_documents
 from app.services.application_terms_pdf import filename_for, render_terms_pdf
 from app.services.email.user_mailer import send_as_user
 
@@ -88,6 +89,36 @@ async def get_client_terms(
     _require_terms_actor(user)
     profile = await profiles.load_profile(db, profile_id, user)
     return await application_terms.read_terms(db, profile, include_current_plan=include_current_plan)
+
+
+@router.get("/{profile_id}/terms-documents")
+async def archived_terms_documents(
+    profile_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db),
+    offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+) -> dict:
+    _require_terms_actor(user)
+    profile = await profiles.load_profile(db, profile_id, user)
+    return await ledger_documents.list_documents(db, profile.id, offset=offset, limit=limit)
+
+
+@router.get("/{profile_id}/terms-documents/{term_kind}/{sheet_id}")
+async def saved_terms_documents(
+    profile_id: UUID, term_kind: ledger_documents.TermKind, sheet_id: UUID, user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    _require_terms_actor(user)
+    profile = await profiles.load_profile(db, profile_id, user)
+    return await ledger_documents.list_documents(db, profile.id, term_kind=term_kind, sheet_id=sheet_id)
+
+
+@router.get("/{profile_id}/terms-documents/{term_kind}/{sheet_id}/{kind}.pdf")
+async def download_saved_terms_document(
+    profile_id: UUID, term_kind: ledger_documents.TermKind, sheet_id: UUID, kind: ledger_documents.DocumentKind,
+    user: CurrentUser, db: AsyncSession = Depends(get_db),
+) -> Response:
+    _require_terms_actor(user)
+    profile = await profiles.load_profile(db, profile_id, user)
+    return await ledger_documents.pdf_response(db, profile.id, term_kind, sheet_id, kind)
 
 
 @router.put("/{profile_id}/client-terms", response_model=ClientTermsRead)
