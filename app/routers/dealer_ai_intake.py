@@ -2054,6 +2054,8 @@ class DealerAILeadRow(BaseModel):
     mca_refinance_policy: dict[str, Any] | None = None
     variant: str
     requested_program_name: str | None = None
+    requested_program_names: list[str] = Field(default_factory=list)
+    requested_program_keys: list[str] = Field(default_factory=list)
     client_id: UUID | None = None
     bucket_id: UUID
     bucket_name: str
@@ -9205,9 +9207,12 @@ def _lead_row(
         if not _is_package_readiness_output(file)
     ]
     missing_docs = _missing_required_docs(intake.bucket)
+    requested_programs = funding_requests.requested_programs(intake)
     return DealerAILeadRow(
         id=intake.id,
         requested_program_name=(_intake_state(intake).get("requested_funding_program") or {}).get("name"),
+        requested_program_names=[item["name"] for item in requested_programs if item.get("name")],
+        requested_program_keys=[item["program_key"] for item in requested_programs if item.get("program_key")],
         mca_refinance_policy=(mca_refinance_policy.evaluate(intake, bucket=intake.bucket) if mca_refinance_policy.is_mca_refinance(intake, intake.bucket) else None),
         variant=intake.variant,
         client_id=intake.client_id,

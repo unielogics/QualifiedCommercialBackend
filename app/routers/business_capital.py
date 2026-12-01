@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
-from app.routers.arf import ReferralCreate, save_contact_referral
+from app.routers.arf import ReadinessFocus, ReferralCreate, save_contact_referral
 from app.services.merchant_activities import find_activity
 
 public_router = APIRouter(prefix="/public/business-capital", tags=["business-capital"])
@@ -70,6 +70,7 @@ class ContactRequest(BaseModel):
     industry_slug: Literal["plumbing-business", "electrical-contractor", "hvac-business"] | None = None
     merchant_industry_id: str | None = Field(default=None, max_length=80)
     merchant_naics_code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
+    readiness_focus: ReadinessFocus | None = None
     source: str | None = Field(default=None, max_length=160)
     campaign: str | None = Field(default=None, max_length=160)
     partner: str | None = Field(default=None, max_length=160)
@@ -86,9 +87,13 @@ async def catalog():
 
 @public_router.post("/referrals", status_code=status.HTTP_201_CREATED)
 async def referral(payload: ContactRequest, db: AsyncSession = Depends(get_db)):
-    values = payload.model_dump(exclude={"product_slug", "industry_slug", "merchant_industry_id", "merchant_naics_code"})
+    values = payload.model_dump(exclude={"product_slug", "industry_slug", "merchant_industry_id", "merchant_naics_code", "readiness_focus"})
     values["program_key"] = PRODUCT_KEYS.get(payload.product_slug)
     values["industry_key"] = INDUSTRY_KEYS.get(payload.industry_slug)
+    if payload.readiness_focus:
+        if any((payload.product_slug, payload.industry_slug, payload.merchant_industry_id, payload.merchant_naics_code)):
+            raise HTTPException(422, "Use this contact request for a readiness review only.")
+        return await save_contact_referral(ReferralCreate(**values), db, readiness_focus=payload.readiness_focus)
     if payload.merchant_industry_id or payload.merchant_naics_code:
         from app.routers.quidity_reviews import naics_codes, processing_industries
 

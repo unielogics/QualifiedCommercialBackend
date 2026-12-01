@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 # ruff: noqa: B008
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
@@ -100,20 +102,59 @@ async def referral(payload: ReferralCreate, db: AsyncSession = Depends(get_db)):
     return await save_contact_referral(payload, db)
 
 
-async def save_contact_referral(payload: ReferralCreate, db: AsyncSession, *, merchant_context: dict | None = None):
+ReadinessFocus = Literal["tax_records", "funding_preparation", "both"]
+READINESS_FOCUS_LABELS = {
+    "tax_records": "tax records",
+    "funding_preparation": "funding preparation",
+    "both": "tax records and funding preparation",
+}
+
+
+async def save_contact_referral(
+    payload: ReferralCreate, db: AsyncSession, *,
+    merchant_context: dict | None = None, readiness_focus: ReadinessFocus | None = None,
+):
     """Save contact-only intake; this never authorizes hosted financial intake."""
-    existing = (await db.execute(select(ARFReferral).where(ARFReferral.idempotency_key == str(payload.idempotency_key)).with_for_update())).scalar_one_or_none()
-    if existing:
+    category = "arf_external"
+    purpose = "Business financing review request"
+    consent_version = "arf-contact-referral-v1"
+    activity_kind = "arf.referral_captured"
+    activity_summary = "ARF financing review contact request received"
+    receipt = "Your financing review request is with our team."
+    fingerprint = None
+    if readiness_focus:
+        category = "tax_funding_readiness"
+        purpose = f"Tax and funding readiness review — {READINESS_FOCUS_LABELS[readiness_focus]}"
+        consent_version = "tax-funding-readiness-contact-v1"
+        activity_kind = "tax_funding_readiness.requested"
+        activity_summary = purpose
+        receipt = "Your readiness review request is with our team."
+        values = payload.model_dump(mode="json", exclude={"idempotency_key"}) | {"focus": readiness_focus}
+        fingerprint = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    elif merchant_context:
+        category = "merchant_processing"
+        purpose = "Merchant processing fee review"
+        consent_version = "processing-fee-review-v1"
+        activity_kind = "merchant_processing.fee_review"
+        activity_summary = "Merchant processing fee review requested"
+
+    def validate_retry(existing: ARFReferral) -> None:
         if existing.email.casefold() != str(payload.email).casefold():
             raise HTTPException(409, "Start a new contact request for another recipient")
-        return {"status": "received", "message": "Your financing review request is already with our team."}
-    category = "merchant_processing" if merchant_context else "arf_external"
-    program_key = category if merchant_context else payload.program_key
+        if (existing.attribution or {}).get("readiness_request_hash") != fingerprint:
+            raise HTTPException(409, "The contact request changed. Start a new request.")
+
+    existing = (await db.execute(select(ARFReferral).where(ARFReferral.idempotency_key == str(payload.idempotency_key)).with_for_update())).scalar_one_or_none()
+    if existing:
+        validate_retry(existing)
+        return {"status": "received", "message": receipt}
+    program_key = payload.program_key if category == "arf_external" else category
     client = Client(name=payload.full_name.strip(), email=str(payload.email), phone=payload.phone, referral_source=category)
     bucket = Bucket(
         name=(payload.business_name or payload.full_name).strip(), client_name=payload.full_name.strip(),
         bucket_type="business_capital_referral", status="collecting_documents",
-        purpose="Merchant processing fee review" if merchant_context else "Business financing review request",
+        purpose=purpose,
+        ai_context={"variant": "main_street_v1", "readiness_focus": readiness_focus} if readiness_focus else None,
     )
     db.add_all([client, bucket])
     await db.flush()
@@ -121,6 +162,7 @@ async def save_contact_referral(payload: ReferralCreate, db: AsyncSession, *, me
         client_id=client.id, primary_bucket_id=bucket.id, vertical="main_street", funding_category=category,
         industry=((merchant_context.get("label") or "")[:80] or None) if merchant_context else payload.industry_key,
         naics_code=merchant_context.get("naics") if merchant_context else None,
+        communication_locale=payload.locale,
         is_draft=True,
     )
     db.add(profile)
@@ -128,32 +170,36 @@ async def save_contact_referral(payload: ReferralCreate, db: AsyncSession, *, me
     attribution = {key: value for key, value in {
         "source": payload.source, "campaign": payload.campaign, "partner": payload.partner,
         "processing_activity": merchant_context,
+        "readiness_focus": readiness_focus, "readiness_request_hash": fingerprint,
+        "locale": payload.locale if readiness_focus else None,
     }.items() if value}
     db.add(ARFReferral(
         idempotency_key=str(payload.idempotency_key), profile_id=profile.id, full_name=payload.full_name.strip(),
         email=str(payload.email), phone=payload.phone, business_name=payload.business_name, program_key=program_key,
         industry_key=merchant_context.get("id") if merchant_context else payload.industry_key,
         attribution=attribution, consented_at=datetime.now(UTC),
-        consent_version="processing-fee-review-v1" if merchant_context else "arf-contact-referral-v1",
+        consent_version=consent_version,
     ))
     db.add(Activity(
         actor_label="public_referral",
-        kind="merchant_processing.fee_review" if merchant_context else "arf.referral_captured",
-        summary="Merchant processing fee review requested" if merchant_context else "ARF financing review contact request received",
-        payload={"profile_id": str(profile.id), "channel": category if merchant_context else arf_channel.CHANNEL_KEY,
-                 "program_key": program_key},
+        client_id=client.id,
+        kind=activity_kind,
+        summary=activity_summary,
+        payload={"profile_id": str(profile.id), "channel": category, "program_key": program_key,
+                 **({"readiness_focus": readiness_focus} if readiness_focus else {})},
     ))
     try:
         await email_marketing.enroll(db, email=payload.email, consent=payload.email_marketing_consent,
-                                     source="business_capital_referral", program=program_key,
+                                     source=category if readiness_focus else "business_capital_referral", program=program_key,
                                      outcome="inquiry_received", client_id=client.id, locale=payload.locale)
         await db.commit()
     except IntegrityError:
         await db.rollback()
         existing = (await db.execute(select(ARFReferral).where(ARFReferral.idempotency_key == str(payload.idempotency_key)))).scalar_one_or_none()
-        if existing is None or existing.email.casefold() != str(payload.email).casefold():
+        if existing is None:
             raise HTTPException(409, "This contact request could not be saved; please start a new request") from None
-    return {"status": "received", "message": "Your financing review request is with our team."}
+        validate_retry(existing)
+    return {"status": "received", "message": receipt}
 
 
 @admin_router.get("/configuration")

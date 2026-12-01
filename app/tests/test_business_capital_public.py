@@ -7,10 +7,19 @@ import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from pydantic import ValidationError
+from sqlalchemy import func, select
 
 from app.db import get_db
+from app.enums import Role
+from app.models.activity import Activity
+from app.models.application_profile import ApplicationProfile
+from app.models.arf_channel import ARFReferral
+from app.models.bucket import Bucket
+from app.models.client import Client
 from app.routers import business_capital
+from app.routers.operator_files import _bucket_rows
 from app.services import funding_programs
+from app.tests._sqlite_schema import sqlite_session, sqlite_template
 
 
 @pytest.mark.asyncio
@@ -91,3 +100,44 @@ async def test_merchant_processing_accepts_all_public_activities_before_financin
                 **base, merchant_industry_id=activity_id, merchant_naics_code=naics
             ), object())
         assert exc.value.status_code == 422
+
+
+@pytest.fixture(scope="module")
+def readiness_database(tmp_path_factory):
+    return sqlite_template(tmp_path_factory, "tax_funding_readiness_contacts")
+
+
+@pytest.mark.asyncio
+async def test_readiness_contact_is_visible_to_staff_and_idempotent(readiness_database, tmp_path):
+    async with sqlite_session(readiness_database, tmp_path) as db:
+        app = FastAPI()
+        app.include_router(business_capital.public_router)
+        app.dependency_overrides[get_db] = lambda: db
+        payload = {"idempotency_key": str(uuid4()), "full_name": "Sample Owner", "email": "owner@example.com",
+                   "business_name": "Example Market", "consent": True, "readiness_focus": "tax_records",
+                   "locale": "es", "campaign": "tax-and-funding-readiness", "source": "readiness-page"}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            submit = "/public/business-capital/referrals"
+            first = await client.post(submit, json=payload)
+            assert first.status_code == 201 and first.json()["status"] == "received"
+            assert (await client.post(submit, json=payload)).json() == first.json()
+            for changes in ({"readiness_focus": "both"}, {"readiness_focus": None}, {"email": "another@example.com"}):
+                assert (await client.post(submit, json=payload | changes)).status_code == 409
+            for changes in ({"consent": False}, {"readiness_focus": "other"}, {"industry_slug": "hvac-business"},
+                            {"merchant_industry_id": "other"}, {"product_slug": "business-line-of-credit"}):
+                assert (await client.post(submit, json=payload | changes)).status_code == 422
+
+        for model in (Client, Bucket, ARFReferral, Activity, ApplicationProfile):
+            assert await db.scalar(select(func.count()).select_from(model)) == 1
+        referral = await db.scalar(select(ARFReferral))
+        assert referral.attribution["campaign"] == payload["campaign"]
+        assert referral.attribution["readiness_focus"] == payload["readiness_focus"]
+        assert referral.consent_version == "tax-funding-readiness-contact-v1" and referral.consented_at
+        profile = await db.get(ApplicationProfile, referral.profile_id)
+        activity = await db.scalar(select(Activity))
+        assert profile.communication_locale == "es" and profile.funding_category == "tax_funding_readiness"
+        assert activity.kind == "tax_funding_readiness.requested" and activity.client_id == profile.client_id
+        rows = await _bucket_rows(SimpleNamespace(role=Role.SUPER_ADMIN), db)
+        assert len(rows) == 1 and rows[0].bucket_id == profile.primary_bucket_id
+        assert rows[0].title == "Example Market" and rows[0].vertical == "main_street"
+        assert rows[0].subtitle == "Tax and funding readiness review — tax records"
