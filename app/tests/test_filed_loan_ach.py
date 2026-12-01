@@ -34,6 +34,9 @@ from app.tests._sqlite_schema import sqlite_session, sqlite_template
 
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
+    # Register the foreign-key target of the mandate proof delivery record.
+    from app.models import message_send  # noqa: F401
+
     return sqlite_template(tmp_path_factory, "filed_schedule")
 
 
