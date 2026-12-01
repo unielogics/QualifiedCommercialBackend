@@ -2837,14 +2837,16 @@ async def get_debt_paydowns(
 async def refresh_debt_paydowns(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
     """Carry every file's debts forward now instead of waiting for the weekly run.
 
-    Arithmetic over the debt rows only: nothing is sent, read or reviewed.
+    Arithmetic over the debt rows only: no document is read and nothing is
+    reviewed. A file that begins to stand out is announced to the rest of the
+    desk as the weekly run would; the person who pressed the button is not.
     """
 
     if user.role not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Debt paydowns are a desk view")
     from app.services import debt_outlook
 
-    report = await debt_outlook.sweep(db)
+    report = await debt_outlook.sweep(db, actor=user)
     await db.commit()
     return {**await debt_outlook.watch_list(db), "report": report}
 

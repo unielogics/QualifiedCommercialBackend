@@ -10,8 +10,18 @@ list the files that stand out.
 It is deliberately light. One query reads every debt row, the arithmetic runs
 in memory, and one row per file is rewritten. No model is called, no document
 is read, and nothing a review, a package or the debt schedule itself reads is
-touched: the run writes only its own table, so it cannot make a file look
-changed to anything else.
+touched, so the run cannot make a file look changed to anything else.
+
+Telling the desk
+----------------
+The day a file begins to stand out, the desk is told (``tell_desk``): one
+desk-only line on the file's timeline, and one notice in the app for the super
+admins and the underwriters seated on the file, which opens the file on its
+Financials tab. No push and no email: the reading is taken in the small hours
+and nothing in it is urgent. A file is announced once per stretch of standing
+out and not again within ``ALERT_QUIET``, and a file the list would not show is
+never announced. Beyond the readings these two rows are all the run writes;
+neither is anything a review reads.
 
 Which debts count
 -----------------
@@ -36,6 +46,7 @@ from app.dealer_os.models import DealerDebt
 from app.models.application_profile import ApplicationProfile
 from app.models.bucket import Bucket
 from app.models.debt_paydown_snapshot import DebtPaydownSnapshot
+from app.models.file_event import VISIBILITY_DESK, FileEvent
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.services import debt_paydown, intake_lifecycle
 from app.services.local_time import firm_today
@@ -49,6 +60,29 @@ LISTED = (debt_paydown.READY, debt_paydown.SOON)
 #: missed (a deploy, a restart) be made up the next one.
 RUN_EVERY = timedelta(days=7)
 LIST_LIMIT = 200
+#: A file that began to stand out this recently is marked new on the list and
+#: comes before the longer-standing ones: it is what the last notice was about.
+NEW_FOR = timedelta(days=7)
+
+#: The timeline line written the day a file's paydowns begin to stand out.
+ALERT_KIND = "debt.paydowns_stand_out"
+ALERT_TITLE = "Debts have paid down enough for another look"
+#: The notice for one file follows the timeline's own naming (``file.<kind>``),
+#: so the file's unread updates count it and marking the file read clears it.
+ALERT_EVENT = f"file.{ALERT_KIND}"
+#: The one notice the desk gets when a run finds many files at once.
+ALERT_SUMMARY_EVENT = "debt_paydowns.stand_out"
+ALERT_ACTOR = "Qualified Commercial"
+#: A file is announced when it begins to stand out, and not again for this long
+#: whatever its reading does in between (a schedule typed again and corrected,
+#: a debt removed and put back).
+ALERT_QUIET = timedelta(days=28)
+#: Up to this many files in one run are announced one notice each. Beyond it
+#: (the first reading on a new database, a change of rules) the desk gets one
+#: notice naming them; the underwriters seated on a file still get their own.
+ALERT_EACH_UP_TO = 3
+#: Where the one notice for many files leads: the desk's list.
+LIST_LINK = "/#debt-paydowns"
 
 _ROW_FIELDS = (
     "id",
@@ -91,6 +125,156 @@ async def debts_by_profile(db: AsyncSession, profile_ids: list[UUID] | None = No
     return grouped
 
 
+def file_link(intake_id: Any) -> str:
+    """The file, opened on its Financials tab (the coverage plan comes first there)."""
+    return f"/files/{intake_id}?section=financials"
+
+
+def _listable() -> tuple[Any, ...]:
+    """A file the desk's list shows: its intake and its room are both live."""
+    return (
+        PublicUnderwritingIntake.archived_at.is_(None),
+        PublicUnderwritingIntake.delete_requested_at.is_(None),
+        Bucket.archived_at.is_(None),
+    )
+
+
+def _file_name(intake: Any) -> str:
+    return (getattr(intake, "business_name", None) or getattr(intake, "full_name", None) or "A file").strip() or "A file"
+
+
+def _actor_id(actor: Any) -> UUID | None:
+    if actor is None or isinstance(actor, UUID):
+        return actor
+    found = getattr(actor, "id", None)
+    return found if isinstance(found, UUID) else None
+
+
+async def tell_desk(
+    db: AsyncSession,
+    newly: list[tuple[UUID, dict[str, Any]]],
+    *,
+    now: datetime | None = None,
+    actor: Any = None,
+) -> int:
+    """Tell the desk about the files whose paydowns have just begun to stand out.
+
+    ``newly`` is each file's profile id with the reading that made it stand
+    out. ``actor`` is the person whose own action took the reading (Update now,
+    a corrected balance day): they are looking at the result already, so they
+    get no notice. The timeline line is the system's either way.
+
+    Returns how many files were announced. Never raises: the readings are kept
+    whatever happens to the notices.
+    """
+    if not newly:
+        return 0
+    try:
+        async with db.begin_nested():
+            return await _tell_desk(db, newly, now=now or datetime.now(UTC), actor_id=_actor_id(actor))
+    except Exception:  # noqa: BLE001 - a notice must never undo a reading
+        log.exception("debt_outlook: telling the desk failed; the readings are kept")
+        return 0
+
+
+async def _tell_desk(db: AsyncSession, newly: list[tuple[UUID, dict[str, Any]]], *, now: datetime, actor_id: UUID | None) -> int:
+    from app.enums import Role
+    from app.services import file_events, file_team
+    from app.services.notifications import notify_users, users_with_roles
+
+    readings = dict(newly)
+    told_lately = set(
+        (
+            await db.execute(
+                select(FileEvent.profile_id).where(
+                    FileEvent.kind == ALERT_KIND,
+                    FileEvent.profile_id.in_(list(readings)),
+                    FileEvent.created_at >= now - ALERT_QUIET,
+                )
+            )
+        ).scalars()
+    )
+    rows = (
+        await db.execute(
+            select(ApplicationProfile, PublicUnderwritingIntake)
+            .join(PublicUnderwritingIntake, PublicUnderwritingIntake.id == ApplicationProfile.intake_id)
+            .join(Bucket, Bucket.id == PublicUnderwritingIntake.bucket_id)
+            .where(ApplicationProfile.id.in_(list(readings)), *_listable())
+            .order_by(PublicUnderwritingIntake.business_name, PublicUnderwritingIntake.id)
+        )
+    ).all()
+    fresh = [(profile, intake, readings[profile.id]) for profile, intake in rows if profile.id not in told_lately]
+    if not fresh:
+        return 0
+
+    admins = {user.id for user in await users_with_roles(db, Role.SUPER_ADMIN)}
+    desk_roles = {role.value for role in file_team.DESK_ROLES}
+    together = len(fresh) > ALERT_EACH_UP_TO
+    for profile, intake, reading in fresh:
+        team = await file_team.team_for(db, profile)
+        # The notice names lenders and figures, so a seat alone is not enough: the
+        # person must still hold a desk role today.
+        seated = {member.user_id for member in team.underwriters if member.role in desk_roles}
+        event = await file_events.emit(
+            db,
+            kind=ALERT_KIND,
+            visibility=VISIBILITY_DESK,
+            title=ALERT_TITLE,
+            body=reading["headline"],
+            profile=profile,
+            actor_label=ALERT_ACTOR,
+            target_type="intake",
+            target_id=intake.id,
+            meta={
+                "signals": [signal["key"] for signal in reading["signals"]],
+                "tracked": reading["tracked"],
+                "paid_since": reading["paid_since"],
+            },
+            # Everyone the timeline would ping is told below (or not at all), with
+            # the file's name and a link to its Financials tab.
+            already_notified=team.user_ids(agent=False) | admins,
+        )
+        people = (seated - admins) if together else (seated | admins)
+        if not people:
+            continue
+        await notify_users(
+            db,
+            recipient_ids=people,
+            event_type=ALERT_EVENT,
+            category="file",
+            title=f"{_file_name(intake)[:150]}: debts have paid down enough for another look",
+            body=reading["headline"],
+            target_type=file_events.TARGET_TYPE,
+            target_id=str(profile.id),
+            deep_link=file_link(intake.id),
+            meta={
+                "profile_id": str(profile.id),
+                "intake_id": str(intake.id),
+                "kind": ALERT_KIND,
+                **({"event_id": str(event.id)} if event is not None else {}),
+            },
+            push=False,
+            actor_user_id=actor_id,
+        )
+    if together and admins:
+        named = [f"{_file_name(intake)}: {reading['headline']}" for _profile, intake, reading in fresh[:6]]
+        if len(fresh) > 6:
+            named.append(f"and {len(fresh) - 6} more on the list")
+        await notify_users(
+            db,
+            recipient_ids=admins,
+            event_type=ALERT_SUMMARY_EVENT,
+            category="underwriting",
+            title=f"{len(fresh)} files' debts have paid down enough for another look",
+            body="\n".join(named),
+            deep_link=LIST_LINK,
+            meta={"files": len(fresh), "intake_ids": [str(intake.id) for _profile, intake, _reading in fresh]},
+            push=False,
+            actor_user_id=actor_id,
+        )
+    return len(fresh)
+
+
 def _apply(snapshot: DebtPaydownSnapshot, reading: dict[str, Any], *, today: date, now: datetime) -> None:
     was_ready = snapshot.status == debt_paydown.READY and snapshot.ready_since is not None
     snapshot.status = reading["status"]
@@ -110,17 +294,20 @@ def _apply(snapshot: DebtPaydownSnapshot, reading: dict[str, Any], *, today: dat
     snapshot.signals = reading["signals"]
 
 
-async def sweep(db: AsyncSession, *, today: date | None = None, now: datetime | None = None) -> dict[str, int]:
+async def sweep(db: AsyncSession, *, today: date | None = None, now: datetime | None = None, actor: Any = None) -> dict[str, int]:
     """Carry every file's debts forward and rewrite its reading.
 
     A file whose schedule no longer has a debt that counts loses its reading,
-    so the list never shows a file for debts it no longer carries.
+    so the list never shows a file for debts it no longer carries. The files
+    that begin to stand out in this run are announced to the desk
+    (``tell_desk``); ``actor`` is the person who asked for the run, if anyone.
     """
     today = today or firm_today()
     now = now or datetime.now(UTC)
     grouped = await debts_by_profile(db)
     existing = {row.profile_id: row for row in (await db.execute(select(DebtPaydownSnapshot))).scalars()}
-    report = {"files": 0, "ready": 0, "soon": 0, "newly_ready": 0, "removed": 0}
+    report = {"files": 0, "ready": 0, "soon": 0, "newly_ready": 0, "removed": 0, "announced": 0}
+    newly: list[tuple[UUID, dict[str, Any]]] = []
     for profile_id, rows in grouped.items():
         reading = debt_paydown.outlook(rows, today=today)
         if not reading["debts"]:
@@ -134,21 +321,30 @@ async def sweep(db: AsyncSession, *, today: date | None = None, now: datetime | 
         report["files"] += 1
         if reading["status"] == debt_paydown.READY:
             report["ready"] += 1
-            report["newly_ready"] += 0 if was_ready else 1
+            if not was_ready:
+                report["newly_ready"] += 1
+                newly.append((profile_id, reading))
         elif reading["status"] == debt_paydown.SOON:
             report["soon"] += 1
     for stale in existing.values():
         await db.delete(stale)
         report["removed"] += 1
     await db.flush()
+    report["announced"] = await tell_desk(db, newly, now=now, actor=actor)
     return report
 
 
-async def refresh_profile(db: AsyncSession, profile_id: UUID, *, today: date | None = None, now: datetime | None = None) -> str | None:
+async def refresh_profile(
+    db: AsyncSession, profile_id: UUID, *, today: date | None = None, now: datetime | None = None, actor: Any = None
+) -> str | None:
     """Take one file's reading again, after something the weekly run would only
     see next week (the desk corrected the day a balance is from). Does not
-    commit. Returns the file's status, or None when it has no debt that counts."""
+    commit. Returns the file's status, or None when it has no debt that counts.
+
+    A file that begins to stand out here is announced like one the weekly run
+    finds; ``actor``, the person who made the change, gets no notice."""
     today = today or firm_today()
+    now = now or datetime.now(UTC)
     rows = (await debts_by_profile(db, [profile_id])).get(profile_id) or []
     reading = debt_paydown.outlook(rows, today=today) if rows else None
     snapshot = await db.get(DebtPaydownSnapshot, profile_id)
@@ -157,11 +353,14 @@ async def refresh_profile(db: AsyncSession, profile_id: UUID, *, today: date | N
             await db.delete(snapshot)
             await db.flush()
         return None
+    was_ready = snapshot is not None and snapshot.status == debt_paydown.READY
     if snapshot is None:
         snapshot = DebtPaydownSnapshot(profile_id=profile_id, status=reading["status"], computed_on=today)
         db.add(snapshot)
-    _apply(snapshot, reading, today=today, now=now or datetime.now(UTC))
+    _apply(snapshot, reading, today=today, now=now)
     await db.flush()
+    if reading["status"] == debt_paydown.READY and not was_ready:
+        await tell_desk(db, [(profile_id, reading)], now=now, actor=actor)
     return reading["status"]
 
 
@@ -213,26 +412,28 @@ def _money(value: Any) -> float | None:
     return None if value is None else float(value)
 
 
+def is_new(status: str, ready_since: date | None, today: date) -> bool:
+    """Whether a file began to stand out within the last ``NEW_FOR``."""
+    return status == debt_paydown.READY and ready_since is not None and timedelta(0) <= today - ready_since < NEW_FOR
+
+
 async def watch_list(
-    db: AsyncSession, *, statuses: tuple[str, ...] = LISTED, limit: int = LIST_LIMIT
+    db: AsyncSession, *, statuses: tuple[str, ...] = LISTED, limit: int = LIST_LIMIT, today: date | None = None
 ) -> dict[str, Any]:
-    """The files whose paydowns stand out, the longest-standing first.
+    """The files whose paydowns stand out: the ones that began to this week
+    first (``is_new``), then the longest-standing.
 
     Read from the weekly readings, so opening the list costs one query. A file
     with no live intake (archived, or flagged for removal) is left out.
     """
+    today = today or firm_today()
     rows = (
         await db.execute(
             select(DebtPaydownSnapshot, ApplicationProfile, PublicUnderwritingIntake, Bucket)
             .join(ApplicationProfile, ApplicationProfile.id == DebtPaydownSnapshot.profile_id)
             .join(PublicUnderwritingIntake, PublicUnderwritingIntake.id == ApplicationProfile.intake_id)
             .join(Bucket, Bucket.id == PublicUnderwritingIntake.bucket_id)
-            .where(
-                DebtPaydownSnapshot.status.in_(statuses),
-                PublicUnderwritingIntake.archived_at.is_(None),
-                PublicUnderwritingIntake.delete_requested_at.is_(None),
-                Bucket.archived_at.is_(None),
-            )
+            .where(DebtPaydownSnapshot.status.in_(statuses), *_listable())
             .order_by(DebtPaydownSnapshot.status, DebtPaydownSnapshot.ready_since, DebtPaydownSnapshot.paid_since.desc())
             .limit(limit)
         )
@@ -260,6 +461,7 @@ async def watch_list(
                 "workspace_state_reason": reason,
                 "status": snapshot.status,
                 "ready_since": snapshot.ready_since,
+                "is_new": is_new(snapshot.status, snapshot.ready_since, today),
                 "computed_on": snapshot.computed_on,
                 "debts": snapshot.debts,
                 "tracked": snapshot.tracked,
@@ -282,10 +484,13 @@ async def watch_list(
             }
         )
     order = {status: index for index, status in enumerate((debt_paydown.READY, debt_paydown.SOON, debt_paydown.WATCH, debt_paydown.UNKNOWN))}
-    files.sort(key=lambda item: (order.get(item["status"], 9), item["ready_since"] or date.max, -(item["paid_since"] or 0)))
+    files.sort(
+        key=lambda item: (order.get(item["status"], 9), not item["is_new"], item["ready_since"] or date.max, -(item["paid_since"] or 0))
+    )
     return {
         "computed_at": computed_at,
         "ready": sum(1 for item in files if item["status"] == debt_paydown.READY),
+        "new": sum(1 for item in files if item["is_new"]),
         "soon": sum(1 for item in files if item["status"] == debt_paydown.SOON),
         "thresholds": {
             "advance_paid_pct": debt_paydown.ADVANCE_READY_PAID_PCT,

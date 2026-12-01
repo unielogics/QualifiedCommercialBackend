@@ -59,6 +59,10 @@ existing reassign actions. The desk adds or removes collaborator agents through
   `note.added`, `review.completed`, `offer.sent`, `offer.answered`.
   A title says what happened; a row never carries a message body, a note or a
   review body.
+  `debt.paydowns_stand_out` is a `desk` row written the day a file's debts have
+  paid down enough to be worth another look (`services/debt_outlook.py`); its
+  notice opens the file on its Financials tab (`/files/{id}?section=financials`)
+  and is never pushed or emailed.
 - **Paging.** `before` pages back; `since` fetches what arrived after a timestamp.
 - **Read state.** `POST …/timeline/seen` marks the caller's in-app rows for that
   file read. Unread comes from the same notifications the bell shows

@@ -675,7 +675,7 @@ LIFECYCLE_ORDER = (
 ACTIVITY_GROUPS: dict[str, tuple[str, ...]] = {
     "documents": ("document.", "requirement.", "forms."),
     "messages": ("message.", "sms.", "offer."),
-    "status": ("status.", "review.", "team.", "note."),
+    "status": ("status.", "review.", "team.", "note.", "debt."),
 }
 
 

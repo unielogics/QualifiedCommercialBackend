@@ -2975,7 +2975,7 @@ async def set_debt_balance_dates(
             f"Set the day {len(changed)} balance(s) on the debt schedule are from ({listed}{more})",
         )
         # The desk's list of paydowns reads a weekly reading; this file's is taken again now.
-        await debt_outlook.refresh_profile(db, profile.id)
+        await debt_outlook.refresh_profile(db, profile.id, actor=user)
         await db.commit()
     return FinancialCockpitRead(**await financial_cockpit.load_cockpit(db, profile))
 
