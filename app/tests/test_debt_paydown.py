@@ -198,6 +198,44 @@ def test_some_balances_are_shown_as_stated_and_say_why(changes, status):
     assert today["balance"] is None and today["note"]
 
 
+def test_a_loan_whose_start_date_has_not_come_yet_is_shown_as_stated():
+    # The schedule says the advance starts tomorrow: a slip, or a loan still to come.
+    # Either way nothing has been paid, so nothing is counted and no share is claimed.
+    today = paydown.project(_advance(originated_on=date(2026, 12, 2)), today=TODAY)
+    assert today["status"] == paydown.NOT_STARTED
+    assert today["balance"] is None and today["payments"] is None and today["paid_pct"] is None
+    assert today["stated_balance"] == 60_000
+    assert today["note"] == "The start date on the schedule has not come yet, so no payment is counted. Check that date."
+    # The day it starts, it is carried forward like any other (no payment has come due yet).
+    starting = paydown.project(_advance(originated_on=TODAY), today=TODAY)
+    assert starting["status"] == paydown.ESTIMATED and starting["balance"] == 60_000
+
+
+def test_no_payment_is_counted_before_the_loan_started():
+    # The balance was written down on Sep 1 and the schedule says the advance started on Nov 2:
+    # the figure is the opening balance, and payments run from Nov 2, not from Sep 1.
+    since_start = paydown.payments_between(date(2026, 11, 2), TODAY, "daily")
+    since_stated = paydown.payments_between(date(2026, 9, 1), TODAY, "daily")
+    assert 0 < since_start < since_stated
+    today = paydown.project(_advance(originated_on=date(2026, 11, 2)), today=TODAY)
+    assert today["status"] == paydown.ESTIMATED and today["as_of"] == "2026-09-01"
+    assert today["payments"] == since_start
+    assert today["balance"] == 60_000 - since_start * 500
+    assert "Payments are counted from the start date on the schedule" in today["note"]
+    # The last payment is counted from the start date too.
+    whole = paydown.project(_advance(originated_on=date(2026, 11, 2), balance=500 * (since_start + 5)), today=TODAY)
+    assert whole["payoff_on"] == paydown.project(_advance(balance_as_of=date(2026, 11, 2), balance=500 * (since_start + 5)), today=TODAY)["payoff_on"]
+    # A start date on or before the day the balance was stated changes nothing.
+    usual = paydown.project(_advance(originated_on=date(2026, 3, 2)), today=TODAY)
+    assert usual["payments"] == since_stated and "start date" not in (usual["note"] or "")
+
+
+def test_a_loan_that_has_not_started_is_not_counted_as_tracked():
+    view = paydown.outlook([_advance(originated_on=date(2026, 12, 2))], today=TODAY)
+    assert view["status"] == paydown.UNKNOWN and view["signals"] == []
+    assert view["tracked"] == 0 and view["stated_total"] == view["estimated_total"] == 60_000
+
+
 def test_a_balance_stated_today_has_not_moved():
     today = paydown.project(_advance(balance_as_of=TODAY), today=TODAY)
     assert today["balance"] == 60_000 and today["payments"] == 0 and today["days"] == 0

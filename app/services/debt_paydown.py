@@ -17,6 +17,10 @@ How a balance is carried forward
 * Payments are counted from that day to today in the row's own rhythm:
   every weekday that is not a bank holiday, every seven days, every fourteen
   days, or once for each whole month.
+* No payment is counted before the loan started. When the schedule's start
+  date is after the day the balance was stated, the clock starts at the
+  start date instead; when the start date has not come yet, nothing is
+  counted and the balance is shown as stated.
 * An advance (and any debt priced by a factor) owes a fixed total, so every
   payment comes off the balance in full.
 * A loan with an interest rate is amortised payment by payment: the interest
@@ -46,7 +50,7 @@ from app.services import debt_types
 #: Raise this whenever the thresholds or the wording of a signal change. A reading
 #: stores the version it was made under, and readings made under an older one are
 #: taken again shortly after the next start instead of waiting for the weekly run.
-RULES_VERSION = 2
+RULES_VERSION = 3
 
 #: An advance this far repaid is one most funders will refinance or renew.
 ADVANCE_READY_PAID_PCT = 50.0
@@ -66,6 +70,8 @@ NEEDS_DATE = "needs_date"
 NEEDS_PAYMENT = "needs_payment"
 NEEDS_RATE = "needs_rate"
 NO_BALANCE = "no_balance"
+#: The schedule's start date for the loan has not come yet.
+NOT_STARTED = "not_started"
 
 READY = "ready"
 SOON = "soon"
@@ -87,6 +93,7 @@ _STATUS_WORDS = {
     NEEDS_PAYMENT: "Needs a payment amount to be carried forward.",
     NEEDS_RATE: "Needs an interest rate to be carried forward.",
     NO_BALANCE: "No balance on file.",
+    NOT_STARTED: "The start date on the schedule has not come yet, so no payment is counted. Check that date.",
 }
 
 
@@ -306,6 +313,7 @@ def project(row: Mapping[str, Any], *, today: date) -> dict[str, Any]:
     payment, frequency = _payment(row)
     original, factor, rate = _num(row.get("original_amount")), _num(row.get("factor_rate")), _num(row.get("rate"))
     maturity = _day(row.get("maturity_on") or row.get("maturity_date"))
+    started = _day(row.get("originated_on"))
     out: dict[str, Any] = {
         "on": today.isoformat(),
         "as_of": as_of.isoformat() if as_of else None,
@@ -335,7 +343,7 @@ def project(row: Mapping[str, Any], *, today: date) -> dict[str, Any]:
 
     def cannot(status: str) -> dict[str, Any]:
         out["status"], out["note"] = status, _STATUS_WORDS[status]
-        if stated is not None and status not in {NO_BALANCE, REVOLVING}:
+        if stated is not None and status not in {NO_BALANCE, REVOLVING, NOT_STARTED}:
             # Still worth saying how far along it was on the day it was stated.
             out["paid_pct"], out["paid_pct_basis"] = _paid_share(kind, original, factor, stated)
         return out
@@ -348,13 +356,20 @@ def project(row: Mapping[str, Any], *, today: date) -> dict[str, Any]:
         return cannot(DELINQUENT)
     if as_of is None:
         return cannot(NEEDS_DATE)
+    if started is not None and started > today:
+        # A loan cannot have been paid before it started. The date is a slip on the
+        # schedule or the loan is still to come; either way nothing has been paid.
+        return cannot(NOT_STARTED)
     if payment is None:
         return cannot(NEEDS_PAYMENT)
     if kind == AMORTIZING and rate is None:
         return cannot(NEEDS_RATE)
 
     per_period = 0.0 if kind == ADVANCE else (rate or 0.0) / 100 / _PERIODS_PER_YEAR[frequency]
-    due = payments_between(as_of, today, frequency)
+    # No payment falls due before the loan started: a balance written down ahead of
+    # the start date is the opening balance, and the clock runs from that date.
+    clock = started if started is not None and started > as_of else as_of
+    due = payments_between(clock, today, frequency)
     balance, made = _run(stated, payment, due, per_period_rate=per_period)
     if stated > 0.005 and payment <= stated * per_period:
         # Every payment goes to interest: the balance is not falling.
@@ -377,17 +392,19 @@ def project(row: Mapping[str, Any], *, today: date) -> dict[str, Any]:
     if out["status"] == ESTIMATED and balance > 0:
         _left, more = _run(balance, payment, _MAX_PAYMENTS, per_period_rate=per_period)
         if _left <= 0:
-            # Payments fall due in step with the day the balance was stated,
+            # Payments fall due in step with the day the clock started,
             # so the last one is counted from there, not from today.
-            finish = _date_after(as_of, made + more, frequency)
+            finish = _date_after(clock, made + more, frequency)
             out["payoff_on"] = finish.isoformat()
             out["months_left"] = round((finish - today).days / 30.4375, 1)
     elif out["paid_off"]:
-        # The day the last payment came due, counted from the day the balance was stated.
-        out["payoff_on"] = _date_after(as_of, made, frequency).isoformat()
+        # The day the last payment came due, counted from the day the clock started.
+        out["payoff_on"] = _date_after(clock, made, frequency).isoformat()
         out["months_left"] = 0.0
 
     notes = [out["note"]] if out["note"] else []
+    if clock != as_of:
+        notes.append("Payments are counted from the start date on the schedule, which is after the day this balance was stated.")
     if out["paid_off"]:
         notes.append("Should be paid off by now. Confirm it with the client and take it off the schedule.")
     elif out["matured"]:

@@ -197,6 +197,16 @@ async def test_a_day_that_cannot_be_right_is_refused_in_words(db, day, words):
     assert row.balance_as_of == date(2026, 11, 20)
 
 
+async def test_a_start_date_that_has_not_come_yet_does_not_hold_the_balance_to_it(db):
+    # A slip on the schedule: the loan cannot have started tomorrow, so the balance is not bound by it.
+    profile = await _profile(db)
+    row = await _debt(db, profile, originated_on=date(2026, 12, 2))
+    changed = await dates.apply(db, profile, DESK, [(row.id, date(2026, 10, 31))], today=TODAY)
+    assert changed == [row] and row.balance_as_of == date(2026, 10, 31)
+    slip = SimpleNamespace(id="r1", lender="Sample Funding", balance=60_000, originated_on=date(2026, 12, 2))
+    assert dates.from_documents([slip], [_line()], [_source()], today=TODAY)["r1"]["day"] == date(2026, 10, 31)
+
+
 async def test_one_wrong_day_leaves_every_loan_as_it_was(db):
     profile = await _profile(db)
     good = await _debt(db, profile, lender="Sample Funding")

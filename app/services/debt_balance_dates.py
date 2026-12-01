@@ -205,10 +205,21 @@ def problem(row: Any, day: date, *, today: date) -> str | None:
         return f"{lender}: a balance cannot be from a day that has not come yet."
     if day < today - OLDEST:
         return f"{lender}: that date is more than ten years back. Check the year."
-    started = getattr(row, "originated_on", None)
+    started = _started(row, today)
     if started is not None and day < started:
         return f"{lender}: the balance cannot be from before the loan started ({started:%b} {started.day}, {started.year})."
     return None
+
+
+def _started(row: Any, today: date) -> date | None:
+    """The day the loan started, when the schedule gives one that can be right.
+
+    A start date that has not come yet is a slip on the schedule. Holding a
+    balance to it would make every day wrong for that row, so it is not used
+    as a bound.
+    """
+    started = getattr(row, "originated_on", None)
+    return started if started is not None and started <= today else None
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +253,7 @@ def from_documents(rows: Iterable[Any], lines: list[dict[str, Any]], sources: li
         if source is None:
             continue
         day, basis = document_day(source, today=today)
-        started = getattr(row, "originated_on", None)
+        started = _started(row, today)
         if day is None or (started is not None and day < started):
             continue
         found[str(row.id)] = {"day": day, "basis": basis, "file_id": source.get("file_id"), "file_name": source.get("file_name") or None}
