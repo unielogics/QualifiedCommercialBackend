@@ -42,7 +42,7 @@ from app.models.production_package import ProductionTermSheet
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.services import application_programs as programs
-from app.services import debt_types, financial_version_selection
+from app.services import debt_paydown, debt_types, financial_version_selection
 from app.services.bucket_evidence import (
     analysis_classifications,
     effective_file_classification,
@@ -52,6 +52,7 @@ from app.services.capital_readiness import classify_dscr
 from app.services.debt_terms import normalize_terms
 from app.services.loan_dates import loan_dates
 from app.services.loan_progress import loan_progress_fields
+from app.services.local_time import firm_today
 from app.services.payee_classification import (
     CARD_KINDS,
     DEBT_KINDS,
@@ -1074,8 +1075,37 @@ def schedule_notes(schedule: dict[str, Any], service: dict[str, Any]) -> list[st
     return notes
 
 
-def debt_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The debt schedule rows on the file (dos_debts), one dict per active row."""
+def stated_on(raw: dict[str, Any], stored: dict[str, Any] | None, saved_at: Any) -> Any:
+    """The day a saved schedule's balance is from.
+
+    The row's own day while the stored row still carries this balance (a
+    schedule resaved to fix a name did not restate its balances); otherwise
+    the day the version itself was saved.
+    """
+    if raw.get("balance_as_of"):
+        return raw["balance_as_of"]
+    if stored and stored.get("balance_as_of"):
+        mine, theirs = _num(raw.get("balance")), _num(stored.get("balance"))
+        if mine is not None and theirs is not None and abs(mine - theirs) < 0.005:
+            return stored["balance_as_of"]
+    if isinstance(saved_at, str):
+        try:
+            saved_at = datetime.fromisoformat(saved_at)
+        except ValueError:
+            return None
+    if isinstance(saved_at, datetime):
+        return firm_today(saved_at if saved_at.tzinfo else saved_at.replace(tzinfo=UTC))
+    return None
+
+
+def debt_rows(rows: list[dict[str, Any]], *, today: date | None = None) -> list[dict[str, Any]]:
+    """The debt schedule rows on the file (dos_debts), one dict per active row.
+
+    Each carries `today`: its balance carried forward from the day it was
+    stated (`balance_as_of`) by the payments since. The stated balance is
+    never replaced; the estimate rides beside it (services/debt_paydown.py).
+    """
+    today = today or firm_today()
     out: list[dict[str, Any]] = []
     for row in rows:
         monthly = _num(row.get("monthly_payment"))
@@ -1095,6 +1125,8 @@ def debt_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "category": category,
                 "is_mca": is_mca,
                 "balance": _num(row.get("balance")),
+                "balance_as_of": _iso_date(row.get("balance_as_of")),
+                "today": debt_paydown.project({**row, "monthly_payment": monthly}, today=today),
                 **loan_progress_fields(row),
                 "monthly_payment": _round(monthly),
                 "payment_amount": _num(row.get("payment_amount")),
@@ -1114,6 +1146,20 @@ def debt_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def debt_outlook_block(rows: list[dict[str, Any]], service: dict[str, Any], *, today: date) -> dict[str, Any]:
+    """The file's debts carried forward to today, as one reading.
+
+    Over the rows a person entered or confirmed, the same ones the coverage
+    plan lists as obligations. An AI draft nobody adopted is a guess at a
+    balance, not a statement of one, so it is not carried forward.
+    """
+    authoritative = bool(service.get("schedule_authoritative"))
+    counted = [row for row in rows if authoritative or row.get("origin") != "ai_draft"]
+    reading = debt_paydown.outlook(counted, today=today)
+    reading.pop("rows", None)  # each row already carries its own `today`
+    return reading
 
 
 def documented_debts(analyses: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2283,7 +2329,8 @@ def build_cockpit(
     if accepted_schedule is not None:
         current = {str(row.get("id")): row for row in debts}
         debts = [{**normalize_terms(raw), "category": raw.get("debt_type") or raw.get("category") or "loan",
-                  "vendor_key": current.get(str(raw.get("id")), {}).get("vendor_key", raw.get("vendor_key"))}
+                  "vendor_key": current.get(str(raw.get("id")), {}).get("vendor_key", raw.get("vendor_key")),
+                  "balance_as_of": stated_on(raw, current.get(str(raw.get("id"))), accepted_schedule.get("saved_at"))}
                  for raw in financial_version_selection.active_debt_schedule_rows(accepted_schedule.get("body"))]
         no_debt = (accepted_schedule.get("body") or {}).get("no_debt") is True
         schedule_state = {**(schedule_state or {}), "requirement_status": "verified",
@@ -2301,7 +2348,8 @@ def build_cockpit(
     curated = legacy_complete
     if curated and accepted_schedule is None:
         debts = [row for row in debts if row.get("origin") != "ai_draft"]
-    rows = debt_rows(debts)
+    today = firm_today(now) if now is not None else firm_today()
+    rows = debt_rows(debts, today=today)
     schedule_analyses = without_set_aside_schedules(analyses, schedule_set_aside)
     document = extract_debt_schedule(_extractor_rows(schedule_analyses))
     if accepted_schedule is not None:
@@ -2488,6 +2536,7 @@ def build_cockpit(
             "obligations": obligations,
             "schedule": schedule,
             "review": review,
+            "outlook": debt_outlook_block(rows, service, today=today),
         },
         "dscr": dscr,
         "ebitda": metric_review.pop("ebitda"),
@@ -2920,6 +2969,7 @@ def _debt_dicts(rows: list[DealerDebt]) -> list[dict[str, Any]]:
         "originated_on",
         "mca_modified",
         "mca_modification_note",
+        "balance_as_of",
     )
     out = []
     for row in rows:

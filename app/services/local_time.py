@@ -9,7 +9,7 @@ console labels it (ET, not EST/EDT).
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 FIRM_DEFAULT_TIMEZONE = "America/New_York"
@@ -60,6 +60,17 @@ def local_stamp(value: datetime, tz: ZoneInfo | None = None, *, fmt: str = "%b %
     local = value.astimezone(tz)
     text = local.strftime(fmt)
     return f"{text} {zone_label(tz, value)}" if label else text
+
+
+def firm_today(now: datetime | None = None) -> date:
+    """Today's date where the firm keeps its books.
+
+    The default zone, not the booking setting: this is for stamping a day on
+    a row from places that have no session to read the setting with, and a
+    day is the same in every zone the firm could plausibly be in for all but
+    a few hours of it.
+    """
+    return (now or datetime.now(UTC)).astimezone(zone(None)).date()
 
 
 async def firm_zone(db) -> ZoneInfo:

@@ -2813,6 +2813,42 @@ async def get_file_activity(
     }
 
 
+@router.get("/debt-paydowns")
+async def get_debt_paydowns(
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+    include: Literal["standing_out", "all"] = Query("standing_out"),
+) -> dict[str, Any]:
+    """The files whose debts have paid down enough to be worth another look.
+
+    Read from the weekly reading of every debt schedule (services/debt_outlook.py),
+    so the list costs one query. Closed and lost files are included on purpose.
+    """
+
+    if user.role not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Debt paydowns are a desk view")
+    from app.services import debt_outlook, debt_paydown
+
+    everything = (debt_paydown.READY, debt_paydown.SOON, debt_paydown.WATCH, debt_paydown.UNKNOWN)
+    return await debt_outlook.watch_list(db, statuses=debt_outlook.LISTED if include == "standing_out" else everything)
+
+
+@router.post("/debt-paydowns/refresh")
+async def refresh_debt_paydowns(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> dict[str, Any]:
+    """Carry every file's debts forward now instead of waiting for the weekly run.
+
+    Arithmetic over the debt rows only: nothing is sent, read or reviewed.
+    """
+
+    if user.role not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Debt paydowns are a desk view")
+    from app.services import debt_outlook
+
+    report = await debt_outlook.sweep(db)
+    await db.commit()
+    return {**await debt_outlook.watch_list(db), "report": report}
+
+
 @router.get("/attention", response_model=AttentionQueue)
 async def get_attention_queue(
     user: CurrentUser,

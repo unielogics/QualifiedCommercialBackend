@@ -88,6 +88,22 @@ async def job_auto_review_sweep() -> None:
     await run_scheduled_sweep()
 
 
+async def job_debt_paydown_sweep() -> None:
+    """Carry every file's debts forward to today and note which files stand out
+    (services/debt_outlook.py). Knocks every night; the work itself is weekly.
+    Arithmetic over the debt rows only, no model call."""
+    from app.services.debt_outlook import run_scheduled_sweep
+
+    await run_scheduled_sweep()
+
+
+async def job_debt_paydown_first_reading() -> None:
+    """Shortly after start: take the first reading if there has never been one."""
+    from app.services.debt_outlook import run_scheduled_sweep
+
+    await run_scheduled_sweep(first_only=True)
+
+
 async def job_credit_report_imports() -> None:
     from app.services.credit_report_import import run_pending_report_imports
 
@@ -452,6 +468,29 @@ def start_scheduler() -> None:
         coalesce=True,
         max_instances=1,
     )
+    # Debt paydowns: once a week, in the small hours (about 3:40 AM Eastern),
+    # every file's debts are carried forward from the day each balance was
+    # stated, so the desk can find the files worth another look. The job runs
+    # nightly and does nothing until a week has passed since the last reading,
+    # which is also how a night lost to a restart is made up.
+    scheduler.add_job(
+        _wrap(job_debt_paydown_sweep),
+        "cron",
+        hour=8,
+        minute=40,
+        id="debt_paydown_sweep",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(job_debt_paydown_first_reading),
+        "date",
+        run_date=datetime.now(timezone.utc) + timedelta(minutes=4),
+        id="debt_paydown_first_reading",
+        replace_existing=True,
+    )
+
     # Booking drafts nobody touched (call cancelled or long past, no owners /
     # bank / credit / documents) are tombstoned after 30 days so the portfolio
     # does not fill with empty files. Reversible; nothing is deleted.

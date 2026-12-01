@@ -23,12 +23,14 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    event,
     func,
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import attributes as orm_attributes
 
 from app import request_context
 from app.db import Base
@@ -1059,6 +1061,11 @@ class DealerDebt(TimestampMixin, Base):
     # a row nobody was asked these questions must not claim an answer.
     original_amount: Mapped[float | None] = mapped_column(Numeric(14, 2))
     originated_on: Mapped[date | None] = mapped_column(Date)
+    # The day the balance above was stated (0290). A schedule is a photograph:
+    # the balance is true on this day and is carried forward from it by the
+    # payments since (services/debt_paydown.py). Stamped below whenever the
+    # balance changes, unless the writer says which day the figure is from.
+    balance_as_of: Mapped[date | None] = mapped_column(Date)
     secured: Mapped[str | None] = mapped_column(String(16))
     payment_status: Mapped[str | None] = mapped_column(String(16))
     # The question the schedule asks of a merchant cash advance and nothing
@@ -1093,6 +1100,43 @@ class DealerDebt(TimestampMixin, Base):
     document_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("dos_documents.id", ondelete="SET NULL")
     )
+
+
+def _stamp_balance_day(_mapper, _connection, target: DealerDebt) -> None:
+    """Keep `balance_as_of` in step with `balance`, for every writer at once.
+
+    A debt row is written from a dozen places (the borrower's form, the desk's
+    editor, a saved schedule version, an adopted upload, the advances card,
+    the dealer desk, the AI's draft). Rather than ask each of them to remember
+    the date, the row does it: when the balance is written with a different
+    value, the day it was written becomes the day the balance is from. A
+    save that leaves the balance as it was leaves the day alone, so resaving
+    a schedule to fix a lender's name does not pretend the balance is new.
+    A writer that knows the real day (a statement's own date) sets
+    `balance_as_of` itself in the same flush and is left alone.
+    """
+    written = orm_attributes.get_history(target, "balance")
+    if not written.has_changes():
+        return
+    before = written.deleted[0] if written.deleted else None
+    after = written.added[0] if written.added else None
+    if before is not None and after is not None:
+        try:
+            # 60000.10 written as a float over the same figure stored as a
+            # decimal is not a new balance.
+            if abs(float(before) - float(after)) < 0.005:
+                return
+        except (TypeError, ValueError):
+            pass
+    if orm_attributes.get_history(target, "balance_as_of").has_changes():
+        return
+    from app.services.local_time import firm_today
+
+    target.balance_as_of = firm_today() if target.balance is not None else None
+
+
+event.listen(DealerDebt, "before_insert", _stamp_balance_day)
+event.listen(DealerDebt, "before_update", _stamp_balance_day)
 
 
 class DealerOwner(TimestampMixin, Base):

@@ -186,6 +186,7 @@ from app.models.loan_participant import LoanParticipant  # noqa: F401
 from app.models.loan_scenario import LoanScenario  # noqa: F401
 from app.models.message import Message  # noqa: F401
 from app.models.financial_form_link import FinancialFormLink  # noqa: F401
+from app.models.debt_paydown_snapshot import DebtPaydownSnapshot  # noqa: F401
 from app.models.file_event import FileEvent  # noqa: F401
 from app.models.file_team_member import FileTeamMember  # noqa: F401
 from app.models.merchant_processing_offer import MerchantProcessingOffer  # noqa: F401

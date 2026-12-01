@@ -279,6 +279,11 @@ def obligations(debt: dict[str, Any], recurring: dict[str, Any]) -> list[dict[st
             "is_mca": bool(row.get("is_mca")),
             "monthly": row.get("monthly_payment"),
             "balance": row.get("balance"),
+            # Where the balance stands today, carried forward from the day it was
+            # stated. Beside the stated figure, never in place of it: the payoff
+            # the plan sizes the loan on is still the one a person gave.
+            "balance_as_of": row.get("balance_as_of"),
+            "today": row.get("today"),
             **loan_progress_fields(row),
             "payoff": None if row.get("payoff_requires_review") else row.get("payoff_amount") if row.get("payoff_amount") is not None else row.get("balance"),
             "payoff_requires_review": bool(row.get("payoff_requires_review")),
