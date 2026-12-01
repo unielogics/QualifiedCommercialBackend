@@ -39,6 +39,7 @@ from app.routers.buckets import _client_ip, _verify_passcode
 from app.schemas.application_offer_delivery import (
     ApplicationTermSheetItemRef,
     AuthenticatedOfferResponse,
+    DeskOfferDecision,
     ManualOfferResponse,
     MerchantOfferItemRef,
     OfferDeliveriesRead,
@@ -235,6 +236,7 @@ async def _list_profile_deliveries(
     base_url: str,
     allowed_delivery_ids: set[UUID] | None = None,
     uncertain_delivery_ids: set[UUID] | None = None,
+    operator: bool = False,
 ) -> OfferDeliveriesRead:
     stmt = (
         select(ApplicationOfferDelivery)
@@ -263,11 +265,13 @@ async def _list_profile_deliveries(
     if changed:
         await db.commit()
     return OfferDeliveriesRead(
-        deliveries=[offers.delivery_read(row, base_url=base_url) for row in rows]
+        deliveries=[
+            offers.delivery_read(row, base_url=base_url, operator=operator) for row in rows
+        ]
     )
 
 
-def _request_fingerprint(payload: OfferDeliveryCreate) -> str:
+def _request_fingerprint(payload: OfferDeliveryCreate | DeskOfferDecision) -> str:
     serialized = json.dumps(
         payload.model_dump(mode="json"),
         sort_keys=True,
@@ -756,7 +760,7 @@ async def _retry_failed_delivery(
     )
     await db.refresh(delivery)
     delivery = await _load_delivery(db, delivery_id=delivery.id, profile_id=profile.id)
-    return offers.delivery_read(delivery, base_url=_delivery_base(profile.id))
+    return offers.delivery_read(delivery, base_url=_delivery_base(profile.id), operator=True)
 
 
 async def _resume_existing_delivery(
@@ -848,7 +852,7 @@ async def _resume_existing_delivery(
         delivery_id=delivery.id,
         profile_id=profile.id,
     )
-    return offers.delivery_read(refreshed, base_url=_delivery_base(profile.id))
+    return offers.delivery_read(refreshed, base_url=_delivery_base(profile.id), operator=True)
 
 
 @router.post(
@@ -1184,7 +1188,7 @@ async def send_combined_offer_delivery(
         user=user,
     )
     delivery = await _load_delivery(db, delivery_id=delivery.id, profile_id=profile.id)
-    return offers.delivery_read(delivery, base_url=_delivery_base(profile.id))
+    return offers.delivery_read(delivery, base_url=_delivery_base(profile.id), operator=True)
 
 
 @router.get("/{profile_id}/offer-deliveries", response_model=OfferDeliveriesRead)
@@ -1219,7 +1223,7 @@ async def list_operator_offer_deliveries(
             await db.rollback()
             log.exception("could not reconcile offer delivery effects for %s", pending_id)
     return await _list_profile_deliveries(
-        db, profile.id, published_only=False, base_url=_delivery_base(profile.id)
+        db, profile.id, published_only=False, base_url=_delivery_base(profile.id), operator=True
     )
 
 
@@ -1250,7 +1254,7 @@ async def get_operator_offer_delivery(
         )
     offers.refresh_delivery_status(delivery)
     await db.commit()
-    return offers.delivery_read(delivery, base_url=_delivery_base(profile.id))
+    return offers.delivery_read(delivery, base_url=_delivery_base(profile.id), operator=True)
 
 
 @router.get(
@@ -1527,10 +1531,122 @@ async def record_manual_offer_response(
     if changed:
         await _notify_response(db, profile=profile, delivery=delivery, item=item, actor=user)
     await db.commit()
-    read = offers.delivery_read(delivery, base_url=_delivery_base(profile.id))
+    read = offers.delivery_read(delivery, base_url=_delivery_base(profile.id), operator=True)
     return OfferResponseResult(
         delivery=read, item=next(value for value in read.items if value.id == item.id)
     )
+
+
+def _desk_decision_result(
+    delivery: ApplicationOfferDelivery, profile_id: UUID
+) -> OfferResponseResult:
+    read = offers.delivery_read(delivery, base_url=_delivery_base(profile_id), operator=True)
+    return OfferResponseResult(delivery=read, item=read.items[0])
+
+
+async def _desk_decision_by_key(
+    db: AsyncSession, profile_id: UUID, payload: DeskOfferDecision
+) -> ApplicationOfferDelivery | None:
+    existing = (
+        await db.execute(
+            select(ApplicationOfferDelivery)
+            .where(ApplicationOfferDelivery.idempotency_key == payload.idempotency_key)
+            .options(selectinload(ApplicationOfferDelivery.items))
+        )
+    ).scalar_one_or_none()
+    if existing is None:
+        return None
+    if (
+        existing.profile_id != profile_id
+        or not offers.is_desk_record(existing)
+        or existing.request_fingerprint != _request_fingerprint(payload)
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This decision key was already used for a different request. Reload the file.",
+        )
+    return existing
+
+
+@router.post(
+    "/{profile_id}/offer-deliveries/desk-decision",
+    response_model=OfferResponseResult,
+    status_code=status.HTTP_201_CREATED,
+)
+async def record_desk_offer_decision(
+    profile_id: UUID,
+    payload: DeskOfferDecision,
+    request: Request,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+) -> OfferResponseResult:
+    """The desk decides on the exact current terms version without a delivery.
+
+    For a file whose client cannot or need not be contacted. Nothing is emailed
+    and nothing reaches the client's room; the record names its recorder and
+    basis, and closing proceeds from it as from any documented decision.
+    """
+
+    profile = await _operator_profile(db, profile_id, user)
+    replay = await _desk_decision_by_key(db, profile_id, payload)
+    if replay is not None:
+        return _desk_decision_result(replay, profile_id)
+    try:
+        delivery, item = await offers.record_desk_decision(
+            db,
+            profile=profile,
+            user=user,
+            ref=payload.item,
+            response=payload.response,
+            basis=payload.basis,
+            note=payload.note,
+            idempotency_key=payload.idempotency_key,
+            request_fingerprint=_request_fingerprint(payload),
+            ip_address=_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
+    except IntegrityError:
+        # A double click raced this request to the same key: answer with the
+        # decision that won instead of recording a second one. The rollback
+        # expires every loaded row, so nothing below reads the file object.
+        await db.rollback()
+        winner = await _desk_decision_by_key(db, profile_id, payload)
+        if winner is None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                "Another request is recording this decision. Reload the file.",
+            ) from None
+        return _desk_decision_result(winner, profile_id)
+    recipients = set(
+        (
+            await db.execute(
+                select(User.id).where(
+                    User.role.in_([Role.SUPER_ADMIN, Role.LOAN_EXEC]),
+                    User.deleted_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await notifications.notify_users(
+        db,
+        recipient_ids=recipients,
+        event_type="offer.desk_decision_recorded",
+        title=f"{item.title} {item.decision_status} by desk decision",
+        body=f"{item.label}. {item.response_attestation}",
+        category="underwriting",
+        priority="high",
+        target_type="offer_delivery",
+        target_id=str(delivery.id),
+        deep_link=f"/admin/ai-underwriter-leads?profile={profile_id}&tab=underwriting",
+        actor_user_id=user.id,
+        push=True,
+        email=False,
+    )
+    await db.commit()
+    saved = await _load_delivery(db, delivery_id=delivery.id, profile_id=profile_id)
+    return _desk_decision_result(saved, profile_id)
 
 
 async def _public_profile(

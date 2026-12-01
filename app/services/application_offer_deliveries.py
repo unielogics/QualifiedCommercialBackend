@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from html import escape
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException, status
 from pypdf import PdfReader, PdfWriter
@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dealer_os.services import storage as secure_storage
 from app.models.application_offer_delivery import (
+    DESK_PROVIDER,
     ApplicationOfferDelivery,
     ApplicationOfferDeliveryItem,
 )
@@ -85,6 +86,37 @@ LOAN_DISCLAIMER = (
     "proceed with the selected structure; it is not a commitment to lend, final approval, "
     "or an executed loan agreement."
 )
+
+
+#: A decision the desk recorded itself (`DESK_PROVIDER` on its delivery row).
+#: There is no email and no room publication: the row only carries the frozen
+#: version the decision answers, so closing, servicing and history all read one
+#: kind of record.
+DESK_CHANNEL = "desk"
+DESK_BASIS = {
+    "desk_approval": "the desk approved these terms itself and the client was not asked",
+    "client_outside_system": "the client gave this decision outside this system",
+    "relayed_by_partner": "a partner or representative relayed the client's decision",
+    "signed_paperwork": "signed paperwork for these terms is on file",
+}
+
+
+def is_desk_record(delivery: Any) -> bool:
+    """True for a decision the desk recorded with nothing sent to the client."""
+
+    return (
+        getattr(delivery, "provider", None) == DESK_PROVIDER
+        and getattr(delivery, "published_at", None) is None
+    )
+
+
+def desk_statement(basis: str, recorder_name: str) -> str:
+    """What the record says about itself, true whatever was delivered before it."""
+
+    return (
+        f"Recorded by {recorder_name}: {DESK_BASIS[basis]}. "
+        "Nothing was sent to the client with this decision."
+    )
 
 
 def package_disclaimer(resolved: list[ResolvedOffer]) -> str:
@@ -861,6 +893,7 @@ def item_read(
     *,
     base_url: str,
     decisions_enabled: bool = True,
+    operator: bool = False,
 ) -> OfferDeliveryItemRead:
     expired = item.decision_status == "expired" or _is_expired(item)
     status_value = "expired" if expired else item.decision_status
@@ -886,10 +919,15 @@ def item_read(
         response_label=response_label(item.kind) if decisions_enabled else None,
         preview_url=f"{document}?disposition=inline",
         download_url=f"{document}?disposition=attachment",
+        response_channel=getattr(item, "response_channel", None) if operator else None,
+        response_statement=getattr(item, "response_attestation", None) if operator else None,
+        response_reason=getattr(item, "response_reason", None) if operator else None,
     )
 
 
-def delivery_read(delivery: ApplicationOfferDelivery, *, base_url: str) -> OfferDeliveryRead:
+def delivery_read(
+    delivery: ApplicationOfferDelivery, *, base_url: str, operator: bool = False
+) -> OfferDeliveryRead:
     decisions_enabled = bool(
         delivery.published_at is not None and delivery.status not in {"sending", "failed"}
     )
@@ -916,9 +954,12 @@ def delivery_read(delivery: ApplicationOfferDelivery, *, base_url: str) -> Offer
                 item,
                 base_url=f"{base_url}/{delivery.id}",
                 decisions_enabled=decisions_enabled,
+                operator=operator,
             )
             for item in delivery.items
         ],
+        origin="desk_record" if is_desk_record(delivery) else "client_delivery",
+        recorded_at=getattr(delivery, "created_at", None),
     )
 
 
@@ -1112,7 +1153,11 @@ async def record_response(
                 profile,
                 None,
                 "underwriting.accepted_amount_synced" if projection_updated else "underwriting.historical_acceptance_recorded",
-                "Synced acceptance from the client's immutable term-sheet response" if projection_updated else "Retained a historical acceptance without replacing the newer accepted terms",
+                (
+                    "Synced acceptance from a decision the desk recorded on the exact term-sheet version; nothing was sent to the client"
+                    if channel == DESK_CHANNEL
+                    else "Synced acceptance from the client's immutable term-sheet response"
+                ) if projection_updated else "Retained a historical acceptance without replacing the newer accepted terms",
                 target_type="application_offer_delivery_item",
                 target_id=item.id,
                 metadata={
@@ -1133,6 +1178,182 @@ async def record_response(
             )
     refresh_delivery_status(delivery)
     return True
+
+
+async def record_desk_decision(
+    db: AsyncSession,
+    *,
+    profile: ApplicationProfile,
+    user: Any,
+    ref: Any,
+    response: str,
+    basis: str,
+    note: str | None,
+    idempotency_key: UUID,
+    request_fingerprint: str,
+    ip_address: str | None,
+    user_agent: str | None,
+) -> tuple[ApplicationOfferDelivery, ApplicationOfferDeliveryItem]:
+    """Record the desk's own decision on the exact current terms version.
+
+    Nothing is emailed or published to the client's room. The version is frozen
+    exactly as a delivery freezes it, so the decision answers one immutable
+    document and closing can proceed from it. Flushes; the caller commits.
+    """
+
+    resolved = (await resolve_offers(db, profile, [ref], lock=True))[0]
+    decided = (
+        await db.execute(
+            select(ApplicationOfferDeliveryItem.decision_status)
+            .join(
+                ApplicationOfferDelivery,
+                ApplicationOfferDelivery.id == ApplicationOfferDeliveryItem.delivery_id,
+            )
+            .where(
+                ApplicationOfferDelivery.profile_id == profile.id,
+                ApplicationOfferDeliveryItem.kind == resolved.kind,
+                ApplicationOfferDeliveryItem.source_id == resolved.source_id,
+                ApplicationOfferDeliveryItem.source_version == resolved.version,
+                ApplicationOfferDeliveryItem.decision_status.in_(["accepted", "declined"]),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if decided is not None:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"This version is already {decided}. Save a new terms version to record a new decision.",
+        )
+
+    now = datetime.now(UTC)
+    recorder = (getattr(user, "name", None) or "").strip() or "The desk"
+    statement = desk_statement(basis, recorder)
+    pdf = await render_base_pdf(db, profile, resolved)
+    digest = hashlib.sha256(pdf).hexdigest()
+    delivery_id, item_id = uuid4(), uuid4()
+    item = ApplicationOfferDeliveryItem(
+        id=item_id,
+        delivery_id=delivery_id,
+        item_key=resolved.key,
+        kind=resolved.kind,
+        source_id=resolved.source_id,
+        source_version=resolved.version,
+        label=resolved.label,
+        title=resolved.title,
+        canonical_summary=resolved.canonical_summary(),
+        file_name=resolved.file_name,
+        content_type="application/pdf",
+        size_bytes=len(pdf),
+        sha256=digest,
+        storage_key=await archive_snapshot(
+            profile_id=profile.id,
+            delivery_id=delivery_id,
+            item_id=item_id,
+            filename=resolved.file_name,
+            data=pdf,
+        ),
+        document_bytes=pdf,
+        # The client was given no deadline, so none can lapse.
+        expires_at=None,
+        decision_status="pending",
+    )
+    delivery = ApplicationOfferDelivery(
+        id=delivery_id,
+        profile_id=profile.id,
+        idempotency_key=idempotency_key,
+        request_fingerprint=request_fingerprint,
+        room_link_id=None,
+        # Matches no room and no PIN: this record is never served to a client.
+        room_token_hash=hashlib.sha256(f"desk-record:{delivery_id}".encode()).hexdigest(),
+        access_passcode_hash="!desk-record",
+        status="completed",
+        to_contact_id=DESK_PROVIDER,
+        cc_contact_ids=[],
+        recipient_emails=[],
+        cc_emails=[],
+        subject=f"{resolved.label} · decided without sending"[:200],
+        personal_message=note or "",
+        body=statement,
+        body_html=f"<p>{escape(statement)}</p>",
+        draft_fingerprint=draft_fingerprint([resolved]),
+        provider=DESK_PROVIDER,
+        provider_correlation_id=f"qc-offer-{delivery_id}",
+        sent_by_user_id=user.id,
+        sent_at=None,
+        expires_at=None,
+        published_at=None,
+        effects_applied_at=now,
+        items=[item],
+    )
+    db.add(delivery)
+    await db.flush()
+
+    # A package the client was still weighing can no longer be answered: this
+    # version has its decision. The same rule a newer delivery applies.
+    waiting = (
+        (
+            await db.execute(
+                select(ApplicationOfferDeliveryItem)
+                .join(
+                    ApplicationOfferDelivery,
+                    ApplicationOfferDelivery.id == ApplicationOfferDeliveryItem.delivery_id,
+                )
+                .where(
+                    ApplicationOfferDelivery.profile_id == profile.id,
+                    ApplicationOfferDelivery.id != delivery_id,
+                    ApplicationOfferDelivery.published_at.is_not(None),
+                    ApplicationOfferDeliveryItem.kind == resolved.kind,
+                    ApplicationOfferDeliveryItem.decision_status == "pending",
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for old in waiting:
+        old.decision_status = "superseded"
+
+    await record_response(
+        db,
+        profile=profile,
+        delivery=delivery,
+        item=item,
+        response=response,
+        responder_name=recorder,
+        reason=note,
+        channel=DESK_CHANNEL,
+        responded_at=now,
+        ip_address=ip_address,
+        user_agent=user_agent,
+        user_id=user.id,
+        attestation=statement,
+    )
+    await application_profiles.log_profile_action(
+        db,
+        profile,
+        user,
+        "offer_delivery.desk_decision_recorded",
+        f"{recorder} recorded {response} on {item.label} with nothing sent to the client",
+        target_type="offer_delivery_item",
+        target_id=item.id,
+        metadata={
+            "delivery_id": str(delivery_id),
+            "item_kind": item.kind,
+            "source_id": str(item.source_id),
+            "source_version": item.source_version,
+            "sha256": digest,
+            "response": response,
+            "basis": basis,
+            "note": note,
+            "channel": DESK_CHANNEL,
+            "client_notified": False,
+            "superseded_client_items": [str(old.id) for old in waiting],
+            "source_expires_at": (
+                resolved.source_expires_at.isoformat() if resolved.source_expires_at else None
+            ),
+        },
+    )
+    return delivery, item
 
 
 async def evidence_snapshot(

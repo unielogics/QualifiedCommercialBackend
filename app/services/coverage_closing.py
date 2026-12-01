@@ -10,9 +10,10 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.models.application_offer_delivery import (
+    DESK_PROVIDER,
     ApplicationOfferDelivery,
     ApplicationOfferDeliveryItem,
 )
@@ -28,7 +29,8 @@ CLIENT = "application_term_sheet"
 PRODUCTION = "production_term_sheet"
 SOURCES = {CLIENT: ApplicationTermSheet, PRODUCTION: ProductionTermSheet}
 LEGACY = (
-    "Save and send a new term-sheet version to document the coverage plan and its selected payoffs."
+    "Save a new term-sheet version to document the coverage plan and its selected payoffs, "
+    "then send it or record its decision yourself."
 )
 
 
@@ -266,7 +268,11 @@ async def context(db, profile, kind, sheet_id, *, lock=False):
                 )
                 .where(
                     ApplicationOfferDelivery.profile_id == profile.id,
-                    ApplicationOfferDelivery.published_at.is_not(None),
+                    # What the client was shown, or what the desk decided itself.
+                    or_(
+                        ApplicationOfferDelivery.published_at.is_not(None),
+                        ApplicationOfferDelivery.provider == DESK_PROVIDER,
+                    ),
                     ApplicationOfferDeliveryItem.kind == kind,
                     ApplicationOfferDeliveryItem.source_id == sheet_id,
                     ApplicationOfferDeliveryItem.source_version == sheet.version,

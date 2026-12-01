@@ -29,6 +29,11 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db import Base
 from app.models._mixins import TimestampMixin
 
+#: `provider` of a decision the desk recorded itself. Such a row was never
+#: emailed and is never published to a client room: it only carries the frozen
+#: version that the decision answers.
+DESK_PROVIDER = "desk"
+
 
 class ApplicationOfferDelivery(TimestampMixin, Base):
     __tablename__ = "application_offer_deliveries"

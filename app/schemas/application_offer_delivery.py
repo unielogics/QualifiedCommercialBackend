@@ -30,6 +30,11 @@ OfferItemRef = Annotated[
     Field(discriminator="kind"),
 ]
 
+TermSheetItemRef = Annotated[
+    ProductionTermSheetItemRef | ApplicationTermSheetItemRef,
+    Field(discriminator="kind"),
+]
+
 
 class EvidenceAttachmentRef(BaseModel):
     kind: Literal["evidence_file"]
@@ -108,6 +113,11 @@ class OfferDeliveryItemRead(BaseModel):
     response_label: str | None = None
     preview_url: str | None = None
     download_url: str | None = None
+    # Filled for the desk only: how the decision reached the file and what its
+    # recorder stated. A client read never carries them.
+    response_channel: str | None = None
+    response_statement: str | None = None
+    response_reason: str | None = None
 
 
 class OfferDeliveryRead(BaseModel):
@@ -121,6 +131,10 @@ class OfferDeliveryRead(BaseModel):
     thread_id: UUID | None = None
     recipient_emails: list[str]
     items: list[OfferDeliveryItemRead]
+    #: "desk_record": the desk decided on this exact version itself. Nothing was
+    #: emailed and nothing appears in the client's room or inbox.
+    origin: Literal["client_delivery", "desk_record"] = "client_delivery"
+    recorded_at: datetime | None = None
 
 
 class OfferDeliveriesRead(BaseModel):
@@ -159,6 +173,39 @@ class ManualOfferResponse(BaseModel):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("received_at must include a timezone")
         return value
+
+
+DeskDecisionBasis = Literal[
+    "desk_approval", "client_outside_system", "relayed_by_partner", "signed_paperwork"
+]
+
+
+class DeskOfferDecision(BaseModel):
+    """A decision the desk records itself on the exact current terms version.
+
+    Nothing is sent or shown to the client. The version is frozen as it stands
+    and the record says who decided and on what basis.
+    """
+
+    idempotency_key: UUID
+    item: TermSheetItemRef
+    response: Literal["accepted", "declined"]
+    basis: DeskDecisionBasis
+    note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("note")
+    @classmethod
+    def blank_note_is_no_note(cls, value: str | None) -> str | None:
+        return (value or "").strip() or None
+
+    @model_validator(mode="after")
+    def a_decline_is_never_the_desks_own(self):
+        if self.response == "declined" and self.basis == "desk_approval":
+            raise ValueError(
+                "A decline comes from the client or their representative. "
+                "To withdraw terms, save a new version or close the file."
+            )
+        return self
 
 
 class OfferResponseResult(BaseModel):
