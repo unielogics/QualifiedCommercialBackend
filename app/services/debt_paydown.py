@@ -277,10 +277,13 @@ def _origination(
     since = _words_for(started)
     words = {
         "consistent": None,
+        # Said as a question for the desk, not a finding: a schedule a client filled in
+        # is as likely to carry a wrong date or amount as the loan is to have changed.
         "behind": f"The balance is {_money(gap)} above what the payments since {since} would leave. "
-        "Ask whether it was renewed, modified or fell behind.",
-        "ahead": f"The balance is {_money(-gap)} below what the payments since {since} would leave: "
-        "extra was paid, or the payment changed.",
+        "It may have been deferred, renewed or modified, payments may have been missed, "
+        "or the schedule's date or amount is off.",
+        "ahead": f"The balance is {_money(-gap)} below what the payments since {since} would leave. "
+        "Extra may have been paid, or the schedule's date, amount or payment is off.",
     }[reading]
     return {"expected_balance": round(expected, 2), "gap": gap, "reading": reading, "note": words}
 
@@ -506,6 +509,8 @@ def headline(status: str, signals: list[dict[str, Any]], *, tracked: int, paid_s
         return "Balances are as stated. Nothing stands out yet."
     order = {"paid_off": 0, "advance_halfway": 1, "balance_down": 2, "payoff_soon": 3}
     ranked = sorted(signals, key=lambda signal: order.get(signal["key"], 9))
-    shown = [signal["label"] for signal in ranked[:3]]
-    more = len(ranked) - len(shown)
-    return "; ".join(shown) + (f"; and {more} more" if more > 0 else "") + "."
+    sentences = [signal["label"] for signal in ranked[:3]]
+    more = len(ranked) - len(sentences)
+    if more > 0:
+        sentences.append(f"{more} more {'stands' if more == 1 else 'stand'} out on the file")
+    return ". ".join(sentences) + "."

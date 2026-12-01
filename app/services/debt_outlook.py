@@ -244,7 +244,15 @@ async def watch_list(
                 "paid_since": _money(snapshot.paid_since),
                 "monthly_stated": _money(snapshot.monthly_stated),
                 "monthly_freed": _money(snapshot.monthly_freed),
-                "headline": snapshot.headline,
+                # Worded from the stored signals when the list is read, so a change of
+                # wording reaches the desk at once and not at the next weekly run.
+                "headline": debt_paydown.headline(
+                    snapshot.status,
+                    list(snapshot.signals or []),
+                    tracked=snapshot.tracked,
+                    paid_since=float(snapshot.paid_since or 0),
+                    earliest=snapshot.as_of_earliest,
+                ),
                 "signals": list(snapshot.signals or []),
             }
         )

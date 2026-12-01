@@ -264,6 +264,18 @@ async def test_the_list_shows_the_files_that_stand_out(db):
     assert {entry["business_name"] for entry in everything["files"]} == {"Sample Fabrication LLC", "Example Freight LLC"}
 
 
+async def test_the_list_words_its_headline_when_it_is_read(db):
+    _intake, profile = await _file(db)
+    await _debt(db, profile)
+    await debt_outlook.sweep(db, today=TODAY, now=NOW)
+    reading = (await db.execute(select(DebtPaydownSnapshot))).scalar_one()
+    reading.headline = "An older wording; kept in the row until the next weekly run."
+    await db.flush()
+    listed = await debt_outlook.watch_list(db)
+    expected = debt_paydown.outlook((await debt_outlook.debts_by_profile(db))[profile.id], today=TODAY)["headline"]
+    assert listed["files"][0]["headline"] == expected
+
+
 async def test_a_closed_file_is_listed_and_an_archived_one_is_not(db):
     _lost_intake, lost = await _file(db, "Example Bakery LLC", underwriting="closed_lost")
     await _debt(db, lost)

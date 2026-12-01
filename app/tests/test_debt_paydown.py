@@ -228,13 +228,14 @@ def test_a_balance_well_above_what_the_payments_would_leave_is_called_out():
     row = _advance(originated_on=date(2026, 1, 5), balance=110_000)
     today = paydown.project(row, today=TODAY)
     assert today["origination"]["reading"] == "behind"
-    assert "renewed, modified or fell behind" in today["note"]
+    assert "deferred, renewed or modified" in today["note"] and "schedule's date or amount is off" in today["note"]
 
 
 def test_a_balance_well_below_what_the_payments_would_leave_is_called_out_too():
     row = _loan(originated_on=date(2026, 1, 1), balance=120_000)
     today = paydown.project(row, today=TODAY)
     assert today["origination"]["reading"] == "ahead"
+    assert "Extra may have been paid" in today["note"]
 
 
 def test_an_advance_with_no_factor_has_no_origination_reading():
@@ -295,6 +296,18 @@ def test_totals_keep_the_stated_balance_for_a_debt_that_is_not_estimated():
     assert result["stated_total"] == 180_000
     assert result["estimated_total"] == advance["balance"] + 120_000
     assert result["as_of_earliest"] == "2026-09-01"
+
+
+def test_the_headline_is_whole_sentences_with_what_matters_most_first():
+    gone = _advance(id="gone", lender="Example Capital", balance=10_000, monthly_payment=10_500)
+    result = paydown.outlook([_advance(), gone], today=TODAY)
+    first, second, third = result["headline"].rstrip(".").split(". ")
+    assert first == "Example Capital should be paid off by now: $10,500 a month of payments should have stopped"
+    assert second.startswith("Sample Funding is about ") and second.endswith("% of the payback repaid")
+    assert third.startswith("Balances are down about ")
+    many = [_advance(id=f"a{index}", lender=f"Sample Funder {index}") for index in range(5)]
+    assert paydown.outlook(many, today=TODAY)["headline"].endswith(". 3 more stand out on the file.")
+    assert paydown.outlook(many[:3], today=TODAY)["headline"].endswith(". 1 more stands out on the file.")
 
 
 def test_a_debt_left_out_of_coverage_frees_no_payment():
