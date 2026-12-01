@@ -80,6 +80,8 @@ def test_the_block_says_whether_the_file_is_ready_to_close() -> None:
         and block["terms_conditions"] == ["Proof of insurance"]
     )
     profile.underwriting_accepted_amount = 200000
+    assert read_block(profile, [])["ready_to_close"] is True
+    assert read_block(profile, ["Proof of insurance"])["ready_to_close"] is False
     profile.closing_stipulations = seed_items([], ["Proof of insurance"], by=None)
     assert (
         read_block(profile, [])["ready_to_close"] is False

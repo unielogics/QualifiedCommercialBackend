@@ -109,6 +109,7 @@ def _move_to_approved(profile, payload):
     user = _user()
     loan = SimpleNamespace(id=profile.loan_id, stage="closing")
     db = SimpleNamespace(
+        execute=AsyncMock(),
         commit=AsyncMock(),
         refresh=AsyncMock(),
         get=AsyncMock(return_value=None),
@@ -208,7 +209,7 @@ def test_approval_without_a_positive_effective_amount_is_rejected_before_writes(
         underwriting_approved_amount=Decimal("0"),
         underwriting_term_sheet_amount=None,
     )
-    db = SimpleNamespace(commit=AsyncMock(), refresh=AsyncMock(), get=AsyncMock())
+    db = SimpleNamespace(execute=AsyncMock(), commit=AsyncMock(), refresh=AsyncMock(), get=AsyncMock())
 
     with (
         patch.object(files_router.profiles, "resolve_profile", AsyncMock(return_value=profile)),
@@ -241,7 +242,7 @@ def test_approval_without_a_positive_effective_amount_is_rejected_before_writes(
 
 def test_pipeline_conflict_reports_current_status_without_applying_stale_move():
     profile = _profile(loan_id=None, intake_id=uuid.uuid4())
-    db = SimpleNamespace(commit=AsyncMock(), refresh=AsyncMock(), get=AsyncMock())
+    db = SimpleNamespace(execute=AsyncMock(), commit=AsyncMock(), refresh=AsyncMock(), get=AsyncMock())
 
     with (
         patch.object(files_router.profiles, "resolve_profile", AsyncMock(return_value=profile)),

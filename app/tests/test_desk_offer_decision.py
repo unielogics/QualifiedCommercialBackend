@@ -4,6 +4,7 @@ Every person and business here is made up.
 """
 
 import hashlib
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, patch
@@ -76,7 +77,7 @@ def file_on_the_desk(*, kind="application_term_sheet", governed=False):
     return profile, user, resolved, ref
 
 
-async def decide(db, profile, user, resolved, ref, *, response="accepted", basis="desk_approval", note=None):
+async def decide(db, profile, user, resolved, ref, *, response="accepted", basis="desk_approval", note=None, contact=None):
     with (
         patch.object(offers, "resolve_offers", AsyncMock(return_value=[resolved])) as resolve,
         patch.object(offers, "render_base_pdf", AsyncMock(return_value=PDF)),
@@ -91,12 +92,13 @@ async def decide(db, profile, user, resolved, ref, *, response="accepted", basis
             response=response,
             basis=basis,
             note=note,
+            decision_contact_name=contact,
             idempotency_key=uuid4(),
             request_fingerprint="f" * 64,
             ip_address="203.0.113.7",
             user_agent="Made-up browser",
         )
-    resolve.assert_awaited_once_with(db, profile, [ref], lock=True)
+    resolve.assert_awaited_once_with(db, profile, [ref], lock=True, declining_terms=response == "declined")
     return delivery, item, audit
 
 
@@ -170,12 +172,57 @@ async def test_terms_with_a_coverage_plan_record_the_closing_decision_on_the_fro
 async def test_a_relayed_decline_is_recorded_and_leaves_the_file_unaccepted():
     profile, user, resolved, ref = file_on_the_desk()
     delivery, item, audit = await decide(
-        FakeDb(), profile, user, resolved, ref, response="declined", basis="relayed_by_partner", note="Rate too high"
+        FakeDb(), profile, user, resolved, ref, response="declined", basis="relayed_by_partner",
+        note="Rate too high", contact="Example Representative"
     )
     assert item.decision_status == "declined" and delivery.status == "completed"
+    staff = offers.item_read(item, base_url="/desk", operator=True)
+    assert staff.decision_contact_name == "Example Representative"
+    assert staff.response_basis == "relayed_by_partner" and staff.responded_name == user.name
+    assert audit.await_args_list[-1].kwargs["metadata"]["decision_contact_name"] == "Example Representative"
+    public = offers.item_read(item, base_url="/room")
+    assert public.decision_contact_name is None and public.response_basis is None
     assert "a partner or representative relayed the client's decision" in item.response_attestation
     assert profile.underwriting_accepted_amount is None and profile.accepted_terms_ref is None
     assert [call.args[3] for call in audit.await_args_list] == ["offer_delivery.desk_decision_recorded"]
+
+
+async def test_unreconciled_payoffs_block_delivery_and_acceptance_but_allow_a_decline():
+    profile, _, resolved, ref = file_on_the_desk(governed=True)
+    source = SimpleNamespace(
+        **vars(resolved.source), id=ref.term_sheet_id, version=1, is_current=True,
+        repayment_frequency="monthly", program_name="Example program", funder_type="bank",
+        funder_name="Example funder", closing_estimate_days=5, periodic_payment=5000,
+        dscr_before=None, dscr_after=None, conditions=[], expires_on=None,
+    )
+    source.coverage_plan_snapshot["blockers"] = ["Reconcile a selected payoff."]
+    db = SimpleNamespace(get=AsyncMock(return_value=source))
+    with (
+        patch.object(offers, "_business_context", AsyncMock(return_value=("Example company", None))),
+        patch.object(offers.application_terms, "current_term_sheet", AsyncMock(return_value=source)),
+    ):
+        with pytest.raises(HTTPException, match="Reconcile a selected payoff"):
+            await offers.resolve_offers(db, profile, [ref])
+        (declined,) = await offers.resolve_offers(db, profile, [ref], declining_terms=True)
+    assert declined.canonical_summary()["coverage_plan_sha256"] == closing.plan_digest(source.coverage_plan_snapshot)
+    assert "The selected payoff balances require review before acceptance." in declined.lines
+    assert "Coverage plan: no existing loans selected for payoff." not in declined.lines
+
+
+async def test_new_refinance_version_on_previously_funded_profile_has_its_own_decision():
+    profile, user, resolved, ref = file_on_the_desk(governed=True)
+    original = {"kind": resolved.kind, "id": str(uuid4()), "version": 1, "amount": 100000}
+    profile.underwriting_status = "closed_won"
+    profile.accepted_terms_ref = original.copy()
+    profile.underwriting_funded_amount = Decimal("100000")
+    resolved.version = ref.expected_version = 2
+    with patch.object(closing, "record_decision", AsyncMock()) as opening:
+        _, item, _ = await decide(FakeDb(), profile, user, resolved, ref, basis="client_outside_system")
+    opening.assert_awaited_once_with(ANY, profile, item, "accepted", item.responded_at)
+    assert profile.accepted_terms_ref["id"] == str(ref.term_sheet_id)
+    assert profile.accepted_terms_ref["version"] == 2
+    assert profile.underwriting_status == "closed_won"
+    assert profile.underwriting_funded_amount == Decimal("100000")
 
 
 def request_body(**changes):
@@ -198,6 +245,17 @@ def test_the_request_takes_term_sheets_only_and_never_a_desk_decline():
         DeskOfferDecision.model_validate(request_body(item=merchant))
     with pytest.raises(ValidationError):
         DeskOfferDecision.model_validate(request_body(basis="because"))
+    with pytest.raises(ValidationError):
+        DeskOfferDecision.model_validate(request_body(decision_contact_name="Example contact"))
+
+
+def test_historical_and_current_desk_request_fingerprints():
+    request = DeskOfferDecision.model_validate(request_body(basis="client_outside_system"))
+    original = request.model_dump(mode="json", exclude={"decision_contact_name"})
+    old_hash = hashlib.sha256(json.dumps(original, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert routes._request_fingerprint(request) == old_hash
+    with_name = request.model_copy(update={"decision_contact_name": "Example contact"})
+    assert routes._request_fingerprint(with_name) != old_hash
 
 
 async def test_only_the_desk_read_carries_who_recorded_the_decision_and_how():
@@ -207,6 +265,8 @@ async def test_only_the_desk_read_carries_who_recorded_the_decision_and_how():
     assert desk.origin == "desk_record" and desk.sent_at is None and desk.recipient_emails == []
     assert desk.items[0].response_channel == "desk" and desk.items[0].decision_status == "accepted"
     assert desk.items[0].response_statement.startswith("Recorded by Sample Underwriter: ")
+    del _item.canonical_summary["decision_basis"]  # Legacy private receipt only stored the statement.
+    assert offers.item_read(_item, base_url="/desk", operator=True).response_basis == "desk_approval"
     # Nothing here invites a client response: the record was never published.
     assert desk.items[0].response_label is None
     other = offers.delivery_read(delivery, base_url="/client")
@@ -215,6 +275,31 @@ async def test_only_the_desk_read_carries_who_recorded_the_decision_and_how():
     emailed = SimpleNamespace(provider="gmail", published_at=delivery.created_at or 1)
     assert not offers.is_desk_record(emailed)
     assert not offers.is_desk_record(SimpleNamespace(provider=DESK_PROVIDER, published_at=1))
+
+
+async def test_concurrent_retry_looks_up_the_receipt_after_the_terms_lock():
+    profile, user, resolved, payload, request = route_fakes()
+    delivery, _, _ = await decide(FakeDb(), profile, user, resolved, payload.item)
+    locked = False
+
+    async def acquire(_db, profile_id):
+        nonlocal locked
+        assert profile_id == profile.id
+        locked = True
+
+    async def winning_receipt(_db, _file, _payload):
+        assert locked
+        return delivery
+
+    with (
+        patch.object(routes, "_operator_profile", AsyncMock(return_value=profile)),
+        patch.object(routes.offers, "lock_offer_profile", acquire),
+        patch.object(routes, "_desk_decision_by_key", winning_receipt),
+        patch.object(routes.offers, "record_desk_decision", AsyncMock()) as record,
+    ):
+        receipt = await routes.record_desk_offer_decision(profile.id, payload, request, user, FakeDb())
+    assert receipt.delivery.id == delivery.id
+    record.assert_not_awaited()
 
 
 def route_fakes():

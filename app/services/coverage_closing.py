@@ -216,8 +216,7 @@ def read_state(profile, kind, sheet, facility):
     if state in {"accepted", "scheduled"}:
         conditions = closing_stipulations.conditions_text_lines(sheet.conditions)
         stips = closing_stipulations.read_block(profile, conditions)
-        known = {item["text"].strip().casefold() for item in stips["items"]}
-        if not stips["ready_to_close"] or any(text.casefold() not in known for text in conditions):
+        if not stips["ready_to_close"]:
             funding_blockers.append(
                 "Review the closing stipulations and mark each condition received or waived before recording funding."
             )
@@ -244,6 +243,7 @@ def read_state(profile, kind, sheet, facility):
         else getattr(sheet, "funder_name" if kind == CLIENT else "funding_party_name"),
         closed_at=facility.closed_at if facility else None,
         servicing_loan_id=facility.id if state == "closed" else None,
+        debt_id=facility.debt_id if state == "closed" else None,
         blockers=blockers,
         funding_blockers=funding_blockers,
     )
@@ -318,7 +318,7 @@ async def guard_linked_funding_stage(db, loan, new_stage):
     from app.enums import LoanStage
     from app.models.application_profile import ApplicationProfile
 
-    if new_stage != LoanStage.FUNDED or new_stage == loan.stage:
+    if new_stage is None or new_stage == loan.stage:
         return
     linked = (
         await db.scalars(
@@ -328,7 +328,50 @@ async def guard_linked_funding_stage(db, loan, new_stage):
         )
     ).all()
     for profile in linked:
-        await guard_legacy_edit(db, profile, {"underwriting_status": "closed_won"})
+        if new_stage == LoanStage.FUNDED:
+            await guard_legacy_edit(db, profile, {"underwriting_status": "closed_won"})
+        else:
+            # Check a concurrent closing under the same lock even when the caller
+            # loaded its Loan row before the funding transaction committed.
+            await lock_financial_profile(db, profile)
+            await db.refresh(profile, attribute_names=["underwriting_status", "financial_plan"])
+            await _guard_posted_stage(db, profile)
+
+
+async def _guard_posted_stage(db, profile):
+    if profile.underwriting_status != "closed_won":
+        return
+    posted = select(CoverageClosing.id).where(
+        CoverageClosing.profile_id == profile.id, CoverageClosing.status == "closed"
+    )
+    if not await db.scalar(posted.limit(1)):
+        return
+    # Funding clears the adopted terms from Financials. A subsequent, separately
+    # recorded loan adopts its own sheet and may begin a new underwriting cycle.
+    ref = (profile.financial_plan or {}).get("terms_ref")
+    ref = ref if isinstance(ref, dict) else {}
+    kind = CLIENT if ref.get("kind") == "client_terms" else ref.get("kind")
+    source = SOURCES.get(kind) if isinstance(kind, str) else None
+    try:
+        term_id = UUID(str(ref.get("id")))
+    except ValueError:
+        term_id = None
+    if source is not None and term_id and type(ref.get("version")) is int:
+        active = source.is_current if kind == CLIENT else source.status == "current"
+        if await db.scalar(
+            select(source.id).where(
+                source.id == term_id,
+                source.profile_id == profile.id,
+                source.version == ref["version"],
+                active,
+                ~posted.where(CoverageClosing.term_sheet_id == term_id).exists(),
+            )
+        ):
+            return
+    raise HTTPException(
+        409,
+        "Funding has already been posted. Open the serviced loan, or save new terms for a separate financing.",
+    )
 
 
 async def guard_legacy_edit(db, profile, changes):
@@ -337,7 +380,14 @@ async def guard_legacy_edit(db, profile, changes):
     )
     amounts = {"accepted_terms_ref", "accepted_amount", "funded_amount"}.intersection(changes)
     dates = "estimated_close_date" in changes
-    if not (funding or amounts or dates):
+    lifecycle = (
+        "underwriting_status" in changes
+        and changes["underwriting_status"] != profile.underwriting_status
+    ) or (
+        "close_outcome" in changes
+        and changes["close_outcome"] != profile.underwriting_close_outcome
+    )
+    if not (funding or amounts or dates or lifecycle):
         return
     await lock_financial_profile(db, profile)
     # Generic form saves can echo the displayed values while editing fees or
@@ -351,6 +401,7 @@ async def guard_legacy_edit(db, profile, changes):
             "estimated_close_date",
             "underwriting_status",
             "underwriting_close_outcome",
+            "financial_plan",
         ],
     )
     mapped = {
@@ -367,6 +418,14 @@ async def guard_legacy_edit(db, profile, changes):
 
     amounts = {name for name in amounts if amount_changed(name)}
     dates = dates and profile.estimated_close_date != changes["estimated_close_date"]
+    if (
+        "underwriting_status" in changes
+        and changes["underwriting_status"] != profile.underwriting_status
+    ) or (
+        "close_outcome" in changes
+        and changes["close_outcome"] != profile.underwriting_close_outcome
+    ):
+        await _guard_posted_stage(db, profile)
     if not (funding or amounts or dates):
         return
     # Preserve historical files without a governed version, and ordinary

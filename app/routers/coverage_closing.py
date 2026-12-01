@@ -59,6 +59,7 @@ class ClosingRead(BaseModel):
     creditor_name: str | None
     closed_at: datetime | None
     servicing_loan_id: UUID | None
+    debt_id: UUID | None = None
     blockers: list[str]
     funding_blockers: list[str]
     as_of: date

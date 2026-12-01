@@ -272,8 +272,12 @@ async def _list_profile_deliveries(
 
 
 def _request_fingerprint(payload: OfferDeliveryCreate | DeskOfferDecision) -> str:
+    values = payload.model_dump(mode="json")
+    if isinstance(payload, DeskOfferDecision) and payload.decision_contact_name is None:
+        # Unchanged requests must still match receipts issued before this field existed.
+        values.pop("decision_contact_name")
     serialized = json.dumps(
-        payload.model_dump(mode="json"),
+        values,
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -1588,6 +1592,8 @@ async def record_desk_offer_decision(
     """
 
     profile = await _operator_profile(db, profile_id, user)
+    # A second click for this file must see the winning receipt after its commit.
+    await offers.lock_offer_profile(db, profile_id)
     replay = await _desk_decision_by_key(db, profile_id, payload)
     if replay is not None:
         return _desk_decision_result(replay, profile_id)
@@ -1600,6 +1606,7 @@ async def record_desk_offer_decision(
             response=payload.response,
             basis=payload.basis,
             note=payload.note,
+            decision_contact_name=payload.decision_contact_name,
             idempotency_key=payload.idempotency_key,
             request_fingerprint=_request_fingerprint(payload),
             ip_address=_ip(request),

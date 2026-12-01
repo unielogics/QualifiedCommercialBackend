@@ -240,7 +240,7 @@ def test_sending_the_offer_emits_one_client_line_naming_the_saving():
 def _move(profile, target_status):
     user = _user()
     order: list[str] = []
-    db = SimpleNamespace(commit=AsyncMock(side_effect=lambda: order.append("commit")), refresh=AsyncMock(), get=AsyncMock(return_value=None))
+    db = SimpleNamespace(execute=AsyncMock(), commit=AsyncMock(side_effect=lambda: order.append("commit")), refresh=AsyncMock(), get=AsyncMock(return_value=None))
     with patch.object(files_router.profiles, "resolve_profile", AsyncMock(return_value=profile)), \
          patch.object(files_router, "_sync_pipeline_loan_stage", AsyncMock(return_value=None)), \
          patch.object(files_router.profiles, "log_profile_action", AsyncMock()), \
@@ -269,6 +269,7 @@ def test_a_loan_stage_patch_emits_one_client_line_and_other_patches_do_not():
     order: list[str] = []
     db = SimpleNamespace(
         execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: loan)),
+        scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
         flush=AsyncMock(side_effect=lambda: order.append("flush")),
         refresh=AsyncMock(),
     )

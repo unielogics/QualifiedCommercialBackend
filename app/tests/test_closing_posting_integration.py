@@ -1,6 +1,6 @@
 """Exercise the posted loan and the actual underwriting projections in the same transaction."""
 from copy import deepcopy
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,28 +12,37 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.dealer_os.models import DealerDebt
-from app.enums import Role
+from app.enums import LoanStage, Role
 from app.models.application_profile import ApplicationProfile
+from app.models.application_terms import ApplicationTermSheet
 from app.models.bucket import Bucket
+from app.models.client import Client
 from app.models.coverage_closing import CoverageClosing
 from app.models.financial_form_version import (
     FinancialFormDraft,
     FinancialFormFamily,
     FinancialFormVersion,
 )
-from app.models.payments import ActualFundingConfirmation
+from app.models.message_send import MessageSend
+from app.models.payments import ActualFundingConfirmation, PaymentTransfer, ServicingInstallment
 from app.models.production_package import (
     ProductionPackage,
     ProductionPackageRevision,
     ProductionTermSheet,
 )
+from app.routers.coverage_closing import RecordClosing, ScheduleClosing
+from app.schemas.application_offer_delivery import ApplicationTermSheetItemRef
 from app.services import (
+    application_offer_deliveries,
     closing_debts,
+    coverage_closing,
     loan_servicing_payments,
     payments,
+    plan_terms_link,
     production_packages,
     production_term_sheets,
     servicing_funding,
+    servicing_portfolio,
 )
 from app.services import financial_workspace as workspace
 from app.services.financial_version_selection import (
@@ -46,6 +55,103 @@ from app.tests._sqlite_schema import sqlite_session, sqlite_template
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
     return sqlite_template(tmp_path_factory, "closing_posting")
+
+
+async def test_client_decision_closes_one_loan_without_a_marketplace_listing(template, tmp_path, monkeypatch):
+    actor = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN, name="Example officer", email="staff@example.test")
+    monkeypatch.setattr(application_offer_deliveries, "render_base_pdf", AsyncMock(return_value=b"%PDF-1.4 terms"))
+    monkeypatch.setattr(application_offer_deliveries, "archive_snapshot", AsyncMock(return_value=None))
+    monkeypatch.setattr(workspace, "_render", lambda *_: b"%PDF-1.4 schedule")
+    monkeypatch.setattr(workspace, "_write_pdf", lambda *_: None)
+    monkeypatch.setattr("app.routers.buckets._bucket_storage_config", lambda: ("test", "test", None))
+    async with sqlite_session(template, tmp_path) as db:
+        client = Client(id=uuid4(), name="Example business", email="owner@example.test")
+        profile = ApplicationProfile(id=uuid4(), client_id=client.id)
+        selected = DealerDebt(id=uuid4(), profile_id=profile.id, origin="admin", status="active",
+                              lender="Example payoff", balance=5000, monthly_payment=300)
+        retained = DealerDebt(id=uuid4(), profile_id=profile.id, origin="admin", status="active",
+                              lender="Retained creditor", balance=3000, monthly_payment=250)
+        profile.financial_plan = {"retire": [f"row:{selected.id}"]}
+        db.add_all([client, profile, selected, retained])
+        await db.flush()
+        term_values = dict(
+            profile_id=profile.id, program_key="term", program_name="Term loan",
+            amount=12000, apr_pct=0, term_months=12, funder_type="other", funder_name="Example bank",
+            repayment_frequency="monthly", payments_per_year=12, debt_service_treatment="refinance",
+            periodic_payment=1000, payment_count=12, annual_new_debt_service=12000,
+            cash_flow_label="Reviewed earnings", dscr_method="cash_flow", dscr_status="reviewed",
+            dscr_explanation="Example", dscr_source="Reviewed", expiration_days=30, closing_estimate_days=2,
+        )
+        sheet = ApplicationTermSheet(id=uuid4(), version=1, **term_values,
+                                     coverage_plan_snapshot=await coverage_closing.freeze_plan(db, profile))
+        db.add(sheet)
+        await db.flush()
+        await plan_terms_link.adopt_for_profile(db, profile, plan_terms_link.recorded_from_client_terms(sheet), user=actor)
+        ref = ApplicationTermSheetItemRef(kind=coverage_closing.CLIENT, term_sheet_id=sheet.id, expected_version=sheet.version)
+        delivery, item = await application_offer_deliveries.record_desk_decision(
+            db, profile=profile, user=actor, ref=ref, response="accepted", basis="client_outside_system",
+            note="Client confirmed version 1 by phone.", idempotency_key=uuid4(),
+            request_fingerprint="f" * 64, ip_address=None, user_agent=None,
+        )
+        await db.flush()
+        assert delivery.published_at is None and item.decision_status == "accepted"
+        assert not await db.scalar(select(ServicingInstallment.id))
+        today = coverage_closing.firm_today()
+        scheduled = await coverage_closing.schedule(db, profile, actor, ScheduleClosing(
+            kind=ref.kind, term_sheet_id=sheet.id, expected_revision=1, closing_date=today,
+            first_payment_date=today + timedelta(days=30),
+        ))
+        assert scheduled["debt_id"] is None and scheduled["servicing_loan_id"] is None
+        assert selected.status == "active" and retained.status == "active"
+        posting = RecordClosing(kind=ref.kind, term_sheet_id=sheet.id, expected_revision=scheduled["revision"],
+                                confirm_funding=True, reference="Example funding receipt")
+        funded = await coverage_closing.close(db, profile, actor, posting)
+        await db.commit()
+        replay = await coverage_closing.close(db, profile, actor, posting)
+        assert (replay["revision"], replay["debt_id"], replay["servicing_loan_id"]) == (
+            funded["revision"], funded["debt_id"], funded["servicing_loan_id"]
+        )
+
+        posted = await accepted_debt_schedule_snapshot(db, profile.id)
+        balances = {row["id"]: (row["status"], Decimal(row["balance"])) for row in posted.body["debts"]}
+        assert balances == {
+            str(selected.id): ("paid_off", Decimal("0")),
+            str(retained.id): ("active", Decimal("3000")),
+            str(funded["debt_id"]): ("active", Decimal("12000")),
+        }
+        assert debt_schedule_monthly(posted.body) == Decimal("1250.00")
+        assert profile.financial_plan["retire"] == []
+        assert not profile.financial_plan["terms_ref"]
+        assert profile.financial_plan["new_payment_monthly"] is None
+        assert profile.financial_plan["new_payment_source"] is None
+        assert profile.financial_plan["new_loan_amount"] is None
+        portfolio = await servicing_portfolio.loan_detail(db, actor, funded["servicing_loan_id"])
+        assert portfolio["debt_id"] == funded["debt_id"]
+        assert portfolio["contact"]["email"] == client.email and portfolio["bucket"]["id"] == profile.primary_bucket_id
+        assert portfolio["listings"] == [] and portfolio["term_sheet"]["id"] == sheet.id
+        assert len((await db.scalars(select(ActualFundingConfirmation))).all()) == 1
+        installments = (await db.scalars(select(ServicingInstallment).order_by(ServicingInstallment.sequence))).all()
+        assert len(installments) == 12 and all(row.facility_id == funded["servicing_loan_id"] for row in installments)
+        assert sum(row.amount_cents for row in installments) == 1_200_000
+        assert not await db.scalar(select(PaymentTransfer.id))
+        assert not await db.scalar(select(MessageSend.id))
+        assert profile.underwriting_status == "closed_won"
+        with pytest.raises(HTTPException, match="already been posted"):
+            await coverage_closing.guard_legacy_edit(db, profile, {"underwriting_status": "in_underwriting"})
+        with pytest.raises(HTTPException, match="already been posted"):
+            await coverage_closing.guard_legacy_edit(db, profile, {"close_outcome": "lost"})
+        profile.loan_id = uuid4()
+        await db.flush()
+        with pytest.raises(HTTPException, match="already been posted"):
+            await coverage_closing.guard_linked_funding_stage(db, SimpleNamespace(id=profile.loan_id, stage=LoanStage.FUNDED), LoanStage.PROCESSING)
+        sheet.is_current = False
+        await db.flush()
+        second = ApplicationTermSheet(id=uuid4(), version=2, **term_values,
+                                      coverage_plan_snapshot=await coverage_closing.freeze_plan(db, profile))
+        db.add(second)
+        await db.flush()
+        await plan_terms_link.adopt_for_profile(db, profile, plan_terms_link.recorded_from_client_terms(second), user=actor)
+        await coverage_closing.guard_legacy_edit(db, profile, {"underwriting_status": "in_underwriting"})
 
 
 async def test_funding_reference_remains_assigned_after_an_independent_closing(template, tmp_path):
