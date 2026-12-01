@@ -90,6 +90,11 @@ class OfferPayoffRead(BaseModel):
     balance: str
 
 
+DeskDecisionBasis = Literal[
+    "desk_approval", "client_outside_system", "relayed_by_partner", "signed_paperwork"
+]
+
+
 class OfferDeliveryItemRead(BaseModel):
     coverage_payoffs: list[OfferPayoffRead] | None = None
     id: UUID
@@ -118,6 +123,8 @@ class OfferDeliveryItemRead(BaseModel):
     response_channel: str | None = None
     response_statement: str | None = None
     response_reason: str | None = None
+    response_basis: DeskDecisionBasis | None = None
+    decision_contact_name: str | None = None
 
 
 class OfferDeliveryRead(BaseModel):
@@ -175,11 +182,6 @@ class ManualOfferResponse(BaseModel):
         return value
 
 
-DeskDecisionBasis = Literal[
-    "desk_approval", "client_outside_system", "relayed_by_partner", "signed_paperwork"
-]
-
-
 class DeskOfferDecision(BaseModel):
     """A decision the desk records itself on the exact current terms version.
 
@@ -192,14 +194,17 @@ class DeskOfferDecision(BaseModel):
     response: Literal["accepted", "declined"]
     basis: DeskDecisionBasis
     note: str | None = Field(default=None, max_length=2000)
+    decision_contact_name: str | None = Field(default=None, max_length=180)
 
-    @field_validator("note")
+    @field_validator("note", "decision_contact_name")
     @classmethod
-    def blank_note_is_no_note(cls, value: str | None) -> str | None:
+    def normalize_optional_text(cls, value: str | None) -> str | None:
         return (value or "").strip() or None
 
     @model_validator(mode="after")
     def a_decline_is_never_the_desks_own(self):
+        if self.basis == "desk_approval" and self.decision_contact_name:
+            raise ValueError("A desk-only decision has no client decision contact.")
         if self.response == "declined" and self.basis == "desk_approval":
             raise ValueError(
                 "A decline comes from the client or their representative. "

@@ -388,6 +388,7 @@ async def resolve_offers(
     refs: list[OfferItemRef],
     *,
     lock: bool = False,
+    declining_terms: bool = False,
 ) -> list[ResolvedOffer]:
     """Resolve only exact current versions; stale composer state is a 409."""
 
@@ -536,8 +537,11 @@ async def resolve_offers(
         snapshot = getattr(offer.source, "coverage_plan_snapshot", None)
         if snapshot:
             if snapshot.get("blockers"):
-                raise HTTPException(409, snapshot["blockers"][0])
-            offer.lines.extend(coverage_payoff_lines(public_payoffs(snapshot)))
+                if not declining_terms:
+                    raise HTTPException(409, snapshot["blockers"][0])
+                offer.lines.append("The selected payoff balances require review before acceptance.")
+            else:
+                offer.lines.extend(coverage_payoff_lines(public_payoffs(snapshot)))
     return resolved
 
 
@@ -898,8 +902,17 @@ def item_read(
     expired = item.decision_status == "expired" or _is_expired(item)
     status_value = "expired" if expired else item.decision_status
     document = f"{base_url}/items/{item.id}/document"
+    summary = getattr(item, "canonical_summary", None) or {}
+    basis = contact = None
+    if operator and getattr(item, "response_channel", None) == DESK_CHANNEL:
+        basis = summary.get("decision_basis")
+        contact = summary.get("decision_contact_name")
+        if basis not in DESK_BASIS:
+            # Historical records have only the original immutable attestation.
+            basis = next((key for key in DESK_BASIS
+                          if item.response_attestation == desk_statement(key, item.responded_name)), None)
     return OfferDeliveryItemRead(
-        coverage_payoffs=(getattr(item, "canonical_summary", None) or {}).get("coverage_payoffs"),
+        coverage_payoffs=summary.get("coverage_payoffs"),
         id=item.id,
         item_key=item.item_key,
         source_id=getattr(item, "source_id", None),
@@ -922,6 +935,8 @@ def item_read(
         response_channel=getattr(item, "response_channel", None) if operator else None,
         response_statement=getattr(item, "response_attestation", None) if operator else None,
         response_reason=getattr(item, "response_reason", None) if operator else None,
+        response_basis=basis,
+        decision_contact_name=contact,
     )
 
 
@@ -1189,6 +1204,7 @@ async def record_desk_decision(
     response: str,
     basis: str,
     note: str | None,
+    decision_contact_name: str | None = None,
     idempotency_key: UUID,
     request_fingerprint: str,
     ip_address: str | None,
@@ -1201,7 +1217,7 @@ async def record_desk_decision(
     document and closing can proceed from it. Flushes; the caller commits.
     """
 
-    resolved = (await resolve_offers(db, profile, [ref], lock=True))[0]
+    resolved = (await resolve_offers(db, profile, [ref], lock=True, declining_terms=response == "declined"))[0]
     decided = (
         await db.execute(
             select(ApplicationOfferDeliveryItem.decision_status)
@@ -1231,6 +1247,10 @@ async def record_desk_decision(
     pdf = await render_base_pdf(db, profile, resolved)
     digest = hashlib.sha256(pdf).hexdigest()
     delivery_id, item_id = uuid4(), uuid4()
+    summary = resolved.canonical_summary()
+    summary["decision_basis"] = basis
+    if decision_contact_name:
+        summary["decision_contact_name"] = decision_contact_name
     item = ApplicationOfferDeliveryItem(
         id=item_id,
         delivery_id=delivery_id,
@@ -1240,7 +1260,7 @@ async def record_desk_decision(
         source_version=resolved.version,
         label=resolved.label,
         title=resolved.title,
-        canonical_summary=resolved.canonical_summary(),
+        canonical_summary=summary,
         file_name=resolved.file_name,
         content_type="application/pdf",
         size_bytes=len(pdf),
@@ -1344,6 +1364,7 @@ async def record_desk_decision(
             "sha256": digest,
             "response": response,
             "basis": basis,
+            "decision_contact_name": decision_contact_name,
             "note": note,
             "channel": DESK_CHANNEL,
             "client_notified": False,

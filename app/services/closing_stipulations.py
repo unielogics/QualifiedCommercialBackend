@@ -176,7 +176,13 @@ def read_block(profile: ApplicationProfile, conditions: list[str]) -> dict[str, 
         "received_count": sum(1 for i in items if i.get("status") == "received"),
         "waived_count": sum(1 for i in items if i.get("status") == "waived"),
         "terms_conditions": conditions,
-        "ready_to_close": accepted_amount is not None and bool(items) and open_count == 0,
+        "ready_to_close": (
+            accepted_amount is not None
+            and all(item.get("status") in {"received", "waived"} for item in items)
+            and {text.strip().casefold() for text in conditions}.issubset(
+                {str(item.get("text") or "").strip().casefold() for item in items}
+            )
+        ),
     }
 
 
