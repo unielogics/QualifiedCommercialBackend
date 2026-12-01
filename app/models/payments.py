@@ -358,7 +358,7 @@ class AchMandate(TimestampMixin, Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     ach_class: Mapped[str] = mapped_column(String(8), nullable=False)
     authorized_amount_cents: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    authorization_text_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    authorization_text_version: Mapped[str] = mapped_column(String(64), nullable=False)
     authorization_type: Mapped[str | None] = mapped_column(String(32), nullable=True)
     authorization_text_snapshot: Mapped[str | None] = mapped_column(Text, nullable=True)
     authorization_text_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -592,6 +592,13 @@ class PrivateFundingPaymentPlan(TimestampMixin, Base):
         Index("ix_private_payment_plans_status_due", "status", "next_due_date"),
         CheckConstraint("version > 0 AND record_version > 0", name="ck_private_payment_plans_versions"),
         CheckConstraint("total_amount_cents > 0 AND installment_count > 0", name="ck_private_payment_plans_amount_count"),
+        CheckConstraint(
+            "(filed_contract_id IS NULL AND production_term_sheet_id IS NOT NULL AND production_term_sheet_version IS NOT NULL "
+            "AND production_package_id IS NOT NULL AND agreement_executed_at IS NOT NULL) OR "
+            "(filed_contract_id IS NOT NULL AND servicing_facility_id IS NOT NULL AND production_term_sheet_id IS NULL "
+            "AND production_term_sheet_version IS NULL AND production_package_id IS NULL AND production_package_revision_id IS NULL)",
+            name="ck_private_plan_agreement_source",
+        ),
     )
 
     id: Mapped[uuid.UUID] = _uuid_pk()
@@ -604,21 +611,22 @@ class PrivateFundingPaymentPlan(TimestampMixin, Base):
     loan_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("loans.id", ondelete="SET NULL"), index=True
     )
-    production_term_sheet_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("production_term_sheets.id", ondelete="RESTRICT"), nullable=False
+    production_term_sheet_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("production_term_sheets.id", ondelete="RESTRICT")
     )
     servicing_facility_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("coverage_closings.id", ondelete="RESTRICT")
     )
-    production_term_sheet_version: Mapped[int] = mapped_column(Integer, nullable=False)
-    production_package_id: Mapped[uuid.UUID] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("production_packages.id", ondelete="RESTRICT"), nullable=False
+    filed_contract_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("servicing_contracts.id", ondelete="RESTRICT"))
+    production_term_sheet_version: Mapped[int | None] = mapped_column(Integer)
+    production_package_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("production_packages.id", ondelete="RESTRICT")
     )
     production_package_revision_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("production_package_revisions.id", ondelete="RESTRICT")
     )
     agreement_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
-    agreement_executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    agreement_executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     funding_party_kind: Mapped[str] = mapped_column(String(32), nullable=False)
     creditor_name: Mapped[str] = mapped_column(String(180), nullable=False)
     payee_name: Mapped[str | None] = mapped_column(String(180))

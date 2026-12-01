@@ -15,7 +15,7 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from fastapi.responses import RedirectResponse
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,6 +33,7 @@ from app.models.payments import (
     PaymentTransfer,
     PrivateFundingPaymentPlan,
 )
+from app.models.servicing_contract import ServicingContract
 from app.routers.application_profiles import _public_application_room
 from app.schemas.payments import (
     AchMandateCreate,
@@ -47,6 +48,7 @@ router = APIRouter(tags=["public payments"])
 
 class RoomPaymentAccess(BaseModel):
     passcode: str = Field(min_length=6, max_length=16)
+    private_plan_id: UUID | None = None
 
 
 class RoomPaymentLinkRequest(RoomPaymentAccess):
@@ -74,6 +76,7 @@ class RoomPrivatePlanAuthorize(RoomPaymentAccess):
     funding_source_id: UUID
     typed_name: str = Field(min_length=2, max_length=180)
     consent: Literal[True]
+    schedule_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class RoomPaymentRepairComplete(RoomPaymentAccess):
@@ -96,16 +99,53 @@ def _private_enabled() -> None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Private-funding payments are not enabled")
 
 
-async def _current_private_plan(db: AsyncSession, profile_id: UUID, *, for_update: bool = False):
+def _latest_versions(profile_id: UUID):
+    plan = PrivateFundingPaymentPlan
+    return select(func.max(plan.version)).where(plan.application_profile_id == profile_id).group_by(plan.servicing_facility_id)
+
+
+async def _current_private_plan(db: AsyncSession, profile_id: UUID, *, plan_id: UUID | None = None, for_update: bool = False):
     stmt = (
         select(PrivateFundingPaymentPlan)
         .where(PrivateFundingPaymentPlan.application_profile_id == profile_id)
         .order_by(PrivateFundingPaymentPlan.version.desc())
         .limit(1)
     )
+    if plan_id is not None:
+        stmt = stmt.where(
+            PrivateFundingPaymentPlan.id == plan_id,
+            PrivateFundingPaymentPlan.version.in_(_latest_versions(profile_id)),
+        )
     if for_update:
         stmt = stmt.with_for_update()
     return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def _private_plan_options(db, profile_id):
+    plan = PrivateFundingPaymentPlan
+    query = select(
+        plan.id, plan.servicing_facility_id.label("facility_id"), plan.version, plan.status,
+        plan.creditor_name, plan.first_due_date, plan.total_amount_cents,
+    ).where(
+        plan.application_profile_id == profile_id,
+        plan.version.in_(_latest_versions(profile_id)),
+    ).order_by(plan.version.desc())
+    return [dict(row) for row in (await db.execute(query)).mappings()]
+
+
+def _filed_agreement(plan):
+    if not getattr(plan, "filed_contract_id", None):
+        return None
+    snapshot = plan.schedule_snapshot
+    return {
+        "facility_id": str(plan.servicing_facility_id),
+        "contract_id": str(plan.filed_contract_id),
+        "version": snapshot["agreement_version"],
+        "sha256": plan.agreement_sha256,
+        "executed_on": snapshot["agreement_executed_on"],
+        "term_sheet_id": snapshot["application_term_sheet_id"],
+        "term_sheet_version": snapshot["application_term_sheet_version"],
+    }
 
 
 async def _room(db: AsyncSession, token: str, passcode: str, request: Request):
@@ -146,7 +186,7 @@ async def _repairable_transfer(
     ).scalar_one_or_none()
 
 
-async def _state(db: AsyncSession, profile) -> dict:
+async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None) -> dict:
     settings = get_settings()
     fee_agreement = await ach_fee_workflow.fee_agreement_state(db, profile)
     if fee_agreement and fee_agreement.get("artifact"):
@@ -229,14 +269,10 @@ async def _state(db: AsyncSession, profile) -> dict:
         notice=debit_notice,
     )
 
-    plan = (
-        await db.execute(
-            select(PrivateFundingPaymentPlan)
-            .where(PrivateFundingPaymentPlan.application_profile_id == profile.id)
-            .order_by(PrivateFundingPaymentPlan.version.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
+    plan = await _current_private_plan(db, profile.id, plan_id=private_plan_id)
+    if private_plan_id is not None and plan is None:
+        raise HTTPException(409, "This schedule changed. Refresh the available payment schedules.")
+    plan_options = await _private_plan_options(db, profile.id) if plan else []
     installments = []
     plan_mandate = None
     plan_transfer = None
@@ -511,6 +547,7 @@ async def _state(db: AsyncSession, profile) -> dict:
             ),
             "resume_eligible": pay._same_intent_resume_eligible(transfer),
         } if transfer else None),
+        "private_plan_options": plan_options,
         "private_plan": ({
             "id": str(plan.id),
             "status": plan.status,
@@ -522,15 +559,20 @@ async def _state(db: AsyncSession, profile) -> dict:
             "agreement_reference": plan.agreement_reference,
             "agreement_sha256": plan.agreement_sha256,
             "agreement_executed_at": plan.agreement_executed_at,
-            "production_package_id": str(plan.production_package_id),
+            "agreement_source": "filed_contract" if getattr(plan, "filed_contract_id", None) else "production_package",
+            "filed_agreement": _filed_agreement(plan),
+            "production_package_id": str(plan.production_package_id) if plan.production_package_id else None,
             "production_package_revision_id": (
                 str(plan.production_package_revision_id)
                 if plan.production_package_revision_id
                 else None
             ),
-            "production_term_sheet_id": str(plan.production_term_sheet_id),
+            "production_term_sheet_id": str(plan.production_term_sheet_id) if plan.production_term_sheet_id else None,
             "production_term_sheet_version": plan.production_term_sheet_version,
             "schedule_sha256": plan.schedule_sha256,
+            "authorization_text": ach_authorization.private_schedule_authorization_text(
+                total_amount_cents=plan.total_amount_cents,
+            ),
             "next_due_date": plan.next_due_date,
             "mandate": ({
                 "id": str(plan_mandate.id),
@@ -574,7 +616,7 @@ async def public_payment_state(
     token: str, payload: RoomPaymentAccess, request: Request, db: AsyncSession = Depends(get_db)
 ) -> dict:
     _link, profile = await _room(db, token, payload.passcode, request)
-    return await _state(db, profile)
+    return await _state(db, profile, payload.private_plan_id)
 
 
 @router.post("/application-profiles/public/room/{token}/payments/link-token")
@@ -592,7 +634,7 @@ async def public_payment_link_token(
     if payload.purpose == "private_schedule":
         if payload.owner_type != "business":
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Private schedules require a business account")
-        plan = await _current_private_plan(db, profile.id)
+        plan = await _current_private_plan(db, profile.id, plan_id=payload.private_plan_id)
         if not plan:
             raise HTTPException(status.HTTP_409_CONFLICT, "There is no private schedule awaiting authorization")
         target_id = plan.id
@@ -654,7 +696,7 @@ async def public_payment_repair_complete(
         bank_repair_completed=True,
     )
     await db.commit()
-    return await _state(db, profile)
+    return await _state(db, profile, payload.private_plan_id)
 
 
 async def _exchange_or_recover_payment_source(
@@ -787,7 +829,7 @@ async def public_payment_exchange(
     if payload.purpose == "private_schedule":
         if payload.owner_type != "business":
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Private schedules require a business account")
-        plan = await _current_private_plan(db, profile.id)
+        plan = await _current_private_plan(db, profile.id, plan_id=payload.private_plan_id)
         if not plan or plan.status not in {"draft", "paused"}:
             raise HTTPException(status.HTTP_409_CONFLICT, "There is no private schedule awaiting authorization")
     else:
@@ -806,7 +848,9 @@ async def public_payment_exchange(
         payload=payload,
     )
     if access_token is None:
-        return await _state(db, profile)
+        if payload.private_plan_id is None:
+            return await _state(db, profile)
+        return await _state(db, profile, payload.private_plan_id)
     accounts = await plaid_transfer.accounts(access_token)
     account = next((row for row in accounts if row["account_id"] == payload.plaid_account_id), None)
     if not account:
@@ -920,7 +964,7 @@ async def public_payment_exchange(
         metadata={"owner_type": payload.owner_type, "ach_class": source.ach_class},
     )
     await db.commit()
-    return await _state(db, profile)
+    return await _state(db, profile, payload.private_plan_id)
 
 
 @router.post("/application-profiles/public/room/{token}/payments/authorize")
@@ -1188,6 +1232,29 @@ async def public_payment_authorize(
     return await _state(db, profile)
 
 
+@router.post("/application-profiles/public/room/{token}/payments/private-plans/{plan_id}/agreement")
+async def public_private_plan_agreement(
+    token: str, plan_id: UUID, payload: RoomPaymentAccess, request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    from app.services.servicing_documents import filed_contract_pdf
+
+    _link, profile = await _room(db, token, payload.passcode, request)
+    plan = await _current_private_plan(db, profile.id, plan_id=plan_id)
+    if not plan or not plan.filed_contract_id or not plan.servicing_facility_id:
+        raise HTTPException(404, "Executed loan agreement not found.")
+    if not await pay._private_agreement_is_current(db, plan=plan):
+        raise HTTPException(409, "The agreement changed. Ask QC to review this schedule.")
+    pdf = await filed_contract_pdf(db, plan.servicing_facility_id, plan.filed_contract_id)
+    if hashlib.sha256(pdf).hexdigest() != plan.agreement_sha256:
+        raise HTTPException(409, "The filed agreement differs from this payment schedule.")
+    return Response(pdf, media_type="application/pdf", headers={
+        "Content-Disposition": 'attachment; filename="executed-loan-agreement.pdf"',
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.post("/application-profiles/public/room/{token}/payments/private-plans/{plan_id}/authorize")
 async def public_private_plan_authorize(
     token: str,
@@ -1199,15 +1266,19 @@ async def public_private_plan_authorize(
     _private_enabled()
     _link, profile = await _room(db, token, payload.passcode, request)
     await pay._lock_profile(db, profile.id)
-    plan = await _current_private_plan(db, profile.id, for_update=True)
+    plan = await _current_private_plan(db, profile.id, plan_id=plan_id, for_update=True)
     if not plan or plan.id != plan_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "The private schedule changed; refresh before authorizing")
+    if payload.private_plan_id and payload.private_plan_id != plan.id:
+        raise HTTPException(409, "Choose the payment schedule being authorized.")
+    if (getattr(plan, "filed_contract_id", None) or payload.schedule_sha256 is not None) and payload.schedule_sha256 != plan.schedule_sha256:
+        raise HTTPException(409, "Review the current fixed installment schedule before signing.")
     if plan.status not in {"draft", "paused"}:
         raise HTTPException(status.HTTP_409_CONFLICT, "This private schedule can no longer be authorized")
     if not await pay._private_agreement_is_current(db, plan=plan):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            "The executed stage-two agreement changed; ask QC to replace this schedule",
+            "The executed agreement changed; ask QC to review this schedule",
         )
     source = (
         await db.execute(
@@ -1267,8 +1338,17 @@ async def public_private_plan_authorize(
             recorded_row=proof_message,
         )
         await db.commit()
-        return await _state(db, profile)
+        return await _state(db, profile, plan.id)
     business_name, client_name, client_email = await pay._profile_identity(db, profile)
+    authorization_text = ach_authorization.private_schedule_authorization_text(
+        total_amount_cents=plan.total_amount_cents,
+    )
+    agreement_file_id = None
+    if plan.filed_contract_id:
+        filed = await db.get(ServicingContract, plan.filed_contract_id)
+        if filed is None or filed.facility_id != plan.servicing_facility_id or filed.sha256 != plan.agreement_sha256:
+            raise HTTPException(409, "The executed agreement changed. Review this schedule again.")
+        agreement_file_id = filed.source_file_id
     mandate = await pay.create_ach_mandate(
         db,
         profile=profile,
@@ -1277,7 +1357,12 @@ async def public_private_plan_authorize(
             private_plan_id=plan.id,
             authorized_amount_cents=plan.total_amount_cents,
             authorization_text_version=ach_authorization.PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION,
+            authorization_type="fixed_business_ccd",
+            authorization_text_snapshot=authorization_text,
+            authorization_text_sha256=hashlib.sha256(authorization_text.encode("utf-8")).hexdigest(),
             obligation_sha256=plan.schedule_sha256,
+            agreement_document_id=agreement_file_id,
+            agreement_sha256=plan.agreement_sha256 if agreement_file_id else None,
             typed_name=payload.typed_name.strip(),
             payer_name=payload.typed_name.strip(),
             payer_email=client_email,
@@ -1298,7 +1383,7 @@ async def public_private_plan_authorize(
         ach_authorization.render_private_schedule_certificate_pdf,
         mandate=mandate,
         funding_source=source,
-        business_name=business_name,
+        business_name=plan.schedule_snapshot["borrower_name"] if plan.filed_contract_id else business_name,
         client_name=client_name,
         client_email=client_email,
         creditor_name=plan.creditor_name,
@@ -1309,6 +1394,7 @@ async def public_private_plan_authorize(
         production_term_sheet_version=plan.production_term_sheet_version,
         schedule_sha256=plan.schedule_sha256,
         cadence=plan.cadence,
+        filed_agreement=_filed_agreement(plan),
         installments=[
             (row.sequence, row.due_date.isoformat(), row.amount_cents) for row in installments
         ],
@@ -1333,7 +1419,7 @@ async def public_private_plan_authorize(
         recorded_row=proof_message,
     )
     await db.commit()
-    return await _state(db, profile)
+    return await _state(db, profile, plan.id)
 
 
 @router.post("/application-profiles/public/room/{token}/payments/mandates/{mandate_id}/certificate")
@@ -1525,4 +1611,4 @@ async def public_revoke_private_plan(
         summary="Client revoked future scheduled-payment authorization",
     )
     await db.commit()
-    return await _state(db, profile)
+    return await _state(db, profile, plan.id)

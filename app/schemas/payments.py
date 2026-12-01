@@ -114,7 +114,7 @@ class AchMandateCreate(BaseModel):
     fee_obligation_id: UUID | None = None
     private_plan_id: UUID | None = None
     authorized_amount_cents: int = Field(gt=0)
-    authorization_text_version: str = Field(min_length=1, max_length=32)
+    authorization_text_version: str = Field(min_length=1, max_length=64)
     authorization_type: str | None = Field(default=None, max_length=32)
     authorization_text_snapshot: str | None = None
     authorization_text_sha256: str | None = Field(default=None, min_length=64, max_length=64)
@@ -494,11 +494,12 @@ class PaymentInstallmentRead(ORMModel):
 class PrivatePlanRead(ORMModel):
     id: UUID
     application_profile_id: UUID
-    production_term_sheet_id: UUID
-    production_package_id: UUID
+    production_term_sheet_id: UUID | None
+    production_package_id: UUID | None
+    filed_contract_id: UUID | None = None
     production_package_revision_id: UUID | None
     agreement_sha256: str
-    agreement_executed_at: datetime
+    agreement_executed_at: datetime | None
     funding_confirmation_id: UUID | None
     servicing_authority_id: UUID | None
     version: int
@@ -667,6 +668,8 @@ class PrivateFundingPlanResponse(BaseModel):
     funding_confirmed: bool = False
     mandate_status: str | None = None
     record_version: int = 1
+    filed_contract_id: UUID | None = None
+    servicing_facility_id: UUID | None = None
     production_term_sheet_id: UUID | None = None
     production_term_sheet_version: int | None = None
     production_package_id: UUID | None = None
