@@ -823,6 +823,9 @@ async def save_terms(
         deal_budget_calculation=budget_calculation,
         created_by_user_id=user.id,
     )
+    from app.services.term_ledger_documents import archive_new_sheet
+
+    await archive_new_sheet(db, profile, row, "application_term_sheet")
     db.add(row)
     profile.underwriting_term_sheet_amount = payload.amount
     if calc.dscr_before is not None:

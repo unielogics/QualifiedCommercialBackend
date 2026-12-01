@@ -1,7 +1,8 @@
 """Proposed collateral is an audited disclosure, never a title/lien approval."""
+from collections import defaultdict
 from copy import deepcopy
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -37,9 +38,51 @@ def snapshot(profile):
 def _amount(value):
     try:
         result = Decimal(str(value))
-        return float(result) if result.is_finite() and result >= 0 else None
+        return result if result.is_finite() and result >= 0 else None
     except (ValueError, TypeError, InvalidOperation):
         return None
+
+
+def _percentage(numerator, denominator):
+    if numerator is None or not denominator:
+        return None
+    return str((100 * numerator / denominator).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _money_text(amount):
+    return format(amount, ".2f") if amount is not None else None
+
+
+def collateral_ledger(snapshot, *, loan_amount=None, loan_currency=None):
+    """Analyze only the supplied version. Missing amounts and currencies cannot be inferred."""
+    amount_keys = ("estimated_value", "existing_liens_total", "available_lien_amount", "proposed_pledge_amount")
+    groups = defaultdict(list)
+    rows = {}
+    for entry in [*(snapshot.get("properties") or []), *(snapshot.get("assets") or [])]:
+        if not isinstance(entry, dict):
+            continue
+        amounts = {key: _amount(entry.get(key)) for key in amount_keys}
+        value, liens = amounts["estimated_value"], amounts["existing_liens_total"]
+        equity = max(Decimal(0), value - liens) if value is not None and liens is not None else None
+        amounts["net_equity"] = equity
+        groups[entry.get("currency") or "Unconfirmed"].append(amounts)
+        if entry.get("id") is not None:
+            rows[str(entry["id"])] = {"net_equity": _money_text(equity),
+                                      "advance_pct": _percentage(amounts["proposed_pledge_amount"], value)}
+
+    totals = {}
+    loan_ltv = None
+    for currency, entries in groups.items():
+        sums = {}
+        for key in (*amount_keys, "net_equity"):
+            values = [entry[key] for entry in entries]
+            sums[key] = sum(values) if currency != "Unconfirmed" and None not in values else None
+        totals[currency] = {**{key: _money_text(value) for key, value in sums.items()},
+                            "row_count": len(entries),
+                            "advance_pct": _percentage(sums["proposed_pledge_amount"], sums["estimated_value"])}
+        if snapshot.get("enabled") and len(groups) == 1 and currency == loan_currency and currency != "Unconfirmed":
+            loan_ltv = _percentage(_amount(loan_amount), sums["estimated_value"])
+    return {"rows": rows, "totals": totals, "loan_to_value_pct": loan_ltv}
 
 
 async def property_options(db, profile):
@@ -55,9 +98,11 @@ async def property_options(db, profile):
             balances = [_amount(item.get("balance")) for item in mortgages]
             liens = sum(balances) if balances and all(value is not None for value in balances) else 0 if row.get("mortgage_status") == "free_clear" and not mortgages else None
             address = {"street": str(row.get("address") or ""), "city": str(row.get("city") or ""), "state": str(row.get("state") or ""), "postal_code": str(row.get("postal_code") or "")}
+            estimated_value = _amount(row.get("estimated_value"))
             result.append({"id": str(row.get("id")), "label": ", ".join(value for value in address.values() if value), "address": address,
                 "owner_name": row.get("legal_owner") or body.get("owner_name"), "property_type": row.get("property_type"),
-                "estimated_value": _amount(row.get("estimated_value")), "existing_liens_total": liens,
+                "estimated_value": float(estimated_value) if estimated_value is not None else None,
+                "existing_liens_total": float(liens) if liens is not None else None,
                 "currency": body.get("currency"), "currency_needs_confirmation": not bool(body.get("currency")), "version_id": str(version.id), "version_number": version.version_number,
                 "valuation_date": row.get("valuation_date"), "source_file_ids": [str(version.pdf_file_id)] if version.pdf_file_id else []})
     return result
@@ -74,11 +119,29 @@ async def read(db, profile, user=None):
         amount, estimated, liens = (_amount(row.get(key)) for key in ("available_lien_amount", "estimated_value", "existing_liens_total"))
         if amount is not None and estimated is not None and liens is not None and amount > max(0, estimated - liens):
             warnings.append("A declared available lien amount exceeds estimated value less disclosed liens; reconcile valuation and lien evidence.")
+        pledge = _amount(row.get("proposed_pledge_amount"))
+        if pledge is not None and amount is not None and pledge > amount:
+            warnings.append("A proposed pledge exceeds the declared available lien amount.")
+        if pledge is not None and estimated is not None and liens is not None and pledge > max(0, estimated - liens):
+            warnings.append("A proposed pledge exceeds estimated value less disclosed liens.")
     return CollateralRead(profile_id=profile.id, enabled=value.get("enabled", False), properties=value.get("properties") or [], assets=value.get("assets") or [],
         revision=value.get("revision", 0), updated_at=value.get("updated_at"), updated_by_user_id=value.get("updated_by_user_id"),
         can_edit=bool(user and user.role in EDIT_ROLES), property_options=await property_options(db, profile),
         source_file_options=[{"id": str(file.id), "label": safe_label(file.file_name)} for file in files if not is_internal_package_output(file)],
-        warnings=warnings)
+        warnings=list(dict.fromkeys(warnings)), ledger=collateral_ledger(value))
+
+
+def _save_rows(rows, previous):
+    saved = {str(row["id"]): row for row in previous}
+    result = []
+    for row in rows:
+        body = row.model_dump(mode="json")
+        # Editors released before pledge allocation omit the field. Only an
+        # explicit null clears a previously entered amount on the same row.
+        if "proposed_pledge_amount" not in row.model_fields_set:
+            body["proposed_pledge_amount"] = saved.get(str(row.id), {}).get("proposed_pledge_amount")
+        result.append(body)
+    return result
 
 
 async def update(db, profile, payload: CollateralPatch, user):
@@ -88,16 +151,20 @@ async def update(db, profile, payload: CollateralPatch, user):
     before = stored(locked)
     if int(before.get("revision", 0)) != payload.expected_revision:
         raise HTTPException(409, "Collateral changed; reload the saved details before saving")
-    properties = [row.model_dump(mode="json") for row in payload.properties]
+    properties = _save_rows(payload.properties, before.get("properties") or [])
     # Legacy property-only clients must never erase newer asset disclosures.
-    assets = ([row.model_dump(mode="json") for row in payload.assets] if "assets" in payload.model_fields_set
+    assets = (_save_rows(payload.assets, before.get("assets") or []) if "assets" in payload.model_fields_set
         else deepcopy(before.get("assets") or []))
-    # Turning inclusion off is reversible and preserves the entered evidence.
+    # An exclusion toggle from older clients keeps the evidence in both lists.
     if not payload.enabled:
         if not properties:
             properties = deepcopy(before.get("properties") or [])
         if not assets:
             assets = deepcopy(before.get("assets") or [])
+    if payload.removed_row_ids:
+        removed = {str(row_id) for row_id in payload.removed_row_ids}
+        properties = [row for row in properties if str(row["id"]) not in removed]
+        assets = [row for row in assets if str(row["id"]) not in removed]
     rows = [*properties, *assets]
     if len({str(row["id"]) for row in rows}) != len(rows):
         raise HTTPException(422, "Collateral requires distinct row IDs")

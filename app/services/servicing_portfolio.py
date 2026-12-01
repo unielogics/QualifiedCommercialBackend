@@ -30,6 +30,7 @@ from app.services import application_profiles
 from app.services.loan_dates import firm_today
 from app.services.loan_servicing_payments import servicing_summaries
 from app.services.servicing_documents import executed_documents
+from app.services.term_ledger_documents import for_loan as terms_documents_for_loan
 
 
 def require_servicing_staff(user: User) -> None:
@@ -339,6 +340,7 @@ async def loan_detail(db: AsyncSession, user: User, loan_id: UUID) -> dict:
         "bucket": bucket,
         "listings": await _listings(db, profile, user),
         "executed_contracts": await executed_documents(db, loan, profile),
+        "terms_documents": await terms_documents_for_loan(db, loan),
         "term_sheet": await _term_sheet(db, loan),
         "paid_off_debts": [
             {

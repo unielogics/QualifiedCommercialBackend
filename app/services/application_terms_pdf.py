@@ -10,6 +10,7 @@ from typing import Any
 
 from app.models.application_terms import ApplicationTermSheet
 from app.services.financing_budget_disclosure import BUDGET_CSS, frozen_budget, render_budget_html
+from app.services.investor_collateral import collateral_ledger
 from app.services.loan_dates import as_date, client_terms_dates
 from app.services.loan_repayment_display import repayment_lines
 from app.services.loan_terms_visuals import (
@@ -102,6 +103,7 @@ def _collateral_html(row: ApplicationTermSheet) -> str:
     if not snapshot.get("enabled"):
         return '<section class="collateral"><h2>Collateral</h2><p>No collateral schedule is included in this terms version. This does not confirm an unsecured facility or establish that no assets exist.</p></section>'
     rows = []
+    line_metrics = collateral_ledger(snapshot)["rows"]
     properties = snapshot.get("properties") or []
     assets = snapshot.get("assets") or []
     for item in [*properties, *assets]:
@@ -120,6 +122,11 @@ def _collateral_html(row: ApplicationTermSheet) -> str:
             f"Declared available lien: {money('available_lien_amount')}",
             f"Proposed lien position: {escape(str(item.get('proposed_lien_position') or 'Unconfirmed'))}",
             f"Valuation date: {escape(str(item.get('valuation_date') or 'Not supplied'))}"]
+        if item.get("proposed_pledge_amount") is not None:
+            detail.append(f"Proposed pledge: {money('proposed_pledge_amount')}")
+            percent = line_metrics.get(str(item.get("id")), {}).get("advance_pct")
+            if percent is not None:
+                detail.append(f"Pledge as a share of value: {percent}%")
         if item.get("owner_name"):
             detail.append(f"Declared owner: {escape(str(item['owner_name']))}")
         evidence = len(item.get("source_file_ids") or [])

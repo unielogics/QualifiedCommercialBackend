@@ -4,8 +4,15 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, func
+from sqlalchemy import DateTime, LargeBinary, func
 from sqlalchemy.orm import Mapped, mapped_column
+
+
+class TermLedgerDocumentsMixin:
+    """Private attachments belong to the same immutable version as the financing terms."""
+
+    collateral_schedule_pdf: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    investment_closing_costs_pdf: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
 
 
 class TimestampMixin:

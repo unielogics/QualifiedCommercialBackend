@@ -469,6 +469,9 @@ async def record_sheet(
         conditions=(body.get("conditions") or None), notes=(body.get("notes") or None), extra=pa.jsonable(body.get("extra") or {}),
         supersedes_id=previous.id if previous is not None else None, entered_by_user_id=user.id, entered_at=now, entered_ip=client_ip(request),
     )
+    from app.services.term_ledger_documents import archive_new_sheet
+
+    await archive_new_sheet(db, profile, sheet, "production_term_sheet")
     db.add(sheet)
     await db.flush()
     # Write-through so the Underwriting tab agrees.
