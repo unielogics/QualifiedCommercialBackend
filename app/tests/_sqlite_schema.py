@@ -61,6 +61,13 @@ async def _create_schema(path) -> None:
     metadata = sa.MetaData()
     for table in Base.metadata.tables.values():
         clone = table.to_metadata(metadata)
+        # Match the production term-sheet constraint for a JSON object payment configuration.
+        for constraint in clone.constraints:
+            if constraint.name == "ck_application_term_sheet_payment":
+                constraint.sqltext = sa.text(str(constraint.sqltext).replace("jsonb_typeof(", "json_type("))
+            elif constraint.name in {"ck_payment_transfers_one_target", "ck_ach_mandates_one_target"}:
+                # SQLite's IS NOT NULL already evaluates to integer 0 or 1.
+                constraint.sqltext = sa.text(str(constraint.sqltext).replace("::int", ""))
         for constraint in list(clone.foreign_key_constraints):
             clone.constraints.discard(constraint)
         for column in clone.columns:

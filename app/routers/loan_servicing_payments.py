@@ -4,7 +4,7 @@ from datetime import date
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.exc import IntegrityError
@@ -20,8 +20,8 @@ from app.schemas.bucket import (
     BucketFileUploadInitResponse,
     BucketUploadComplete,
 )
+from app.services import filed_loan_ach, payments
 from app.services import loan_servicing_payments as servicing
-from app.services import payments
 from app.services.servicing_portfolio import load_servicing_file
 
 router = APIRouter(prefix="/servicing/loans", tags=["loan servicing"])
@@ -40,6 +40,43 @@ class ManualPaymentReport(BaseModel):
 
 class ExecutedAgreementLink(BaseModel):
     production_term_sheet_id: UUID
+
+
+@router.get("/{loan_id}/filed-ach-preview")
+async def preview_filed_agreement(loan_id: UUID, user: CurrentUser, db: Database):
+    from app.routers.payments import _write_gate
+
+    facility, profile = await load_servicing_file(db, loan_id, user)
+    payments.require_manager(user)
+    result = await filed_loan_ach.preview(db, facility, profile)
+    try:
+        _write_gate(private=True)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        result["eligible"] = False
+        result["blockers"].append(str(exc.detail))
+    return result
+
+
+@router.post("/{loan_id}/filed-ach-plan")
+async def prepare_filed_agreement(
+    loan_id: UUID, payload: filed_loan_ach.FiledAgreementReview, user: CurrentUser, db: Database,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key", min_length=1, max_length=180)] = None,
+):
+    from app.routers.payments import _write_gate
+
+    _write_gate(private=True)
+    if idempotency_key:
+        if payload.idempotency_key and payload.idempotency_key != idempotency_key:
+            raise HTTPException(409, "Payment request keys must agree.")
+        payload = payload.model_copy(update={"idempotency_key": idempotency_key})
+    _, profile = await load_servicing_file(db, loan_id, user)
+    payments.require_manager(user)
+    await payments._lock_profile(db, profile.id)
+    facility, profile = await load_servicing_file(db, loan_id, user, for_update=True)
+    plan = await filed_loan_ach.prepare(db, facility, profile, payload, user)
+    return {"plan_id": plan.id, "status": plan.status, "record_version": plan.record_version}
 
 
 @router.post("/{loan_id}/receipt-files/upload-init", response_model=BucketFileUploadInitResponse)

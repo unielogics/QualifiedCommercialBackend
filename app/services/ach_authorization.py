@@ -275,13 +275,30 @@ def render_private_schedule_certificate_pdf(
     settlement_destination_ref: str,
     agreement_reference: str,
     production_term_sheet_id: object,
-    production_term_sheet_version: int,
+    production_term_sheet_version: int | None,
     schedule_sha256: str,
     cadence: str,
     installments: list[tuple[int, str, int]],
+    filed_agreement: dict | None = None,
 ) -> bytes:
     from weasyprint import HTML
 
+    if filed_agreement:
+        source_rows = [
+            ("Agreement source", "Executed agreement filed on the funded loan"),
+            ("Funded loan ID", filed_agreement["facility_id"]),
+            ("Filed agreement ID", filed_agreement["contract_id"]),
+            ("Filed agreement version", filed_agreement["version"]),
+            ("Filed agreement SHA-256", filed_agreement["sha256"]),
+            ("Agreement execution date", filed_agreement["executed_on"]),
+            ("Accepted term sheet ID", filed_agreement["term_sheet_id"]),
+            ("Accepted term sheet version", filed_agreement["term_sheet_version"]),
+        ]
+    else:
+        source_rows = [
+            ("Production Term Sheet ID", str(production_term_sheet_id)),
+            ("Production Term Sheet version", production_term_sheet_version),
+        ]
     rows = [
         ("Business", business_name or "Application file"),
         ("Authorized payer", mandate.payer_name),
@@ -289,10 +306,9 @@ def render_private_schedule_certificate_pdf(
         ("Client email", client_email or mandate.payer_email or ""),
         ("Creditor", creditor_name),
         ("Payee", payee_name),
-        ("Settlement destination", settlement_destination_ref),
+        *([("Settlement destination", settlement_destination_ref)] if settlement_destination_ref else []),
         ("Executed agreement", agreement_reference),
-        ("Production Term Sheet ID", str(production_term_sheet_id)),
-        ("Production Term Sheet version", production_term_sheet_version),
+        *source_rows,
         ("Authorized schedule SHA-256", schedule_sha256),
         ("Authorization ID", str(mandate.id)),
         ("Authorization version", mandate.authorization_text_version),

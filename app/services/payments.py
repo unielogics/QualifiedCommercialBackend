@@ -3522,6 +3522,10 @@ async def _private_agreement_is_current(
     *,
     plan: PrivateFundingPaymentPlan,
 ) -> bool:
+    if getattr(plan, "filed_contract_id", None):
+        from app.services import filed_loan_ach
+
+        return await filed_loan_ach.is_current(db, plan)
     sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
     if sheet is None:
         return False
@@ -3757,11 +3761,11 @@ async def _private_plan_runtime_blocker(
         or str(mandate.ach_class).upper() != "CCD"
     ):
         return "Current verified business payment account is required"
-    current_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
-    if not await _sheet_supports_collection(db, current_sheet, plan.application_profile_id, plan=plan):
+    current_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id) if plan.production_term_sheet_id else None
+    if not getattr(plan, "filed_contract_id", None) and not await _sheet_supports_collection(db, current_sheet, plan.application_profile_id, plan=plan):
         return "Production Term Sheet changed; replace and reauthorize the schedule"
     if not await _private_agreement_is_current(db, plan=plan):
-        return "Executed stage-two production agreement changed or is unavailable"
+        return "The executed loan agreement changed or is unavailable"
     from app.services.servicing_funding import awaiting_close, plan_confirmation
 
     if awaiting_close(current_sheet, plan):
@@ -4116,13 +4120,13 @@ async def activate_private_plan(
             status.HTTP_409_CONFLICT,
             "Actual funding confirmation changed; replace and reauthorize the schedule",
         )
-    current_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
-    if not await _sheet_supports_collection(db, current_sheet, plan.application_profile_id, plan=plan):
+    current_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id) if plan.production_term_sheet_id else None
+    if not getattr(plan, "filed_contract_id", None) and not await _sheet_supports_collection(db, current_sheet, plan.application_profile_id, plan=plan):
         raise HTTPException(status.HTTP_409_CONFLICT, "The payment schedule is not based on the exact current term sheet")
     if not await _private_agreement_is_current(db, plan=plan):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            "The executed stage-two production agreement changed or is unavailable",
+            "The executed loan agreement changed or is unavailable",
         )
     if awaiting_close(current_sheet, plan):
         raise HTTPException(409, "Confirm the coverage plan closing before activating ACH.")
@@ -4372,6 +4376,7 @@ async def build_summary(
     profile: ApplicationProfile,
     permissions: PaymentPermissions,
     production_term_sheet_id: UUID | None = None,
+    servicing_facility_id: UUID | None = None,
 ) -> PaymentSummary:
     cap_review = await funding_programs.qc_fee_cap_review_for_profile(db, profile)
     economics = economics_snapshot(profile).model_copy(update={
@@ -4430,6 +4435,8 @@ async def build_summary(
         debit_notice = await ach_fee_workflow.current_debit_notice(db, obligation.id)
         await ach_fee_workflow.sync_notice_delivery(db, debit_notice)
     plan_query = select(PrivateFundingPaymentPlan).where(PrivateFundingPaymentPlan.application_profile_id == profile.id)
+    if servicing_facility_id:
+        plan_query = plan_query.where(PrivateFundingPaymentPlan.servicing_facility_id == servicing_facility_id)
     if production_term_sheet_id:
         plan_query = plan_query.where(PrivateFundingPaymentPlan.production_term_sheet_id == production_term_sheet_id)
     plans = (await db.execute(plan_query.order_by(PrivateFundingPaymentPlan.version.desc()))).scalars().all()
@@ -4560,7 +4567,9 @@ async def build_summary(
             released_at=transfer.created_at if transfer else None,
         )
 
-    if production_term_sheet_id:
+    if servicing_facility_id and not production_term_sheet_id:
+        current_sheet = None
+    elif production_term_sheet_id:
         current_sheet = await db.get(ProductionTermSheet, production_term_sheet_id)
         if not await _sheet_supports_collection(db, current_sheet, profile.id):
             current_sheet = None
@@ -4620,7 +4629,7 @@ async def build_summary(
         private_agreement_ready = await _private_agreement_is_current(db, plan=plan)
         if not private_agreement_ready:
             activation_blockers.append(
-                "Executed stage-two production agreement is missing or changed"
+                "The loan's executed agreement is missing or changed"
             )
         from app.services.servicing_funding import awaiting_close, plan_confirmation
 
@@ -4644,12 +4653,15 @@ async def build_summary(
             or not _mandate_matches_source(plan_mandate, plan_source)
         ):
             activation_blockers.append("Verified business payment account is required")
-        plan_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
-        exact_current_sheet = await _sheet_supports_collection(db, plan_sheet, profile.id, plan=plan)
-        if not exact_current_sheet:
-            activation_blockers.append(
-                "Schedule must be replaced from the exact current Production Term Sheet"
-            )
+        if getattr(plan, "filed_contract_id", None):
+            private_eligible, private_reason = private_agreement_ready, None
+        else:
+            plan_sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
+            exact_current_sheet = await _sheet_supports_collection(db, plan_sheet, profile.id, plan=plan)
+            if not exact_current_sheet:
+                activation_blockers.append(
+                    "Schedule must be replaced from the exact current Production Term Sheet"
+                )
         qc_names = {"qualified commercial", "qualified commercial llc"}
         is_external = (
             plan.funding_party_kind.strip().casefold() not in qc_names
@@ -4684,6 +4696,8 @@ async def build_summary(
                 "Schedule has a due or past-due unclaimed payment; create a future-dated replacement"
             )
         private_plan_response = PrivateFundingPlanResponse(
+            filed_contract_id=getattr(plan, "filed_contract_id", None),
+            servicing_facility_id=getattr(plan, "servicing_facility_id", None),
             id=plan.id,
             status=plan.status,
             creditor_name=plan.creditor_name,
@@ -4694,7 +4708,7 @@ async def build_summary(
             next_due_at=plan.next_due_date,
             servicing_authority_ready=authority_ready,
             agreement_ready=private_agreement_ready,
-            funding_confirmed=bool(plan.funding_confirmation_id or confirmation),
+            funding_confirmed=bool(plan_funding and plan_funding.id == plan.funding_confirmation_id),
             mandate_status=("signed" if plan_mandate and plan_mandate.status == "active" else plan_mandate.status if plan_mandate else None),
             record_version=plan.record_version,
             production_term_sheet_id=plan.production_term_sheet_id,

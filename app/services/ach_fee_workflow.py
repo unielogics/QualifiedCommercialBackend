@@ -2008,7 +2008,7 @@ async def store_mandate_proof(
         db,
         profile=profile,
         key=key,
-        filename="QC One-Time ACH Authorization Proof.pdf",
+        filename="QC Fixed Schedule ACH Authorization Proof.pdf" if getattr(mandate, "private_plan_id", None) else "QC One-Time ACH Authorization Proof.pdf",
         pdf=pdf,
         retention_class="ach_authorization_proof",
         anchor=mandate.signed_at,

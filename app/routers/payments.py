@@ -164,12 +164,13 @@ def _enforce_waiver_change_permission(
 
 
 async def _summary(db: AsyncSession, profile: ApplicationProfile, user: CurrentUser,
-                   production_term_sheet_id: UUID | None = None) -> PaymentSummary:
+                   production_term_sheet_id: UUID | None = None, servicing_facility_id: UUID | None = None) -> PaymentSummary:
     summary = await pay.build_summary(
         db,
         profile=profile,
         permissions=_permissions(user),
         production_term_sheet_id=production_term_sheet_id,
+        servicing_facility_id=servicing_facility_id,
     )
     if user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
         return summary
@@ -218,8 +219,16 @@ async def _summary(db: AsyncSession, profile: ApplicationProfile, user: CurrentU
                 "current",
             )
         }
+    private_plan = getattr(summary, "private_plan", None)
+    if private_plan and getattr(private_plan, "filed_contract_id", None):
+        private_plan = private_plan.model_copy(update={
+            "filed_contract_id": None, "agreement_sha256": None, "agreement_reference": None,
+            "schedule_sha256": None, "payee_name": None, "settlement_destination_ref": None,
+            "servicing_authority_id": None,
+        })
     return summary.model_copy(
         update={
+            "private_plan": private_plan,
             "funding_source": funding_source,
             "mandate": mandate,
             "debit_notice": None,
@@ -334,10 +343,12 @@ async def payment_summary(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
     production_term_sheet_id: UUID | None = None,
+    servicing_facility_id: UUID | None = None,
 ) -> PaymentSummary:
     pay.require_reader(user)
     profile = await profiles.load_profile(db, profile_id, user)
-    return await _summary(db, profile, user, production_term_sheet_id=production_term_sheet_id)
+    return await _summary(db, profile, user, production_term_sheet_id=production_term_sheet_id,
+                          servicing_facility_id=servicing_facility_id)
 
 
 @router.post(
@@ -1006,7 +1017,8 @@ async def activate_private_plan(
         actor=user,
     )
     await db.commit()
-    return await _summary(db, profile, user)
+    return await _summary(db, profile, user, servicing_facility_id=plan.servicing_facility_id,
+                          production_term_sheet_id=plan.production_term_sheet_id)
 
 
 @router.post(
@@ -1086,7 +1098,8 @@ async def send_private_plan_authorization(
             status.HTTP_502_BAD_GATEWAY,
             "The authorization email was not accepted; no request was marked sent",
         )
-    return await _summary(db, profile, user)
+    return await _summary(db, profile, user, servicing_facility_id=plan.servicing_facility_id,
+                          production_term_sheet_id=plan.production_term_sheet_id)
 
 
 @router.post("/private-payment-plans/{plan_id}/pause", response_model=PaymentSummary)
@@ -1110,7 +1123,8 @@ async def pause_private_plan(
         reason=payload.reason,
     )
     await db.commit()
-    return await _summary(db, profile, user)
+    return await _summary(db, profile, user, servicing_facility_id=plan.servicing_facility_id,
+                          production_term_sheet_id=plan.production_term_sheet_id)
 
 
 @router.post("/private-payment-plans/{plan_id}/cancel", response_model=PaymentSummary)
@@ -1134,7 +1148,8 @@ async def cancel_private_plan(
         reason=payload.reason,
     )
     await db.commit()
-    return await _summary(db, profile, user)
+    return await _summary(db, profile, user, servicing_facility_id=plan.servicing_facility_id,
+                          production_term_sheet_id=plan.production_term_sheet_id)
 
 
 @router.get("/payments", response_model=PaymentQueueResponse)

@@ -188,6 +188,13 @@ def _plan_matches(plan, facility):
         or plan.creditor_name.strip().casefold() != facility.creditor_name.strip().casefold()
     ):
         return False
+    if getattr(plan, "filed_contract_id", None):
+        snapshot = plan.schedule_snapshot or {}
+        return (
+            facility.term_kind == "application_term_sheet" and plan.servicing_facility_id == facility.id
+            and snapshot.get("application_term_sheet_id") == str(facility.term_sheet_id)
+            and snapshot.get("application_term_sheet_version") == facility.term_sheet_version
+        )
     if facility.term_kind == "production_term_sheet":
         return (
             (facility.terms.get("funder_name") or "").strip().casefold()
@@ -875,6 +882,12 @@ async def attach_ach_agreement(db, facility, profile, sheet_id, user):
         if facility.servicing_agreement_id == sheet_id:
             return
         raise HTTPException(409, "A different executed agreement is already attached to this loan")
+    if getattr(profile, "vertical", None) not in (None, "dealer"):
+        from app.services.filed_loan_ach import latest_plan
+
+        prior = await latest_plan(db, facility)
+        if prior and prior.filed_contract_id:
+            raise HTTPException(409, "Manage the payment plan for the filed executed agreement on this loan.")
     sheet = (
         await db.scalars(
             select(ProductionTermSheet)
@@ -972,10 +985,15 @@ async def payment_detail(db, facility, profile, user):
                         reason="Execute a stage-two agreement matching this loan's creditor and fixed installments.",
                     )
                 else:
-                    ach.update(
-                        next_action="record_manual_payment",
-                        reason="ACH enrollment requires an executed production agreement. Record payments on this loan with a PDF receipt.",
-                    )
+                    from app.services.filed_loan_ach import latest_plan
+
+                    filed = await latest_plan(db, facility)
+                    if filed and filed.filed_contract_id and filed.status in {"draft", "authorized", "active", "paused"}:
+                        ach.update(next_action="manage_filed_plan", plan_id=filed.id, status=filed.status, eligible=True,
+                                   reason="Manage the payment plan for this executed agreement.")
+                    else:
+                        ach.update(next_action="review_filed_agreement",
+                                   reason="Review the executed private agreement and future fixed installments for ACH.")
         else:
             ach["reason"] = "This loan has no remaining installments"
     else:

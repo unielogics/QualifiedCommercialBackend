@@ -54,7 +54,7 @@ def facility(**changes):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("vertical", "eligible_agreement", "due", "next_action"), [
-    ("main_street", False, 500, "record_manual_payment"),
+    ("main_street", False, 500, "review_filed_agreement"),
     ("dealer", False, 500, "prepare_dealer_agreement"),
     ("dealer", True, 500, None),
     ("main_street", False, 0, None),
@@ -67,13 +67,14 @@ async def test_cockpit_shows_only_supported_ach_next_steps(monkeypatch, vertical
     monkeypatch.setattr(svc, "_summary", lambda *args: {})
     agreements = AsyncMock(return_value=[{"eligible": True}] if eligible_agreement else [])
     monkeypatch.setattr(svc, "_agreement_options", agreements)
+    monkeypatch.setattr("app.services.filed_loan_ach.latest_plan", AsyncMock(return_value=None))
     detail = await svc.payment_detail(object(), loan, SimpleNamespace(vertical=vertical), SimpleNamespace(role=Role.LOAN_EXEC))
     assert detail["ach"]["next_action"] == next_action
     assert not detail["ach"]["eligible"]
     if not due:
         agreements.assert_not_awaited()
     if vertical == "main_street" and due:
-        assert "PDF receipt" in detail["ach"]["reason"]
+        assert "executed private agreement" in detail["ach"]["reason"]
 
 
 def test_month_end_phase_balloon_weekly_and_manual_maturity():
