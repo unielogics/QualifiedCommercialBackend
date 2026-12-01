@@ -1115,6 +1115,10 @@ def _stamp_balance_day(_mapper, _connection, target: DealerDebt) -> None:
     A writer that knows the real day (a statement's own date) sets
     `balance_as_of` itself in the same flush and is left alone.
     """
+    if target.__dict__.pop("_balance_day_given", False):
+        # The writer named the day in this flush (services/debt_balance_dates.mark),
+        # which holds even when it equals the day already on the row.
+        return
     written = orm_attributes.get_history(target, "balance")
     if not written.has_changes():
         return

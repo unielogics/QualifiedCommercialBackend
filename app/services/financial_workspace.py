@@ -821,6 +821,7 @@ async def _project(db: AsyncSession, profile: ApplicationProfile, family: Financ
     by_id = {str(row.id): row for row in existing}
     included = set()
     projected = []
+    restated = []
     for raw in body.get("debts") or []:
         cleaned = financial_statements.debt_rows_from_body({"debts": [raw]}) or []
         if not cleaned:
@@ -830,6 +831,7 @@ async def _project(db: AsyncSession, profile: ApplicationProfile, family: Financ
         if row is None:
             row = DealerDebt(id=UUID(row_id), profile_id=profile.id, dealer_id=profile.dealer_id, origin=raw.get("origin") or "admin", status="active", vendor_key=raw.get("vendor_key"), term_months=raw.get("term_months"), document_id=_uuid(raw.get("document_id")))
             db.add(row)
+        balance_before = row.balance if row_id in by_id else None
         financial_statements._apply_debt_form_fields(row, cleaned[0])
         row.status = raw.get("status", "active")
         if row_id in by_id and raw.get("origin") == "admin" and getattr(actor, "id", None):
@@ -847,9 +849,25 @@ async def _project(db: AsyncSession, profile: ApplicationProfile, family: Financ
             row.payment_frequency = raw.get("payment_frequency") or row.payment_frequency
         included.add(row_id)
         projected.append((row, raw))
+        # A desk row whose balance was just written may be the very figure an uploaded
+        # schedule states; if so it is dated from that document below, not from today.
+        if row.balance is not None and row.origin == "admin" and row.status == "active" and not financial_statements._same_money(balance_before, row.balance):
+            restated.append(row)
     # Targets may be new rows later in the snapshot. Insert every identity
     # before assigning the self-referencing duplicate FK.
     await db.flush()
+    if restated and isinstance(db, AsyncSession):
+        from app.services import debt_balance_dates
+
+        try:
+            # In its own savepoint: the day a balance is from is a refinement, and a
+            # fault reading the documents must never stop a schedule being saved.
+            async with db.begin_nested():
+                await debt_balance_dates.date_from_documents(db, profile, restated)
+        except Exception:  # noqa: BLE001
+            import logging
+
+            logging.getLogger(__name__).exception("debt schedule: could not date balances from the uploaded schedule")
     for row, raw in projected:
         row.duplicate_of_id = _uuid(raw.get("duplicate_of_id"))
         await sync_debt_evidence_links(db, profile, row, raw.get("evidence_links") or raw.get("documents") or [])

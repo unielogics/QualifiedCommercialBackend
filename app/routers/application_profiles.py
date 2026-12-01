@@ -201,6 +201,7 @@ from app.schemas.financial_cockpit import (
     BankAccountsWrite,
     ClosingStipulationsRead,
     ClosingStipulationsWrite,
+    DebtBalanceDatesWrite,
     DebtRowPatch,
     DebtScheduleVoidWrite,
     FinancialCockpitRead,
@@ -2932,6 +2933,49 @@ async def patch_debt_schedule_row(
             db, profile, user, "financial_form.debt_schedule_row_edited",
             f"Edited {row.lender} on the business debt schedule ({', '.join(changed)})",
         )
+        await db.commit()
+    return FinancialCockpitRead(**await financial_cockpit.load_cockpit(db, profile))
+
+
+@router.get("/{profile_id}/debt-schedule/balance-dates")
+async def read_debt_balance_dates(
+    profile_id: UUID,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """The file's balances with the day each is from, where that day came from, and
+    a suggestion where an uploaded schedule states the same figure."""
+    from app.services import debt_balance_dates
+
+    _require_underwriting_actor(user)
+    profile = await profiles.load_profile(db, profile_id, user)
+    return await debt_balance_dates.read(db, profile)
+
+
+@router.put("/{profile_id}/debt-schedule/balance-dates", response_model=FinancialCockpitRead)
+async def set_debt_balance_dates(
+    profile_id: UUID,
+    payload: DebtBalanceDatesWrite,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+) -> FinancialCockpitRead:
+    """Set the day one or more balances are from. The balances themselves, the
+    working draft and the saved schedule are untouched: only the day each
+    stated balance is carried forward from changes, like a payee link."""
+    from app.services import debt_balance_dates, debt_outlook
+
+    _require_underwriting_actor(user)
+    profile = await profiles.load_profile(db, profile_id, user)
+    changed = await debt_balance_dates.apply(db, profile, user, [(item.row_id, item.balance_as_of) for item in payload.dates])
+    if changed:
+        listed = "; ".join(f"{row.lender}: {row.balance_as_of:%b} {row.balance_as_of.day}, {row.balance_as_of.year}" for row in changed[:6])
+        more = f"; and {len(changed) - 6} more" if len(changed) > 6 else ""
+        await profiles.log_profile_action(
+            db, profile, user, "financial_form.debt_balance_dated",
+            f"Set the day {len(changed)} balance(s) on the debt schedule are from ({listed}{more})",
+        )
+        # The desk's list of paydowns reads a weekly reading; this file's is taken again now.
+        await debt_outlook.refresh_profile(db, profile.id)
         await db.commit()
     return FinancialCockpitRead(**await financial_cockpit.load_cockpit(db, profile))
 

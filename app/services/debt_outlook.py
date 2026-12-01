@@ -144,6 +144,27 @@ async def sweep(db: AsyncSession, *, today: date | None = None, now: datetime | 
     return report
 
 
+async def refresh_profile(db: AsyncSession, profile_id: UUID, *, today: date | None = None, now: datetime | None = None) -> str | None:
+    """Take one file's reading again, after something the weekly run would only
+    see next week (the desk corrected the day a balance is from). Does not
+    commit. Returns the file's status, or None when it has no debt that counts."""
+    today = today or firm_today()
+    rows = (await debts_by_profile(db, [profile_id])).get(profile_id) or []
+    reading = debt_paydown.outlook(rows, today=today) if rows else None
+    snapshot = await db.get(DebtPaydownSnapshot, profile_id)
+    if reading is None or not reading["debts"]:
+        if snapshot is not None:
+            await db.delete(snapshot)
+            await db.flush()
+        return None
+    if snapshot is None:
+        snapshot = DebtPaydownSnapshot(profile_id=profile_id, status=reading["status"], computed_on=today)
+        db.add(snapshot)
+    _apply(snapshot, reading, today=today, now=now or datetime.now(UTC))
+    await db.flush()
+    return reading["status"]
+
+
 async def is_due(db: AsyncSession, *, now: datetime | None = None) -> bool:
     """Whether a week has gone by since the last run (or there has never been one)."""
     latest = (await db.execute(select(DebtPaydownSnapshot.computed_at).order_by(DebtPaydownSnapshot.computed_at.desc()).limit(1))).scalar()

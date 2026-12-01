@@ -243,6 +243,17 @@ class DebtRowPatch(BaseModel):
     status: Literal["active", "dismissed"] | None = None
 
 
+class DebtBalanceDate(BaseModel):
+    row_id: UUID
+    balance_as_of: date
+
+
+class DebtBalanceDatesWrite(BaseModel):
+    """The day each named balance is from, as the desk knows it. One loan or all of them."""
+
+    dates: list[DebtBalanceDate] = Field(min_length=1, max_length=200)
+
+
 class ClosingStipulationItem(BaseModel):
     id: str | None = None
     text: str = Field(min_length=1, max_length=600)
