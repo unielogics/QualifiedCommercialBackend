@@ -513,7 +513,10 @@ def _document_progress(bucket: Bucket | None) -> UnifiedDocumentProgress:
 
 def _program_tags_for_intake(intake: PublicUnderwritingIntake) -> list[str]:
     tags = [_titleize(_variant_vertical(intake.variant))]
-    if intake.loan_purpose:
+    names = [item["name"] for item in funding_requests.requested_programs(intake) if item.get("name")]
+    if len(names) > 1:
+        tags.extend(names)
+    elif intake.loan_purpose:
         tags.append(_titleize(intake.loan_purpose))
     state = intake.intake_state or {}
     if isinstance(state.get("main_street_details"), dict):

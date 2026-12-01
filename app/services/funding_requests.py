@@ -29,6 +29,15 @@ from app.services.financial_snapshot_objects import snapshot_object, sql_mark_sn
 EDIT_ROLES = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
 
 
+def requested_programs(intake: PublicUnderwritingIntake) -> list[dict]:
+    """Read an explicit selection, including older files with one stored snapshot."""
+    state = intake.intake_state or {}
+    snapshots = state.get("requested_funding_programs")
+    if not isinstance(snapshots, list):
+        snapshots = [state.get("requested_funding_program")]
+    return [item for item in snapshots if isinstance(item, dict) and item]
+
+
 def require_editor(user: User) -> None:
     if user.role not in EDIT_ROLES:
         raise HTTPException(403, "Only a super admin or underwriter can change the requested amount")

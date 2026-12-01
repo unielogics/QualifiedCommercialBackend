@@ -11,12 +11,16 @@ from sqlalchemy import func, select, update
 from starlette.requests import Request
 
 from app.enums import Role
+from app.models.activity import Activity
+from app.models.ai_playbook import AIPlaybookTemplate
 from app.models.application_profile import ApplicationProfile
 from app.models.bucket import Bucket
 from app.models.client import Client
-from app.models.funding_program import FundingProgramCatalog
+from app.models.funding_program import FundingProgramCatalog, FundingProgramCommercialTerms
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.routers import dealer_ai_intake
 from app.routers import small_business_loans as loans
+from app.routers.operator_files import _program_tags_for_intake
 from app.services import application_programs, intake_source
 from app.tests._sqlite_schema import sqlite_session, sqlite_template
 from app.tests.test_small_business_catalog_seed import migrate
@@ -203,6 +207,10 @@ async def test_range_and_industry_are_reviewed_without_a_credit_decision(
 def test_intake_contract_rejects_unknown_programs_and_invalid_classifications():
     for values in (
         {"program_key": "mca_refinance"},
+        {"program_keys": []},
+        {"program_keys": ["small_business_ez_term"]},
+        {"program_keys": ["small_business_fast_working_capital"] * 2},
+        {"program_keys": ["small_business_fast_working_capital", "unknown"]},
         {"requested_amount": "50000.001"},
         {"requested_amount": 0},
         {"sms_consent": False},
@@ -217,3 +225,120 @@ def test_intake_contract_rejects_unknown_programs_and_invalid_classifications():
     ):
         with pytest.raises(HTTPException):
             loans._industry(form(**values))
+
+
+@pytest.mark.asyncio
+async def test_multiple_programs_share_one_file_with_independent_versions_and_ranges(
+    database, tmp_path
+):
+    async with sqlite_session(database, tmp_path) as db:
+        await db.run_sync(migrate)
+        keys = [
+            "small_business_fast_working_capital",
+            "small_business_jumbo_term",
+            "small_business_ez_term",
+        ]
+        jumbo = await db.scalar(
+            select(FundingProgramCatalog.id).where(FundingProgramCatalog.program_key == keys[1])
+        )
+        await db.execute(
+            update(FundingProgramCommercialTerms)
+            .where(FundingProgramCommercialTerms.program_id == jumbo)
+            .values(version=2)
+        )
+        await db.execute(
+            update(AIPlaybookTemplate)
+            .where(AIPlaybookTemplate.funding_program_id == jumbo)
+            .values(version=3)
+        )
+        await db.commit()
+        loans._STARTS.clear()
+        payload = form(program_keys=keys, requested_amount=300000)
+        app = FastAPI()
+        app.include_router(loans.router)
+        app.dependency_overrides[loans.get_db] = lambda: db
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                "/public/small-business-loans/reviews", json=payload.model_dump(mode="json")
+            )
+            assert response.status_code == 201
+            receipt = loans.LoanReviewReceipt.model_validate(response.json())
+        intake = await db.get(PublicUnderwritingIntake, receipt.reference)
+        snapshots = intake.intake_state["requested_funding_programs"]
+        assert intake.intake_state["signup_attribution"]["page"] == "/es/small-business-loans/compare"
+        assert [item["program_key"] for item in snapshots] == keys
+        assert [(item["criteria_version"], item["terms_version"]) for item in snapshots] == [
+            (1, 1),
+            (3, 2),
+            (1, 1),
+        ]
+        assert [item["amount_status"] for item in snapshots] == [
+            "outside_published_range",
+            "within_published_range",
+            "within_published_range",
+        ]
+        assert intake.intake_state["requested_funding_program"] == snapshots[0]
+        assert set(item["name"] for item in snapshots).issubset(_program_tags_for_intake(intake))
+        lead = dealer_ai_intake._lead_row(
+            await dealer_ai_intake._load_admin_dealer_lead(db, intake.id)
+        )
+        assert lead.requested_program_names == [item["name"] for item in snapshots]
+        assert (
+            lead.requested_program_keys == keys
+            and lead.requested_program_name == snapshots[0]["name"]
+        )
+        assert (await db.scalar(select(Activity))).payload["program_keys"] == keys
+        assert (await db.scalar(select(Bucket))).ai_context["requested_program_keys"] == keys
+        assert (await db.scalar(select(ApplicationProfile))).funding_category == keys[0]
+        await db.execute(
+            update(FundingProgramCatalog)
+            .where(FundingProgramCatalog.id == jumbo)
+            .values(status="retired")
+        )
+        await db.commit()
+        assert (
+            await loans.receive(payload, request(), Response(), db)
+        ).reference == receipt.reference
+        with pytest.raises(HTTPException, match="changed"):
+            await loans.receive(
+                payload.model_copy(update={"program_keys": keys[:1]}), request(), Response(), db
+            )
+        with pytest.raises(HTTPException) as unavailable:
+            await loans.receive(form(program_keys=keys), request(), Response(), db)
+        assert unavailable.value.detail == {
+            "code": "program_unavailable",
+            "program_keys": [keys[1]],
+        }
+        for model in (PublicUnderwritingIntake, Client, Bucket, ApplicationProfile, Activity):
+            assert await db.scalar(select(func.count()).select_from(model)) == 1
+
+
+@pytest.mark.asyncio
+async def test_pre_compare_single_file_and_explicit_single_selection_have_one_receipt(
+    database, tmp_path
+):
+    import hashlib
+    import json
+
+    async with sqlite_session(database, tmp_path) as db:
+        await db.run_sync(migrate)
+        loans._STARTS.clear()
+        payload = form()
+        receipt = await loans.receive(payload, request(), Response(), db)
+        intake = await db.get(PublicUnderwritingIntake, receipt.reference)
+        legacy = dict(intake.intake_state)
+        legacy.pop("requested_funding_programs")
+        legacy["small_business_request_hash"] = hashlib.sha256(
+            json.dumps(
+                payload.model_dump(mode="json", exclude={"program_keys", "idempotency_key"}),
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        intake.intake_state = legacy
+        await db.commit()
+        explicit = form(**(payload.model_dump() | {"program_keys": [payload.program_key]}))
+        assert await loans.receive(explicit, request(), Response(), db) == receipt
+        assert loans.funding_requests.requested_programs(intake) == [
+            legacy["requested_funding_program"]
+        ]
