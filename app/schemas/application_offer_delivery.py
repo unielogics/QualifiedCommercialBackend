@@ -80,7 +80,13 @@ class OfferDeliveryCreate(BaseModel):
     draft_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
+class OfferPayoffRead(BaseModel):
+    lender: str
+    balance: str
+
+
 class OfferDeliveryItemRead(BaseModel):
+    coverage_payoffs: list[OfferPayoffRead] | None = None
     id: UUID
     item_key: str
     source_id: UUID | None = None

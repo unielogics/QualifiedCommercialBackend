@@ -63,3 +63,31 @@ async def test_source_products_never_leak_through_general_public_catalog():
          patch.object(funding_programs, "scopes_by_program", AsyncMock(return_value={})), \
          patch.object(funding_programs, "commercial_terms_by_program", AsyncMock(return_value={})):
         assert await funding_programs.public_catalog(db) == []
+
+
+@pytest.mark.asyncio
+async def test_merchant_processing_accepts_all_public_activities_before_financing_activation(monkeypatch):
+    from fastapi import HTTPException
+
+    from app.routers import quidity_reviews
+    from app.services.merchant_activities import PUBLIC_ACTIVITIES
+
+    mock_policy = AsyncMock(return_value=None)
+    save = AsyncMock(return_value={"status": "received"})
+    monkeypatch.setattr(quidity_reviews.quidity_published_screen, "load_published_policy", mock_policy)
+    monkeypatch.setattr(business_capital, "save_contact_referral", save)
+    base = {"idempotency_key": uuid4(), "full_name": "Example Owner", "email": "owner@example.com", "consent": True}
+    assert len(PUBLIC_ACTIVITIES) == 14
+    for activity_id, activity in PUBLIC_ACTIVITIES.items():
+        for naics in activity.naics:
+            payload = business_capital.ContactRequest(**base, merchant_industry_id=activity_id, merchant_naics_code=naics)
+            await business_capital.referral(payload, object())
+            assert save.await_args.kwargs["merchant_context"] == {
+                "id": activity_id, "label": activity.label, "sic": activity.sic, "naics": naics,
+            }
+    for activity_id, naics in (("dental-practices", "721110"), ("not-a-published-id", "621210")):
+        with pytest.raises(HTTPException) as exc:
+            await business_capital.referral(business_capital.ContactRequest(
+                **base, merchant_industry_id=activity_id, merchant_naics_code=naics
+            ), object())
+        assert exc.value.status_code == 422

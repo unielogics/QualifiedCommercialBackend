@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services import funding_programs
+from app.services import public_funding_programs as funding_programs
 
 SITE = "https://qualifiedcommercial.com"
 SCHEMA_VERSION = "openai-products-stable-v1"

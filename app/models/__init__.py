@@ -8,6 +8,7 @@ from app.dealer_os import (
     models as dealer_os_models,  # noqa: F401  (Dealer OS — isolated dos_* tables)
 )
 from app.models.activity import Activity  # noqa: F401
+from app.models.servicing_contract import ServicingContract  # noqa: F401
 from app.models.resource_assessment import ResourceAssessment  # noqa: F401
 from app.models.secure_ssn import SecureSsn, SecureSsnAccess  # noqa: F401
 from app.models.operator_attention import OperatorAttentionControl, OperatorAttentionEvent  # noqa: F401
@@ -190,6 +191,7 @@ from app.models.debt_paydown_snapshot import DebtPaydownSnapshot  # noqa: F401
 from app.models.file_event import FileEvent  # noqa: F401
 from app.models.file_team_member import FileTeamMember  # noqa: F401
 from app.models.merchant_processing_offer import MerchantProcessingOffer  # noqa: F401
+from app.models.working_capital_review import WorkingCapitalReview  # noqa: F401
 from app.models.financial_statement import (  # noqa: F401
     FinancialStatement,
     FinancialStatementOwner,
@@ -266,3 +268,4 @@ from app.models.user_access import UserAccessEvent, UserProductAccess  # noqa: F
 from app.models.vector_log import VectorLog  # noqa: F401
 
 from app.models.chatgpt_product_feed import ChatGPTFeedConfig, ChatGPTFeedRun  # noqa: F401
+from app.models.coverage_closing import CoverageClosing  # noqa: F401

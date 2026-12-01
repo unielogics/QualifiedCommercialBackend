@@ -163,11 +163,13 @@ def _enforce_waiver_change_permission(
         )
 
 
-async def _summary(db: AsyncSession, profile: ApplicationProfile, user: CurrentUser) -> PaymentSummary:
+async def _summary(db: AsyncSession, profile: ApplicationProfile, user: CurrentUser,
+                   production_term_sheet_id: UUID | None = None) -> PaymentSummary:
     summary = await pay.build_summary(
         db,
         profile=profile,
         permissions=_permissions(user),
+        production_term_sheet_id=production_term_sheet_id,
     )
     if user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
         return summary
@@ -331,10 +333,11 @@ async def payment_summary(
     profile_id: UUID,
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
+    production_term_sheet_id: UUID | None = None,
 ) -> PaymentSummary:
     pay.require_reader(user)
     profile = await profiles.load_profile(db, profile_id, user)
-    return await _summary(db, profile, user)
+    return await _summary(db, profile, user, production_term_sheet_id=production_term_sheet_id)
 
 
 @router.post(

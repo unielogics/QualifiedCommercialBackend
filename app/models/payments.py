@@ -585,8 +585,10 @@ class PrivateFundingPaymentPlan(TimestampMixin, Base):
             "uq_private_payment_plans_active_profile",
             "application_profile_id",
             unique=True,
-            postgresql_where=text("status = 'active'"),
+            postgresql_where=text("status = 'active' AND servicing_facility_id IS NULL"),
         ),
+        Index("uq_private_payment_plans_active_facility", "servicing_facility_id", unique=True,
+              postgresql_where=text("status = 'active' AND servicing_facility_id IS NOT NULL")),
         Index("ix_private_payment_plans_status_due", "status", "next_due_date"),
         CheckConstraint("version > 0 AND record_version > 0", name="ck_private_payment_plans_versions"),
         CheckConstraint("total_amount_cents > 0 AND installment_count > 0", name="ck_private_payment_plans_amount_count"),
@@ -604,6 +606,9 @@ class PrivateFundingPaymentPlan(TimestampMixin, Base):
     )
     production_term_sheet_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("production_term_sheets.id", ondelete="RESTRICT"), nullable=False
+    )
+    servicing_facility_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("coverage_closings.id", ondelete="RESTRICT")
     )
     production_term_sheet_version: Mapped[int] = mapped_column(Integer, nullable=False)
     production_package_id: Mapped[uuid.UUID] = mapped_column(
@@ -646,6 +651,44 @@ class PrivateFundingPaymentPlan(TimestampMixin, Base):
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
+class ServicingInstallment(TimestampMixin, Base):
+    """Contractual cash due, independent of how the borrower will pay."""
+
+    __tablename__ = "servicing_installments"
+    __table_args__ = (
+        UniqueConstraint("facility_id", "sequence", name="uq_servicing_installment_sequence"),
+        CheckConstraint("amount_cents >= 0 AND sequence > 0", name="ck_servicing_installment"),
+        CheckConstraint("principal_cents IS NULL OR principal_cents BETWEEN 0 AND amount_cents",
+                        name="ck_servicing_installment_principal"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    facility_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("coverage_closings.id", ondelete="RESTRICT"))
+    sequence: Mapped[int] = mapped_column(Integer)
+    due_date: Mapped[date] = mapped_column(Date, index=True)
+    amount_cents: Mapped[int] = mapped_column(BigInteger)
+    principal_cents: Mapped[int | None] = mapped_column(BigInteger)
+
+
+class ServicingManualPayment(TimestampMixin, Base):
+    __tablename__ = "servicing_manual_payments"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_servicing_manual_retry"),
+        CheckConstraint("amount_cents > 0", name="ck_servicing_manual_amount"),
+    )
+
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    installment_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("servicing_installments.id", ondelete="RESTRICT"), index=True)
+    idempotency_key: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True))
+    amount_cents: Mapped[int] = mapped_column(BigInteger)
+    received_on: Mapped[date] = mapped_column(Date)
+    reference: Mapped[str] = mapped_column(String(200))
+    pdf_bucket_file_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("bucket_files.id", ondelete="RESTRICT"))
+    pdf_sha256: Mapped[str] = mapped_column(String(64))
+    pdf_version_id: Mapped[str | None] = mapped_column(String(256))
+    recorded_by_user_id: Mapped[uuid.UUID | None] = _user_ref()
+
+
 class PaymentInstallment(TimestampMixin, Base):
     __tablename__ = "payment_installments"
     __table_args__ = (
@@ -657,6 +700,9 @@ class PaymentInstallment(TimestampMixin, Base):
     id: Mapped[uuid.UUID] = _uuid_pk()
     plan_id: Mapped[uuid.UUID] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("private_funding_payment_plans.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    servicing_installment_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("servicing_installments.id", ondelete="RESTRICT"), index=True
     )
     sequence: Mapped[int] = mapped_column(Integer, nullable=False)
     due_date: Mapped[date] = mapped_column(Date, nullable=False)

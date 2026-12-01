@@ -1156,8 +1156,11 @@ async def _assemble_execution(
     if stage == 2:
         try:
             from app.routers.application_profiles import apply_underwriting_changes
+            from app.services.coverage_closing import has_governed_terms
 
-            if profile.underwriting_status not in {"closed_won", "closed_lost", "denied"}:
+            # A signed execution certificate remains accessible immediately.
+            # Coverage-plan loans enter servicing only through the posted closing.
+            if profile.underwriting_status not in {"closed_won", "closed_lost", "denied"} and not await has_governed_terms(db, profile.id):
                 await apply_underwriting_changes(db, profile, actor or SimpleNamespace(id=package.sent_by_user_id), {"underwriting_status": "closed_won"})
         except Exception:  # noqa: BLE001 - the execution stands; the status write-through is a convenience
             logger.exception("closed_won write-through failed for package %s", package.id)

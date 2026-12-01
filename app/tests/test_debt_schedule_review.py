@@ -69,6 +69,17 @@ def _by_key(review, key):
     return next(line for line in [*review["lines"], *review["removed"]] if line["key"] == key)
 
 
+def test_old_upload_cannot_reoffer_a_paid_obligation_or_its_duplicate():
+    paid = _row("Previous", status="paid_off")
+    alias = _row("Alias", status="duplicate", duplicate_of_id=paid.id)
+    live = _row("New loan")
+    review = dsr.build_review([paid, alias, live], [
+        _document([{"lender": "Previous", "current_balance": 1000}, {"lender": "Alias", "current_balance": 1000}]),
+    ])
+    assert [line["lender"] for line in review["lines"]] == ["New loan"]
+    assert review["removed"] == []
+
+
 # --- reading the lines the file carries -------------------------------------
 
 

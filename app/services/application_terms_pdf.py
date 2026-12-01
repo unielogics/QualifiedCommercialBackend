@@ -15,6 +15,7 @@ from app.services.loan_repayment_display import repayment_lines
 from app.services.loan_terms_visuals import (
     LOAN_VISUALS_CSS,
     closing_preparation_html,
+    coverage_payoffs_html,
     payment_phases_html,
     schedule_visuals_html,
 )
@@ -279,6 +280,7 @@ def render_terms_html(
     {render_budget_html(budget)}
     {closing_preparation_html(version=row.version, prepared=_date(issue_date), expires=_date(row.expires_on), collateral_revision=getattr(row, "collateral_revision", None), budget_revision=getattr(row, "deal_budget_revision", None), collateral_snapshot=getattr(row, "collateral_snapshot", None), budget=budget, conditions=conditions)}
     {note_html}
+    {coverage_payoffs_html(getattr(row, "coverage_plan_snapshot", None))}
     <div class="two">
       <section class="card"><h2>Conditions</h2><ul>{conditions_html}</ul></section>
       <section class="card"><h2>What happens next</h2><ul><li>Confirm the structure and any payoff assumptions.</li><li>Complete final underwriting and verification.</li><li>Coordinate closing with the selected funding source.</li></ul></section>

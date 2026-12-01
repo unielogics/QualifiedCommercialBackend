@@ -1189,28 +1189,7 @@ async def resolve_profile(
         db.add(profile)
         await db.flush()
 
-    if profile.primary_bucket_id is None:
-        client = await db.get(Client, profile.client_id) if profile.client_id else None
-        if isinstance(source, DealerBusiness):
-            label = source.legal_name or source.name
-        elif isinstance(source, PublicUnderwritingIntake):
-            label = source.business_name or source.full_name
-        else:
-            label = client.name if client else "Application"
-        bucket = Bucket(
-            name=f"{label} evidence",
-            bucket_type="application_profile",
-            client_name=label,
-            name_sync_mode="linked",
-            purpose="Application evidence and verification",
-            status="collecting_documents",
-            created_by_id=user.id,
-        )
-        db.add(bucket)
-        await db.flush()
-        profile.primary_bucket_id = bucket.id
-        if isinstance(source, DealerBusiness):
-            source.bucket_id = bucket.id
+    await ensure_evidence_bucket(db, profile, user, source=source)
 
     await _seed_primary_owner(db, profile)
     await ensure_supporting_document_group(db, profile)
@@ -1224,6 +1203,34 @@ async def resolve_profile(
             await plaid_policy.copy_latest_policy_on_handoff(dealer, profile)
     await db.flush()
     return profile
+
+
+async def ensure_evidence_bucket(db: AsyncSession, profile: ApplicationProfile, user: User, *, source=None) -> None:
+    if profile.primary_bucket_id is not None:
+        return
+    if source is None:
+        if profile.dealer_id:
+            source = await db.get(DealerBusiness, profile.dealer_id)
+        elif profile.intake_id:
+            source = await db.get(PublicUnderwritingIntake, profile.intake_id)
+    if isinstance(source, (DealerBusiness, PublicUnderwritingIntake)) and source.bucket_id:
+        profile.primary_bucket_id = source.bucket_id
+        return
+    if isinstance(source, DealerBusiness):
+        label = source.legal_name or source.name
+    elif isinstance(source, PublicUnderwritingIntake):
+        label = source.business_name or source.full_name
+    else:
+        client = await db.get(Client, profile.client_id) if profile.client_id else None
+        label = client.name if client else "Application"
+    bucket = Bucket(name=f"{label} evidence", bucket_type="application_profile", client_name=label,
+                    name_sync_mode="linked", purpose="Application evidence and verification",
+                    status="collecting_documents", created_by_id=user.id)
+    db.add(bucket)
+    await db.flush()
+    profile.primary_bucket_id = bucket.id
+    if isinstance(source, DealerBusiness):
+        source.bucket_id = bucket.id
 
 
 def owner_read(owner: ApplicationOwner | DealerOwner, *, include_credit_risk: bool = True, collection: dict | None = None) -> FileOwnerRead:

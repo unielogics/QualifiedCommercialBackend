@@ -14,6 +14,24 @@ from typing import Any
 
 from app.services.loan_repayment_display import schedule_cadence_label
 
+
+def coverage_payoffs_html(snapshot):
+    """Publish only the named creditors and payoff amounts disclosed on this version."""
+    if not snapshot:
+        return ""
+    if snapshot["blockers"]:
+        detail = "<p>The selected payoff balances require review before acceptance.</p>"
+    elif snapshot["payoffs"]:
+        entries = "".join(
+            f"<li>{escape(row['lender'])} &mdash; ${Decimal(str(row['amount'])):,.2f}</li>"
+            for row in snapshot["payoffs"]
+        )
+        detail = f"<ul>{entries}</ul>"
+    else:
+        detail = "<p>No existing loans are selected for payoff at closing.</p>"
+    return f'<section class="card"><h2>Coverage plan &middot; Payoffs at closing</h2>{detail}</section>'
+
+
 LOAN_VISUALS_CSS = """
 .loan-visuals { margin: 16px 0; }
 .loan-visuals--schedule { margin-top: 0; break-before: page; }

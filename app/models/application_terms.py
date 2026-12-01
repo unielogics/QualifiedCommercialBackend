@@ -62,6 +62,7 @@ class ApplicationTermSheet(TimestampMixin, Base):
         index=True,
     )
     version: Mapped[int] = mapped_column(Integer, nullable=False)
+    coverage_plan_snapshot: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
     is_current: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="draft")
     program_key: Mapped[str] = mapped_column(String(64), nullable=False)

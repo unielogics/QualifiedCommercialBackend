@@ -244,14 +244,18 @@ async def readiness_snapshot(db: AsyncSession, profile: ApplicationProfile) -> d
     cockpit = await financial_cockpit.load_cockpit(db, profile)
     coverage = cockpit["coverage"]
     operating_projection = await SYNC._operating_projection(db, profile, cockpit)
-    package = (
-        await db.execute(
-            select(ProductionPackage)
-            .where(ProductionPackage.profile_id == profile.id)
-            .order_by(ProductionPackage.stage.desc(), ProductionPackage.version.desc())
-            .limit(1)
+    packages = select(ProductionPackage).where(ProductionPackage.profile_id == profile.id)
+    latest_stage = packages.order_by(ProductionPackage.stage.desc()).limit(1)
+    package = (await db.execute(latest_stage)).scalar_one_or_none()
+    if package is not None and package.stage == 2:
+        current_terms = select(ProductionTermSheet.id).where(
+            ProductionTermSheet.profile_id == profile.id, ProductionTermSheet.status == "current",
         )
-    ).scalar_one_or_none()
+        eligible = or_(
+            ProductionPackage.stage == 1,
+            (ProductionPackage.status != "void") & ProductionPackage.term_sheet_id.in_(current_terms),
+        )
+        package = (await db.execute(latest_stage.where(eligible))).scalar_one_or_none()
     return {
         "file_fingerprints": SYNC.fingerprints(SYNC.file_sections(cockpit, program_keys=[selection.program_key for selection in selections], package=None, operating_projection=operating_projection)),
         "readiness": {

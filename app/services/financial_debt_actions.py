@@ -21,6 +21,33 @@ def active_debt(row: Any) -> bool:
     return getattr(row, "status", "active") == "active" and not getattr(row, "duplicate_of_id", None)
 
 
+def closing_history(rows: list[dict]) -> dict[str, dict]:
+    paid_ids = {str(row["id"]) for row in rows if row.get("status") == "paid_off"}
+    return {str(row["id"]): row for row in rows
+            if str(row["id"]) in paid_ids or str(row.get("duplicate_of_id")) in paid_ids}
+
+
+def preserve_closing_history(body: dict, previous: dict) -> None:
+    """Editable forms may omit excluded rows. Keep the closing record and its aliases."""
+    previous_rows = previous.get("debts") or []
+    history = closing_history(previous_rows)
+    settled = {
+        str(row["id"]): row for row in previous_rows
+        if row.get("status") == "dismissed" and isinstance(row.get("evidence"), dict)
+        and row["evidence"].get("servicing_loan_id")
+    }
+    if not history and not settled:
+        return
+    rows = body.setdefault("debts", [])
+    incoming = {str(row.get("id")): row for row in rows if isinstance(row, dict)}
+    rows.extend(deepcopy(row) for key, row in settled.items() if key not in incoming)
+    for key, closed in history.items():
+        if key not in incoming:
+            rows.append(deepcopy(closed))
+        elif incoming[key] != closed:
+            raise HTTPException(409, "This obligation is part of a recorded payoff. Its closing history is read-only.")
+
+
 def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None) -> dict:
     """Pure, lossless transition. UUIDs, amounts, provenance and aliases survive."""
     result = deepcopy(body)
@@ -30,6 +57,8 @@ def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None) 
     row = by_id.get(row_id)
     if row is None:
         raise HTTPException(404, "The obligation is not on this financial draft")
+    if row_id in closing_history(rows):
+        raise HTTPException(409, "This obligation was paid at closing. Its history is read-only.")
     op = action["op"]
     if op == "delete":
         row["status"] = "dismissed"

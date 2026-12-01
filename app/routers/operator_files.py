@@ -1571,6 +1571,9 @@ async def update_operator_file_economics(
     normalized_kind = _normalize_pipeline_source_kind(source_kind)
     profile = await profiles.resolve_profile(db, normalized_kind, source_id, user)
     changes = payload.model_dump(exclude_unset=True)
+    from app.services.coverage_closing import guard_legacy_edit
+
+    await guard_legacy_edit(db, profile, changes)
     if "origination_fee_points" in changes:
         alias_value = changes.pop("origination_fee_points")
         changes.setdefault("forecast_fee_points", alias_value)
@@ -1730,6 +1733,9 @@ async def move_operator_file_pipeline(
     normalized_kind = _normalize_pipeline_source_kind(source_kind)
     profile = await profiles.resolve_profile(db, normalized_kind, source_id, user)
     before_status = profile.underwriting_status
+    from app.services.coverage_closing import guard_legacy_edit
+
+    await guard_legacy_edit(db, profile, {"underwriting_status": payload.target_status})
     current_status = (
         profile.underwriting_status
         if profile.underwriting_status in PIPELINE_LIFECYCLE

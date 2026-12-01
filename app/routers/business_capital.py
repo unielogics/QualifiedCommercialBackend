@@ -9,12 +9,13 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.routers.arf import ReferralCreate, save_contact_referral
+from app.services.merchant_activities import find_activity
 
 public_router = APIRouter(prefix="/public/business-capital", tags=["business-capital"])
 
@@ -67,6 +68,8 @@ class ContactRequest(BaseModel):
     business_name: str | None = Field(default=None, max_length=180)
     product_slug: Literal["business-line-of-credit", "interest-only-line-of-credit", "flexible-payment-line-of-credit", "interest-only-business-loan"] | None = None
     industry_slug: Literal["plumbing-business", "electrical-contractor", "hvac-business"] | None = None
+    merchant_industry_id: str | None = Field(default=None, max_length=80)
+    merchant_naics_code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
     source: str | None = Field(default=None, max_length=160)
     campaign: str | None = Field(default=None, max_length=160)
     partner: str | None = Field(default=None, max_length=160)
@@ -83,7 +86,23 @@ async def catalog():
 
 @public_router.post("/referrals", status_code=status.HTTP_201_CREATED)
 async def referral(payload: ContactRequest, db: AsyncSession = Depends(get_db)):
-    values = payload.model_dump(exclude={"product_slug", "industry_slug"})
+    values = payload.model_dump(exclude={"product_slug", "industry_slug", "merchant_industry_id", "merchant_naics_code"})
     values["program_key"] = PRODUCT_KEYS.get(payload.product_slug)
     values["industry_key"] = INDUSTRY_KEYS.get(payload.industry_slug)
+    if payload.merchant_industry_id or payload.merchant_naics_code:
+        from app.routers.quidity_reviews import naics_codes, processing_industries
+
+        if payload.product_slug or payload.industry_slug:
+            raise HTTPException(422, "Choose a separate processing fee review.")
+        entries = (await processing_industries(db))["industries"] if payload.merchant_industry_id not in (None, "other") else []
+        entry = find_activity(payload.merchant_industry_id, entries)
+        if payload.merchant_industry_id not in (None, "other") and not entry:
+            raise HTTPException(422, "Unknown processing activity.")
+        if payload.merchant_naics_code and payload.merchant_naics_code not in naics_codes():
+            raise HTTPException(422, "Unknown NAICS activity.")
+        if entry and entry.naics and payload.merchant_naics_code and payload.merchant_naics_code not in entry.naics:
+            raise HTTPException(422, "Choose a NAICS code for the selected processing activity.")
+        return await save_contact_referral(ReferralCreate(**values), db, merchant_context={
+            "id": payload.merchant_industry_id, "naics": payload.merchant_naics_code,
+            "sic": entry.sic if entry else None, "label": entry.label if entry else None})
     return await save_contact_referral(ReferralCreate(**values), db)
