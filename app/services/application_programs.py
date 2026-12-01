@@ -1386,6 +1386,7 @@ async def published_candidates(
             mca_assessment = intake_mca_policy
         mca_blocked = mca_assessment is not None and not mca_assessment["auto_underwriting_allowed"]
         standard_mca_assessment = context.get("mca_funding_policy") if item.program_key == mca_funding_policy.PROGRAM_KEY else None
+        staff_review = (playbook.rules or {}).get("review_mode") == "staff_review"
         if intent_outside_lending:
             recommendation_status = "not_eligible"
             reasons = ["Current intake intent is not routed to lending"]
@@ -1424,6 +1425,10 @@ async def published_candidates(
                 *scope_reasons,
                 *[f"Needs {field.replace('_', ' ')}" for field in missing_fields],
             ]
+            eligible = False
+        elif staff_review:
+            recommendation_status = "custom_review"
+            reasons = [*result.reasons, "Staff must review the business, the use of funds and the proposed terms."]
             eligible = False
         elif result.matched:
             recommendation_status = "recommended"
@@ -1490,7 +1495,7 @@ async def published_candidates(
                 ])),
                 # A person looks at any verdict that rests on a fact nobody reviewed:
                 # an estimate, a snapshot figure, the intake's own declaration.
-                requires_review=item.program_key == quidity_catalog.PROGRAM_KEY or bool(mca_blocked) or any(
+                requires_review=staff_review or item.program_key == quidity_catalog.PROGRAM_KEY or bool(mca_blocked) or any(
                     _context_field(context, field) is not None
                     and (field in FINANCIAL_FIT_FIELDS and (fact_sources.get(field) or {}).get("verification_status") != "verified")
                     for field in [*missing_fields, *(missing_scope_fields if scope_state is None else []),
