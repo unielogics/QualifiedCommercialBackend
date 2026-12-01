@@ -2942,7 +2942,7 @@ async def read_debt_balance_dates(
     profile_id: UUID,
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """The file's balances with the day each is from, where that day came from, and
     a suggestion where an uploaded schedule states the same figure."""
     from app.services import debt_balance_dates

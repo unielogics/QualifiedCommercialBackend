@@ -335,3 +335,53 @@ async def test_one_files_reading_is_taken_again_after_a_correction(db):
     await db.flush()
     assert await debt_outlook.refresh_profile(db, profile.id, today=TODAY, now=now) is None
     assert (await db.execute(select(DebtPaydownSnapshot))).first() is None
+
+
+# ── the two routes ──────────────────────────────────────────────────────────
+
+
+async def test_the_routes_are_desk_only_and_return_what_the_drawer_and_the_tab_read(db):
+    import typing
+
+    from app.enums import Role
+    from app.routers import application_profiles as routes
+    from app.schemas.financial_cockpit import DebtBalanceDatesWrite, FinancialCockpitRead
+
+    # Every name in the two signatures resolves: a route whose annotation names something
+    # the module never imported only fails where the framework reads it.
+    for handler in (routes.read_debt_balance_dates, routes.set_debt_balance_dates):
+        assert "return" in typing.get_type_hints(handler)
+
+    profile = await _profile(db)
+    row = await _debt(db, profile)
+    payload = DebtBalanceDatesWrite(dates=[{"row_id": str(row.id), "balance_as_of": "2026-10-31"}])
+    outsider = SimpleNamespace(id=uuid.uuid4(), role=Role.BROKER, name="Robin Example", email="robin@example.com")
+    for call in (routes.read_debt_balance_dates(profile.id, outsider, db), routes.set_debt_balance_dates(profile.id, payload, outsider, db)):
+        with pytest.raises(HTTPException) as refused:
+            await call
+        assert refused.value.status_code == 403
+
+    desk = SimpleNamespace(id=uuid.uuid4(), role=Role.LOAN_EXEC, name="Avery Example", email="avery@example.com")
+    cockpit = {"profile_id": profile.id, "generated_at": datetime(2026, 12, 1, 14, 0, tzinfo=UTC)}
+    logged = AsyncMock()
+    with (
+        patch.object(routes.profiles, "load_profile", AsyncMock(return_value=profile)),
+        patch.object(routes.profiles, "log_profile_action", logged),
+        patch.object(routes.financial_cockpit, "load_cockpit", AsyncMock(return_value=cockpit)),
+        patch.object(dates, "_document_lines", AsyncMock(return_value=([], []))),
+    ):
+        shown = await routes.read_debt_balance_dates(profile.id, desk, db)
+        assert [item["lender"] for item in shown["rows"]] == ["Sample Funding"]
+        answer = await routes.set_debt_balance_dates(profile.id, payload, desk, db)
+        assert isinstance(answer, FinancialCockpitRead) and answer.profile_id == profile.id
+        assert row.balance_as_of == date(2026, 10, 31)
+        action, words = logged.await_args.args[3], logged.await_args.args[4]
+        assert action == "financial_form.debt_balance_dated"
+        assert words == "Set the day 1 balance(s) on the debt schedule are from (Sample Funding: Oct 31, 2026)"
+        # The file's paydown reading was taken again with the corrected day.
+        reading = (await db.execute(select(DebtPaydownSnapshot))).scalar_one()
+        assert reading.as_of_earliest == date(2026, 10, 31)
+        # Sending the same day again writes and logs nothing.
+        logged.reset_mock()
+        await routes.set_debt_balance_dates(profile.id, payload, desk, db)
+        logged.assert_not_awaited()
