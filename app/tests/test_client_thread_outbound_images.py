@@ -8,7 +8,7 @@ from fastapi import HTTPException
 
 from app.routers import dealer_ai_intake as core
 from app.routers.dealer_ai_intake_routes import admin
-from app.services import communication_images, inline_images
+from app.services import communication_delivery, communication_images, inline_images
 
 
 def setup(monkeypatch):
@@ -29,6 +29,22 @@ def setup(monkeypatch):
     monkeypatch.setattr(communication_images, "load", AsyncMock(return_value=images))
     monkeypatch.setattr(communication_images, "bind", AsyncMock())
     monkeypatch.setattr(communication_images, "load_bound", AsyncMock(return_value=images))
+    return user, intake, message, db, images
+
+
+def setup_retry(monkeypatch):
+    user, intake, message, db, images = setup(monkeypatch)
+    state = core.ClientSmsStateRead(phone=intake.phone, can_send=True,
+        transactional_consented=True, provider_available=True)
+    dispatch = SimpleNamespace(id=uuid4(), to_phone=intake.phone, status="sending", detail="")
+    db.get = AsyncMock(return_value=dispatch)
+    monkeypatch.setattr(admin, "_portal_sms_retry_state", AsyncMock(return_value=(None, state)))
+    monkeypatch.setattr(communication_delivery, "claim", AsyncMock(return_value=(dispatch, True)))
+    monkeypatch.setattr(communication_delivery, "retry_children", AsyncMock(return_value={}))
+    monkeypatch.setattr(communication_delivery, "sms_dispatch_message", AsyncMock(return_value=None))
+    monkeypatch.setattr(communication_delivery, "finish", AsyncMock())
+    monkeypatch.setattr(core, "_client_thread_response", AsyncMock(return_value=core.ClientThreadResponse()))
+    core.send_sms_checked.return_value = SimpleNamespace(ok=True, detail="accepted", message_id="provider-id")
     return user, intake, message, db, images
 
 
@@ -76,7 +92,7 @@ async def test_empty_file_reply_cannot_send(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sms_retry_reuses_authorized_portal_images_without_duplicate_portal_message(monkeypatch):
-    user, intake, message, db, images = setup(monkeypatch)
+    user, intake, message, db, images = setup_retry(monkeypatch)
     results = [message, None, uuid4()]
     db.execute.side_effect = [SimpleNamespace(scalar_one_or_none=lambda value=value: value) for value in results]
     await admin.retry_dealer_ai_client_thread_sms(intake.id, message.id, None, user, db)
@@ -111,7 +127,7 @@ async def test_sent_file_sms_is_reported_as_sent_even_when_history_commit_fails(
 
 @pytest.mark.asyncio
 async def test_sent_file_sms_retry_preserves_image_link_failure_warning(monkeypatch):
-    user, intake, message, db, _ = setup(monkeypatch)
+    user, intake, message, db, _ = setup_retry(monkeypatch)
     results = [message, None, uuid4()]
     db.execute.side_effect = [SimpleNamespace(scalar_one_or_none=lambda value=value: value) for value in results]
     core.send_sms_checked.return_value = SimpleNamespace(ok=True, detail="sent_but_image_links_unavailable")

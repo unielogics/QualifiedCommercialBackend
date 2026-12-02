@@ -11,6 +11,7 @@ from app.models.activity import Activity  # noqa: F401
 from app.models.servicing_contract import ServicingContract  # noqa: F401
 from app.models.loan_collection import LoanCollectionPolicy, LoanCollectionNotification, LoanLateFee  # noqa: F401
 from app.models.message_send import MessageSend  # noqa: F401
+from app.models.communication_dispatch import CommunicationDispatch  # noqa: F401
 from app.models.loan_economics import LoanFeePolicy, ServicingClientCredit  # noqa: F401
 from app.models.resource_assessment import ResourceAssessment  # noqa: F401
 from app.models.secure_ssn import SecureSsn, SecureSsnAccess  # noqa: F401

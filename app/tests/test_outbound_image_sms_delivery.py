@@ -7,8 +7,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.routers import application_communications as application
+from app.services import communication_delivery, inline_images, sms
 from app.services import communication_images as images
-from app.services import inline_images, sms
 from app.services.sms import ledger
 
 
@@ -154,10 +154,13 @@ async def test_stored_image_email_retry_reuses_exact_bytes_and_scope(monkeypatch
     thread = SimpleNamespace(id=uuid4(), owner_user_id=user.id, subject="Image", participant_emails=["client@example.test"],
                              last_message_at=None, unread_count=0, created_at=None)
     message = SimpleNamespace(id=uuid4(), direction="outbound", delivery_status="failed", recipient="client@example.test",
-                              cc_emails=[], body="Caption", subject="Image", provider_error="provider unavailable")
+                              cc_emails=[], body="Caption", subject="Image", provider_error="provider unavailable", message_send_id=None)
     db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: message)))
     monkeypatch.setattr(application, "_load_profile", AsyncMock(return_value=profile))
     monkeypatch.setattr(application, "_enforce_direct_client_contact", AsyncMock())
+    monkeypatch.setattr(application, "_contacts", AsyncMock(return_value=([SimpleNamespace(email="client@example.test")], [])))
+    monkeypatch.setattr(communication_delivery, "retry_children", AsyncMock(return_value={}))
+    monkeypatch.setattr(communication_delivery, "claim", AsyncMock(return_value=(SimpleNamespace(id=uuid4()), True)))
     monkeypatch.setattr(application, "_profile_thread", AsyncMock(return_value=thread))
     monkeypatch.setattr(application, "_enforce_private_credit_recipient", AsyncMock())
     monkeypatch.setattr(application.profile_routes, "_require_training_live_action", AsyncMock())
@@ -166,8 +169,8 @@ async def test_stored_image_email_retry_reuses_exact_bytes_and_scope(monkeypatch
     load = AsyncMock(return_value=prepared)
     monkeypatch.setattr(images, "load_bound", load)
     send = AsyncMock(return_value=SimpleNamespace(delivery_status="sent"))
-    monkeypatch.setattr(application, "_send_thread_email", send)
-    monkeypatch.setattr(application, "_complete_thread_send", AsyncMock(return_value="thread detail"))
+    monkeypatch.setattr(application, "_deliver_claimed_email", send)
+    monkeypatch.setattr(application, "_complete_claimed_email", AsyncMock(return_value="thread detail"))
     result = await application.retry_application_email_message(profile.id, thread.id, message.id, object(), user, db)
     assert result == "thread detail"
     load.assert_awaited_once_with(db, "rep_inbox_message", str(message.id), user.id)

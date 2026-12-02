@@ -85,6 +85,9 @@ class SmsMessage(TimestampMixin, Base):
     portal_message_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), nullable=True, index=True
     )
+    dispatch_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), nullable=True, index=True
+    )
 
     #: Set when a carrier delivery receipt confirms arrival — the timestamp a
     #: dispute actually needs, distinct from when we sent it.

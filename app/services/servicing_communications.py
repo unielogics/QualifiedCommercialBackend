@@ -17,16 +17,16 @@ async def resolve_collection_recipient(db, profile) -> dict:
         if sources.dealer is not None
         else None
     )
-    phone = (
-        (sources.intake.phone if sources.intake is not None else None)
-        or (owner.phone if owner is not None else None)
-        or (sources.dealer.phone if sources.dealer is not None else None)
-        or (sources.client.phone if sources.client is not None else None)
-    )
+    phone = next((normalized for candidate in (
+        sources.intake.phone if sources.intake is not None else None,
+        sources.client.phone if sources.client is not None else None,
+        owner.phone if owner is not None else None,
+        sources.dealer.phone if sources.dealer is not None else None,
+    ) if (normalized := normalize_phone(candidate))), None)
     return {
         "name": recipient.name,
         "email": recipient.email,
-        "phone": normalize_phone(phone),
+        "phone": phone,
         "client_id": sources.client.id if sources.client is not None else None,
     }
 

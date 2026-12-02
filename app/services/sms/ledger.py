@@ -35,6 +35,7 @@ async def record(
     profile_id=None,
     intake_id=None,
     portal_message_id=None,
+    dispatch_id=None,
     occurred_at: datetime | None = None,
 ) -> SmsMessage | None:
     """`occurred_at` is when the message actually happened on the wire.
@@ -57,6 +58,7 @@ async def record(
             profile_id=profile_id,
             intake_id=intake_id,
             portal_message_id=portal_message_id,
+            dispatch_id=dispatch_id,
         )
         if occurred_at is not None:
             row.created_at = occurred_at

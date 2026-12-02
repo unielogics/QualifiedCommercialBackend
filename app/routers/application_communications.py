@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,6 +36,7 @@ from app.models.application_profile import ApplicationOwner, ApplicationProfile
 from app.models.application_terms import ApplicationTermSheet
 from app.models.bucket import BucketFile
 from app.models.client import Client
+from app.models.communication_dispatch import CommunicationDispatch
 from app.models.lender import Lender
 from app.models.merchant_processing_offer import MerchantProcessingOffer
 from app.models.message_send import MessageSend
@@ -49,6 +50,7 @@ from app.schemas.communication import CommunicationImage, UnifiedCommunicationCo
 from app.services import application_profiles as profiles
 from app.services import (
     application_terms,
+    communication_delivery,
     communication_images,
     file_contacts,
     inline_images,
@@ -118,6 +120,8 @@ class ApplicationCommunicationContact(BaseModel):
 class ApplicationSmsState(BaseModel):
     phone: str | None = None
     can_send: bool = False
+    direct_client_contact_suppressed: bool = False
+    suppression_reason: str | None = None
     delivery_enabled: bool = False
     transactional_consented: bool = False
     marketing_consented: bool = False
@@ -162,6 +166,8 @@ class ApplicationEmailMessageRead(BaseModel):
     provider: str | None = None
     delivery_status: str
     delivery_detail: str | None = None
+    delivery: dict | None = None
+    retry_of_message_id: UUID | None = None
     attachment_names: list[str] = Field(default_factory=list)
     images: list[CommunicationImage] = Field(default_factory=list)
     created_at: datetime
@@ -171,6 +177,8 @@ class ApplicationEmailThreadDetail(BaseModel):
     thread: ApplicationEmailThreadRead
     messages: list[ApplicationEmailMessageRead]
     delivery_warning: str | None = None
+    delivery: dict | None = None
+    dispatch_id: UUID | None = None
 
 
 class MerchantOfferEmailAttachmentRef(BaseModel):
@@ -224,6 +232,7 @@ class ApplicationEmailAttachmentOptions(BaseModel):
 
 
 class ApplicationEmailCreate(UnifiedCommunicationCompose):
+    idempotency_key: UUID | None = None
     to_contact_id: str = Field(min_length=1, max_length=80)
     cc_contact_ids: list[str] = Field(default_factory=list, max_length=8)
     subject: str = Field(min_length=1, max_length=200)
@@ -232,6 +241,7 @@ class ApplicationEmailCreate(UnifiedCommunicationCompose):
 
 
 class ApplicationEmailReply(UnifiedCommunicationCompose):
+    idempotency_key: UUID | None = None
     body: str = Field(default="", max_length=10000)
     attachments: list[ApplicationEmailAttachmentRef] = Field(default_factory=list, max_length=10)
 
@@ -692,9 +702,14 @@ async def _sms_state(db: AsyncSession, profile: ApplicationProfile) -> Applicati
     )
     onboarding_choice = _onboarding_choice(intake)
     client = await db.get(Client, profile.client_id) if profile.client_id else None
-    phone = consent_delivery.normalize_phone(
-        (intake.phone if intake else None) or (client.phone if client else None)
-    )
+    phone = (consent_delivery.normalize_phone(intake.phone if intake else None)
+             or consent_delivery.normalize_phone(client.phone if client else None))
+    if not phone and getattr(profile, "dealer_id", None):
+        from app.services.servicing_communications import resolve_collection_recipient
+
+        phone = (await resolve_collection_recipient(db, profile))["phone"]
+    suppressed = bool(intake and getattr(intake, "client_contact_suppressed", False))
+    suppression_reason = DIRECT_CONTACT_SUPPRESSION_REASON if suppressed else None
     grants = list(
         (
             await db.execute(
@@ -712,7 +727,9 @@ async def _sms_state(db: AsyncSession, profile: ApplicationProfile) -> Applicati
             phone=None,
             delivery_enabled=profile.client_sms_delivery_enabled,
             provider_available=provider_ready,
-            blocked_reason="No mobile number is on this file.",
+            blocked_reason=suppression_reason or "No mobile number is on this file.",
+            direct_client_contact_suppressed=suppressed,
+            suppression_reason=suppression_reason,
             grants=grants,
             onboarding_choice=onboarding_choice,
         )
@@ -720,7 +737,9 @@ async def _sms_state(db: AsyncSession, profile: ApplicationProfile) -> Applicati
     transactional = await sms_consent_svc.consent_for(db, phone_e164=phone, kind="transactional")
     marketing = await sms_consent_svc.consent_for(db, phone_e164=phone, kind="marketing")
     reason = None
-    if opted_out:
+    if suppressed:
+        reason = suppression_reason
+    elif opted_out:
         reason = "This number opted out of text messages."
     elif transactional is None:
         reason = "Transactional SMS consent is required."
@@ -728,7 +747,9 @@ async def _sms_state(db: AsyncSession, profile: ApplicationProfile) -> Applicati
         reason = unavailable_reason() or "SMS delivery is not configured."
     return ApplicationSmsState(
         phone=phone,
-        can_send=bool(transactional and not opted_out and provider_ready),
+        can_send=bool(transactional and not opted_out and provider_ready and not suppressed),
+        direct_client_contact_suppressed=suppressed,
+        suppression_reason=suppression_reason,
         delivery_enabled=profile.client_sms_delivery_enabled,
         transactional_consented=transactional is not None,
         marketing_consented=marketing is not None,
@@ -805,6 +826,8 @@ async def capture_application_sms_consent(
 ) -> ApplicationSmsState:
     profile = await _load_profile(db, profile_id, user)
     current = await _sms_state(db, profile)
+    if current.direct_client_contact_suppressed or current.opted_out:
+        raise HTTPException(409, current.blocked_reason or "This contact cannot grant SMS consent through staff controls.")
     phone = consent_delivery.normalize_phone(payload.phone)
     if not current.phone or phone != current.phone:
         raise HTTPException(
@@ -907,6 +930,11 @@ async def _thread_detail(
             .all()
         }
     message_images = await inline_images.hydrate(db, "rep_inbox_message", [str(item.id) for item in messages])
+    failed_ids = [item.id for item in messages if item.direction == "outbound" and item.delivery_status in {"failed", "blocked"}]
+    children = await communication_delivery.retry_children(db, "email_message", failed_ids)
+    retry_sources = {row.email_message_id: row.retry_of_id for row in children.values() if row.email_message_id}
+    approved_emails = {_email(contact.email) for contact in contacts if contact.email}
+    suppressed = await _direct_client_contact_suppressed(db, profile)
     return ApplicationEmailThreadDetail(
         thread=await _thread_read(db, thread, user, contacts),
         messages=[
@@ -930,6 +958,17 @@ async def _thread_detail(
                     if item.message_send_id in sends
                     else item.provider_error
                 ),
+                delivery=communication_delivery.delivery_state(
+                    "received" if item.direction == "inbound" else sends[item.message_send_id].status if item.message_send_id in sends else item.delivery_status,
+                    sends[item.message_send_id].detail if item.message_send_id in sends else item.provider_error,
+                    can_send=thread.owner_user_id == user.id,
+                    blocked_reason="Only the mailbox owner can retry this message." if thread.owner_user_id != user.id else None,
+                    has_phone=bool(item.recipient and _email(item.recipient)),
+                    consumed=item.id in children,
+                    suppressed=suppressed,
+                    recipient_matches=all(_email(str(address)) in approved_emails for address in [item.recipient, *(item.cc_emails or [])]),
+                ),
+                retry_of_message_id=retry_sources.get(item.id),
                 attachment_names=(
                     [str(value) for value in (sends[item.message_send_id].attachment_names or [])]
                     if item.message_send_id in sends
@@ -1114,7 +1153,7 @@ async def _send_thread_email(
         provider=(outcome.row.provider if outcome.row else None),
         provider_message_id=outcome.message_id,
         provider_error=None if outcome.ok else outcome.detail,
-        delivery_status="sent" if outcome.ok else "failed",
+        delivery_status=communication_delivery.delivery_state("sent" if outcome.ok else "failed", outcome.detail)["status"],
         sender=user.email,
         recipient=to_email,
         cc_emails=cc_emails or None,
@@ -1170,10 +1209,99 @@ async def _complete_thread_send(db, profile, thread, user, message, receipt, *, 
             raise
         await db.rollback()
         return ApplicationEmailThreadDetail(thread=receipt, messages=[], delivery_warning=
-            "The email was sent, but its delivery history could not be saved. Do not send it again automatically.")
+            "The email was sent, but its delivery history could not be saved. Do not send it again automatically.",
+            delivery=communication_delivery.delivery_state("sent", "sent_not_recorded"))
     if getattr(message, "delivery_warning", None):
         result.delivery_warning = message.delivery_warning
+    result.delivery = communication_delivery.delivery_state(message.delivery_status, message.provider_error)
     return result
+
+
+async def _email_dispatch_replay(db, profile, user, key, kind, subject_id, payload):
+    if key is None:
+        return None
+    row = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.idempotency_key == key
+    ))).one_or_none()
+    if row is None:
+        return None
+    row, _ = await communication_delivery.claim(db, channel="email", profile_id=profile.id,
+        actor_user_id=user.id, subject_kind=kind, subject_id=subject_id,
+        payload=payload, idempotency_key=key)
+    if row.result_thread_id is None:
+        raise HTTPException(409, "Delivery is being confirmed. Check delivery status before sending another copy.")
+    thread = await _profile_thread(db, profile, row.result_thread_id)
+    result = await _thread_detail(db, profile, thread, user)
+    result.dispatch_id = row.id
+    result.delivery = communication_delivery.delivery_state(row.status, row.detail)
+    match = next((message for message in result.messages if message.id == row.email_message_id), None)
+    if match is not None and match.delivery is not None:
+        result.delivery = match.delivery
+    return result
+
+
+async def _finish_email_dispatch(db, dispatch, message):
+    if dispatch is None:
+        return
+    await communication_delivery.finish(db, dispatch, ok=message.delivery_status == "sent",
+        detail=message.provider_error or "", provider_message_id=message.provider_message_id,
+        email_message_id=message.id, blocked=message.delivery_status == "blocked")
+
+
+async def _deliver_claimed_email(db, dispatch=None, **kwargs):
+    try:
+        message = await _send_thread_email(db, **kwargs)
+        await _finish_email_dispatch(db, dispatch, message)
+        return message
+    except Exception as exc:
+        if dispatch is None:
+            raise
+        await communication_delivery.uncertain(db, dispatch.id)
+        raise HTTPException(503, "Email delivery could not be confirmed. Check delivery status before sending another copy.") from exc
+
+
+async def _complete_claimed_email(db, profile, thread, user, message, receipt, *, dispatch=None, **kwargs):
+    result = await _complete_thread_send(db, profile, thread, user, message, receipt, **kwargs)
+    if dispatch is not None:
+        result.dispatch_id = dispatch.id
+        result.delivery = communication_delivery.delivery_state(dispatch.status, dispatch.detail)
+    return result
+
+
+@router.get("/{profile_id}/communications/deliveries/{idempotency_key}")
+async def get_application_delivery_status(profile_id: UUID, idempotency_key: UUID,
+    user: CurrentUser, db: AsyncSession = Depends(get_db)):
+    profile = await _load_profile(db, profile_id, user)
+    row = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.idempotency_key == idempotency_key,
+        CommunicationDispatch.profile_id == profile.id,
+        CommunicationDispatch.actor_user_id == user.id,
+    ))).one_or_none()
+    if row is None:
+        raise HTTPException(404, "No delivery was recorded for this reference. Keep the draft while checking the request.")
+    delivery = communication_delivery.delivery_state(row.status, row.detail)
+    if row.channel == "sms":
+        current = await _sms_state(db, profile)
+        delivery = communication_delivery.delivery_state(row.status, row.detail,
+            can_send=current.can_send, blocked_reason=current.blocked_reason,
+            opted_out=current.opted_out, has_phone=bool(current.phone),
+            consented=current.transactional_consented, provider_available=current.provider_available,
+            suppressed=current.direct_client_contact_suppressed,
+            recipient_matches=current.phone == row.to_phone)
+    elif row.email_message_id and row.status not in {"queued", "sending", "uncertain"}:
+        message = await db.get(DealerRepInboxMessage, row.email_message_id)
+        if message is not None and message.profile_id == profile.id and message.owner_user_id == user.id:
+            send = await db.get(MessageSend, message.message_send_id) if message.message_send_id else None
+            contacts, _ = await _contacts(db, profile)
+            approved = {_email(contact.email) for contact in contacts if contact.email}
+            children = await communication_delivery.retry_children(db, "email_message", [message.id])
+            delivery = communication_delivery.delivery_state(send.status if send else message.delivery_status,
+                send.detail if send else message.provider_error, consumed=message.id in children,
+                suppressed=await _direct_client_contact_suppressed(db, profile),
+                recipient_matches=all(_email(str(address)) in approved for address in [message.recipient, *(message.cc_emails or [])]))
+    return {"dispatch_id": row.id, "delivery": delivery, "thread_id": row.result_thread_id,
+        "message_id": row.email_message_id, "sms_message_id": row.sms_message_id,
+        "loan_id": row.facility_id}
 
 
 @router.get(
@@ -1231,6 +1359,11 @@ async def create_application_email_thread(
 ) -> ApplicationEmailThreadDetail:
     profile = await _load_profile(db, profile_id, user)
     await _enforce_direct_client_contact(db, profile)
+    intent = payload.model_dump(mode="json", exclude={"idempotency_key"})
+    replay = await _email_dispatch_replay(db, profile, user, payload.idempotency_key,
+        "file_email_create", profile.id, intent)
+    if replay is not None:
+        return replay
     contacts, _ = await _contacts(db, profile)
     by_id = {item.id: item for item in contacts}
     to = by_id.get(payload.to_contact_id)
@@ -1284,9 +1417,20 @@ async def create_application_email_thread(
     )
     db.add(thread)
     await db.flush()
+    dispatch = None
+    if payload.idempotency_key is not None:
+        dispatch, created = await communication_delivery.claim(db, channel="email",
+            profile_id=profile.id, actor_user_id=user.id, subject_kind="file_email_create",
+            subject_id=profile.id, payload=intent, idempotency_key=payload.idempotency_key,
+            result_thread_id=thread.id)
+        if not created:
+            await db.rollback()
+            return await _email_dispatch_replay(db, profile, user, payload.idempotency_key,
+                "file_email_create", profile.id, intent)
     receipt = _email_send_receipt(thread, user)
-    sent_message = await _send_thread_email(
+    sent_message = await _deliver_claimed_email(
         db,
+        dispatch=dispatch,
         profile=profile,
         thread=thread,
         user=user,
@@ -1297,8 +1441,9 @@ async def create_application_email_thread(
         attachments=attachments,
         **({"images": images} if images else {}),
     )
-    return await _complete_thread_send(
+    return await _complete_claimed_email(
         db, profile, thread, user, sent_message, receipt,
+        dispatch=dispatch,
         action="email.thread_created", detail=f"Started email conversation with {to.name}",
         metadata={"to": to.email, "cc": cc_emails, "subject": payload.subject.strip(), "attachments": attachment_manifest},
     )
@@ -1337,6 +1482,11 @@ async def reply_application_email_thread(
             status.HTTP_403_FORBIDDEN,
             "Only the mailbox owner can reply in this thread. Start a new email from your mailbox instead.",
         )
+    intent = payload.model_dump(mode="json", exclude={"idempotency_key"})
+    replay = await _email_dispatch_replay(db, profile, user, payload.idempotency_key,
+        "file_email_reply", thread.id, intent)
+    if replay is not None:
+        return replay
     emails = [_email(str(value)) for value in (thread.participant_emails or [])]
     emails = [value for value in emails if value]
     if not emails:
@@ -1362,9 +1512,19 @@ async def reply_application_email_thread(
         refs=payload.attachments,
     )
     attachments, attachment_manifest, images = await _add_outbound_images(db, payload, user, attachments, attachment_manifest)
+    dispatch = None
+    if payload.idempotency_key is not None:
+        dispatch, created = await communication_delivery.claim(db, channel="email",
+            profile_id=profile.id, actor_user_id=user.id, subject_kind="file_email_reply",
+            subject_id=thread.id, payload=intent, idempotency_key=payload.idempotency_key,
+            result_thread_id=thread.id)
+        if not created:
+            return await _email_dispatch_replay(db, profile, user, payload.idempotency_key,
+                "file_email_reply", thread.id, intent)
     receipt = _email_send_receipt(thread, user)
-    sent_message = await _send_thread_email(
+    sent_message = await _deliver_claimed_email(
         db,
+        dispatch=dispatch,
         profile=profile,
         thread=thread,
         user=user,
@@ -1375,8 +1535,9 @@ async def reply_application_email_thread(
         attachments=attachments,
         **({"images": images} if images else {}),
     )
-    return await _complete_thread_send(
+    return await _complete_claimed_email(
         db, profile, thread, user, sent_message, receipt,
+        dispatch=dispatch,
         action="email.thread_replied", detail="Replied in the file email conversation",
         metadata={"attachments": attachment_manifest},
     )
@@ -1394,6 +1555,7 @@ async def retry_application_email_message(
     request: Request,
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
+    idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
 ) -> ApplicationEmailThreadDetail:
     """Send a failed email again, as it was written.
 
@@ -1422,7 +1584,7 @@ async def retry_application_email_message(
             select(DealerRepInboxMessage).where(
                 DealerRepInboxMessage.id == message_id,
                 DealerRepInboxMessage.thread_id == thread.id,
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
     if message is None:
@@ -1431,12 +1593,23 @@ async def retry_application_email_message(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "Only an outbound message can be sent again."
         )
-    if message.delivery_status != "failed":
+    intent = {"message_id": str(message.id)}
+    replay = await _email_dispatch_replay(db, profile, user, idempotency_key,
+        "file_email_retry", message.id, intent)
+    if replay is not None:
+        return replay
+    children = await communication_delivery.retry_children(db, "email_message", [message.id])
+    stored_send = await db.get(MessageSend, message.message_send_id) if message.message_send_id else None
+    delivery = communication_delivery.delivery_state(
+        stored_send.status if stored_send else message.delivery_status,
+        stored_send.detail if stored_send else message.provider_error,
+        consumed=message.id in children)
+    if not delivery["can_retry"]:
         # Guards the double-click and the stale tab. A delivered message resent
         # is a second email to a client who already had the first.
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            "That message did not fail, so sending it again would deliver it twice.",
+            delivery["reason"] or "That message cannot be retried safely. Refresh delivery status.",
         )
 
     to_email = _email(str(message.recipient or "")) or ""
@@ -1445,6 +1618,10 @@ async def retry_application_email_message(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "This message no longer has a valid recipient."
         )
+    current_contacts, _ = await _contacts(db, profile)
+    approved = {_email(contact.email) for contact in current_contacts if contact.email}
+    if any(address not in approved for address in [to_email, *cc_emails]):
+        raise HTTPException(409, "The email contact changed. Review the current file contacts before sending another message.")
 
     names = await _attachment_names_for(db, message)
     images = []
@@ -1476,8 +1653,13 @@ async def retry_application_email_message(
     )
 
     receipt = _email_send_receipt(thread, user)
-    sent_message = await _send_thread_email(
+    dispatch, _ = await communication_delivery.claim(db, channel="email", profile_id=profile.id,
+        actor_user_id=user.id, subject_kind="file_email_retry", subject_id=message.id,
+        payload=intent, idempotency_key=idempotency_key, result_thread_id=thread.id,
+        retry_of_kind="email_message", retry_of_id=message.id)
+    sent_message = await _deliver_claimed_email(
         db,
+        dispatch=dispatch,
         profile=profile,
         thread=thread,
         user=user,
@@ -1489,8 +1671,9 @@ async def retry_application_email_message(
         body=message.body,
         **({"images": images, "attachments": communication_images.attachment_bytes(images)} if images else {}),
     )
-    return await _complete_thread_send(
+    return await _complete_claimed_email(
         db, profile, thread, user, sent_message, receipt,
+        dispatch=dispatch,
         action="email.retried", detail=f"Retried a failed email to {to_email}",
         metadata={"retried_message_id": str(message.id), "original_error": (message.provider_error or "")[:300]},
     )

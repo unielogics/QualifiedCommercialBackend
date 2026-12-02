@@ -608,6 +608,7 @@ async def test_thread_detail_exposes_outbox_attachment_names(
         get=AsyncMock(return_value=user),
     )
     monkeypatch.setattr(communications, "_contacts", AsyncMock(return_value=([], [])))
+    monkeypatch.setattr(communications, "_direct_client_contact_suppressed", AsyncMock(return_value=False))
 
     detail = await communications._thread_detail(
         db,

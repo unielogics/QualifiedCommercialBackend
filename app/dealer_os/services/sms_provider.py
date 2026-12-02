@@ -149,12 +149,15 @@ def sms_available(settings: Settings | None = None) -> bool:
 
 def _safe_failure(provider: str, exc: Exception) -> SmsSendResult:
     status_code = getattr(getattr(exc, "response", None), "status_code", None)
+    if status_code is None and isinstance(getattr(exc, "response", None), dict):
+        status_code = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
     category = f"http_{status_code}" if status_code else type(exc).__name__
     log.warning("%s SMS send failed category=%s", provider, category)
     return SmsSendResult(
         ok=False,
         provider=provider,
-        detail=f"{provider.title()} SMS send failed ({category}).",
+        detail=(f"{provider.title()} SMS send failed ({category})." if status_code and 400 <= status_code < 500
+                else "Delivery unconfirmed: the SMS provider response was interrupted. Check delivery status before sending another copy."),
         sender=provider_sender(),
     )
 
@@ -177,6 +180,9 @@ def _safe_twilio_failure(exc: Exception) -> SmsSendResult:
         message = re.sub(r"\+\d{8,15}", "[phone number]", message)[:320]
     category = code or (f"http_{status_code}" if status_code else type(exc).__name__)
     log.warning("twilio SMS send failed category=%s", category)
+    if not status_code or status_code >= 500:
+        return SmsSendResult(ok=False, provider="twilio", status="uncertain",
+            detail="Delivery unconfirmed: the SMS provider response was interrupted. Check delivery status before sending another copy.")
     detail = f"Twilio rejected the message ({category})"
     if message:
         detail = f"{detail}: {message}"
@@ -267,14 +273,17 @@ def _send_android(to_phone: str, body: str, settings: Settings) -> SmsSendResult
             ok=False,
             provider="android",
             detail=(
-                "The SMS relay is unreachable. Check the relay container and "
-                "that the tablet is awake and on the tailnet."
+                "Delivery unconfirmed: the SMS relay response was interrupted. "
+                "Check delivery status before sending another copy."
             ),
         )
     try:
         payload = response.json()
     except ValueError:
         payload = {}
+    if response.status_code >= 500 or (response.status_code < 400 and "ok" not in payload):
+        return SmsSendResult(ok=False, provider="android", status="uncertain",
+            detail="Delivery unconfirmed: the SMS relay did not return a reliable result. Check delivery status before sending another copy.")
     if response.status_code >= 400 or not payload.get("ok"):
         detail = str(payload.get("detail") or payload.get("error") or f"http_{response.status_code}")
         log.warning("android SMS send rejected category=%s", detail[:80])
