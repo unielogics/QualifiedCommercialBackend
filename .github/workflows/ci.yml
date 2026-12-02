@@ -4,6 +4,7 @@ name: ci
 # (workflow_call) for every push to main, so nothing ships until this passes.
 on:
   pull_request:
+  workflow_dispatch:
   workflow_call:
 
 jobs:

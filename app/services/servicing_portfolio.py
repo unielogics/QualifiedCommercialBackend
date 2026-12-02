@@ -61,9 +61,8 @@ def _first_text(*columns):
     return func.coalesce(*(func.nullif(column, "") for column in columns))
 
 
-def _facilities(user: User, q: str = ""):
-    """Project identity fields in bulk. A business without a CRM contact still has its own file."""
-    require_servicing_staff(user)
+def facility_identities(q: str = ""):
+    """Build the shared identity projection; callers must supply their access scope."""
     intake = PublicUnderwritingIntake
     profile = ApplicationProfile
     owner_id = (
@@ -100,8 +99,6 @@ def _facilities(user: User, q: str = ""):
         .outerjoin(Client, Client.id == func.coalesce(profile.client_id, intake.client_id))
         .where(CoverageClosing.status == "closed")
     )
-    if user.role != Role.SUPER_ADMIN:
-        stmt = stmt.where(DealerBusiness.is_training.is_not(True))
     if q.strip():
         needle = q.strip().lower()
         stmt = stmt.where(
@@ -119,6 +116,14 @@ def _facilities(user: User, q: str = ""):
             )
         )
     return stmt.order_by(CoverageClosing.closing_date.desc(), CoverageClosing.id)
+
+
+def _facilities(user: User, q: str = ""):
+    require_servicing_staff(user)
+    stmt = facility_identities(q)
+    if user.role != Role.SUPER_ADMIN:
+        stmt = stmt.where(DealerBusiness.is_training.is_not(True))
+    return stmt
 
 
 def _cents(amount: Any) -> int:

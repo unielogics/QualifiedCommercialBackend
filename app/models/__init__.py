@@ -273,3 +273,4 @@ from app.models.vector_log import VectorLog  # noqa: F401
 
 from app.models.chatgpt_product_feed import ChatGPTFeedConfig, ChatGPTFeedRun  # noqa: F401
 from app.models.coverage_closing import CoverageClosing  # noqa: F401
+from app.capital_partners.loan_models import CpLoanAccess, CpLoanFile  # noqa: F401
