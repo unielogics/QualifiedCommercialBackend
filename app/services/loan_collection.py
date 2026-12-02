@@ -417,6 +417,48 @@ def _delivery_metadata(status, detail, notice, context, *, consumed=False):
     return result
 
 
+def _ordered_attempts(notice, attempts):
+    """Present causal retry history even when timestamps share a DB tick."""
+    def fallback_key(attempt):
+        created = attempt.created_at or datetime.min.replace(tzinfo=UTC)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        return created.astimezone(UTC), str(attempt.id)
+
+    rows = sorted(attempts, key=fallback_key)
+    by_id = {attempt.id: attempt for attempt in rows}
+    children = {}
+    roots = []
+    for attempt in rows:
+        if attempt.retry_of_kind == "collection_attempt" and attempt.retry_of_id in by_id:
+            children.setdefault(attempt.retry_of_id, []).append(attempt)
+        else:
+            roots.append(attempt)
+    ordered, visited = [], set()
+
+    def append_chain(root):
+        pending = [root]
+        while pending:
+            attempt = pending.pop()
+            if attempt.id in visited:
+                continue
+            visited.add(attempt.id)
+            ordered.append(attempt)
+            pending.extend(reversed(children.get(attempt.id, [])))
+
+    original = next((attempt for attempt in rows if attempt.idempotency_key == notice.id), None)
+    if original is not None:
+        append_chain(original)
+    # A missing parent or malformed legacy cycle must not hide an audit row.
+    # Root-first fallback preserves any remaining valid parent/child pairs;
+    # the final pass deterministically includes cycles without looping.
+    for attempt in roots:
+        append_chain(attempt)
+    for attempt in rows:
+        append_chain(attempt)
+    return ordered
+
+
 async def _notice_view(db, facility, notice, user, now=None):
     now = now or datetime.now(UTC)
     attempts = (await db.scalars(select(CommunicationDispatch).where(
@@ -424,6 +466,7 @@ async def _notice_view(db, facility, notice, user, now=None):
         CommunicationDispatch.subject_kind == "loan_collection",
         CommunicationDispatch.subject_id == notice.id,
     ).order_by(CommunicationDispatch.created_at, CommunicationDispatch.id))).all()
+    attempts = _ordered_attempts(notice, attempts)
     latest = next((attempt for attempt in attempts if attempt.idempotency_key == notice.dispatch_key), None)
     context = await _notice_context(db, facility, notice, now) if notice.delivery_snapshot else None
     attempt_reads = []

@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException, Response
@@ -155,7 +155,10 @@ async def test_sms_missing_consent_refreshes_to_explicit_retry_without_mirroring
     assert result["notification"]["body"] == initial["body"]
     assert result["notification"]["recipient"] == boundary.phone
     assert len(result["notification"]["attempts"]) == 2
-    assert result["notification"]["attempts"][0]["status"] == "blocked"
+    attempts = result["notification"]["attempts"]
+    original = next(item for item in attempts if item["id"] == case.current["dispatch_id"])
+    assert original["status"] == "blocked"
+    assert attempts[0]["id"] == original["id"]
     boundary.sms_provider.assert_awaited_once()
     assert boundary.sms_provider.await_args.kwargs["require_consent_kind"] == "transactional"
     assert boundary.sms_provider.await_args.kwargs["profile_id"] == case.profile.id
@@ -490,3 +493,59 @@ async def test_database_arbitrates_two_workers_claiming_the_same_retry_parent(db
     assert [row.id for row in children] == [child.id]
     assert len((await db.scalars(select(CommunicationDispatch))).all()) == 2
     assert delivery_boundary.sms_provider.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel", ["sms", "email"])
+async def test_attempt_history_follows_retry_lineage_when_timestamps_and_uuid_order_disagree(
+    db, monkeypatch, delivery_boundary, channel,
+):
+    # UUID sorting would put the first retry before the last retry and original.
+    original_id, first_id, last_id = UUID(int=300), UUID(int=100), UUID(int=200)
+    identities = iter([original_id, first_id, last_id])
+    monkeypatch.setattr(communication_delivery, "uuid4", lambda: next(identities))
+    boundary = delivery_boundary
+    if channel == "sms":
+        boundary.consented = False
+    else:
+        boundary.suppressed = True
+    case = await deliver_claim(db, channel)
+    assert case.current["dispatch_id"] == original_id
+    boundary.consented, boundary.suppressed = True, False
+    failed_retry = await retry(db, case)
+    boundary.ok, boundary.detail = True, "Accepted"
+    await retry(db, case, retry_payload(failed_retry))
+    attempts = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.subject_id == case.notice.id,
+    ))).all()
+    for attempt in attempts:
+        attempt.created_at = NOW
+    await db.commit()
+    # Exercise the same real SQL + serialization path as activity/recovery.
+    current = await svc.delivery_status(db, case.loan.id, case.notice.dispatch_key, case.user, now=NOW)
+    history = current["notification"]["attempts"]
+    assert [attempt["id"] for attempt in history] == [original_id, first_id, last_id]
+    assert [attempt["retry_of_dispatch_id"] for attempt in history] == [None, original_id, first_id]
+    by_id = {attempt["id"]: attempt for attempt in history}
+    assert [by_id[identity]["status"] for identity in (original_id, first_id, last_id)] == ["blocked", "failed", "sent"]
+    assert (await db.get(CommunicationDispatch, original_id)).status == "blocked"
+    assert not by_id[original_id]["delivery"]["can_retry"]
+    assert getattr(boundary, f"{channel}_provider").await_count == 2
+
+
+def test_attempt_history_keeps_orphans_and_cycles_in_a_deterministic_fallback():
+    notice = SimpleNamespace(id=uuid4())
+    original = SimpleNamespace(id=UUID(int=3), idempotency_key=notice.id, created_at=NOW,
+        retry_of_kind=None, retry_of_id=None)
+    child = SimpleNamespace(id=UUID(int=1), idempotency_key=uuid4(), created_at=NOW,
+        retry_of_kind="collection_attempt", retry_of_id=original.id)
+    orphan = SimpleNamespace(id=UUID(int=2), idempotency_key=uuid4(), created_at=NOW,
+        retry_of_kind="collection_attempt", retry_of_id=UUID(int=999))
+    cycle_a = SimpleNamespace(id=UUID(int=4), idempotency_key=uuid4(), created_at=NOW,
+        retry_of_kind="collection_attempt", retry_of_id=UUID(int=5))
+    cycle_b = SimpleNamespace(id=UUID(int=5), idempotency_key=uuid4(), created_at=NOW,
+        retry_of_kind="collection_attempt", retry_of_id=cycle_a.id)
+    rows = [orphan, cycle_b, child, cycle_a, original]
+    for shuffled in (rows, list(reversed(rows)), rows[2:] + rows[:2]):
+        ordered = svc._ordered_attempts(notice, shuffled)
+        assert [attempt.id for attempt in ordered] == [original.id, child.id, orphan.id, cycle_a.id, cycle_b.id]
