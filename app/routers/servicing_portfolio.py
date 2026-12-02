@@ -48,6 +48,15 @@ async def get_serviced_loan(loan_id: UUID, user: CurrentUser, db: Db) -> dict:
     return await portfolio.loan_detail(db, user, loan_id)
 
 
+@router.get("/{loan_id}/investor-report.pdf")
+async def download_investor_report(
+    loan_id: UUID, user: CurrentUser, db: Db, from_date: date | None = None, to_date: date | None = None,
+) -> Response:
+    from app.services import loan_investor_reports
+    facility, _ = await portfolio.load_servicing_file(db, loan_id, user)
+    return await loan_investor_reports.pdf_response(db, facility, user.id, from_date=from_date, to_date=to_date)
+
+
 @router.get("/{loan_id}/contracts/{kind}/{document_id}")
 async def get_executed_document(
     loan_id: UUID,

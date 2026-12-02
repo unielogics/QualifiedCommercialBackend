@@ -50,6 +50,7 @@ dependencies = [
     # here, parallel to the Android firebase-admin path.
     "aioapns>=3.1",
     "xlrd>=2.0.1",
+    "reportlab>=4.2",
 ]
 
 [project.optional-dependencies]

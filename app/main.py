@@ -11,6 +11,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from app.capital_partners import router_admin as capital_admin_router
+from app.capital_partners import router_loans as capital_loans_router
 from app.capital_partners import router_member as capital_member_router
 from app.capital_partners import router_public as capital_public_router
 from app.config import get_settings
@@ -288,6 +289,8 @@ for r in [
     capital_public_router.router,
     capital_member_router.router,
     capital_admin_router.router,
+    capital_loans_router.router,
+    capital_loans_router.admin_router,
     meta.router,
     funding_programs.public_router,
     business_capital.public_router,
