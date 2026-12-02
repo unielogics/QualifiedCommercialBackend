@@ -439,6 +439,17 @@ def start_scheduler() -> None:
         coalesce=True,
         max_instances=1,
     )
+    # Only explicitly enabled per-loan policies are evaluated. New and
+    # existing loans have no active reminders or fees after deployment.
+    scheduler.add_job(
+        _wrap(job_loan_collection),
+        "interval",
+        minutes=5,
+        id="loan_collection",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
     scheduler.add_job(
         _wrap(job_plaid_cleanup),
         "interval",
@@ -896,6 +907,14 @@ async def job_payment_transfer_sync() -> None:
     applied = await sync_payment_transfer_events()
     if applied:
         log.info("payment_transfer_sync: applied %s event(s)", applied)
+
+
+async def job_loan_collection() -> None:
+    from app.services.loan_collection import run_collection_jobs
+
+    result = await run_collection_jobs()
+    if result["notifications_claimed"]:
+        log.info("loan_collection: %s", result)
 
 
 async def job_archive_stale_booking_drafts() -> None:

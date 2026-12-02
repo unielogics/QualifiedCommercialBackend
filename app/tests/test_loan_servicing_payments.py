@@ -15,6 +15,8 @@ from sqlalchemy.orm import Session
 
 from app.enums import Role
 from app.models.bucket import BucketFile
+from app.models.loan_collection import LoanCollectionPolicy
+from app.models.loan_economics import ServicingClientCredit
 from app.models.payments import (
     PaymentInstallment,
     PaymentRefund,
@@ -166,6 +168,8 @@ class LocalLedger:
         self.session = Session(self.engine, expire_on_commit=False)
         for model in (
             ServicingInstallment,
+            LoanCollectionPolicy,
+            ServicingClientCredit,
             ServicingManualPayment,
             PaymentInstallment,
             PaymentTransfer,
