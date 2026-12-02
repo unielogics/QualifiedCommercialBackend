@@ -492,6 +492,9 @@ def test_new_economics_models_use_a_single_following_migration():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
-    assert ScriptDirectory.from_config(Config("alembic.ini")).get_heads() == ["0302_loan_economics"]
+    migrations = ScriptDirectory.from_config(Config("alembic.ini"))
+    assert migrations.get_revision("0302_loan_economics").down_revision == "0301_loan_collection"
+    assert migrations.get_heads() == ["0303_communication_dispatch"]
+    assert migrations.get_revision("0303_communication_dispatch").down_revision == "0302_loan_economics"
     assert LoanFeePolicy.__tablename__ == "loan_fee_policies"
     assert ServicingClientCredit.__tablename__ == "servicing_client_credits"
