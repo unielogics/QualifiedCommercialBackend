@@ -16,10 +16,10 @@ import html
 import logging
 import secrets
 from datetime import datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import BackgroundTasks, Depends, HTTPException, Request, Response, status
+from fastapi import BackgroundTasks, Depends, Header, HTTPException, Request, Response, status
 from sqlalchemy import literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, with_loader_criteria
@@ -73,6 +73,7 @@ __all__ = [
     "get_dealer_ai_client_thread",
     "reply_dealer_ai_client_thread",
     "retry_dealer_ai_client_thread_sms",
+    "get_dealer_ai_client_delivery_status",
     "resume_dealer_ai_client_thread",
     "dealer_ai_lead_upload_init",
     "dealer_document_versions",
@@ -2008,6 +2009,8 @@ async def reply_dealer_ai_client_thread(
     core._require_super_admin(user)
     intake = await core._load_admin_dealer_lead(db, intake_id)
     image_ids = getattr(payload, "image_ids", [])
+    if payload.also_sms and getattr(intake, "client_contact_suppressed", False):
+        raise HTTPException(409, "Direct client contact is disabled for this file.")
     text = (payload.message or "").strip()
     if not text and not image_ids:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Add a message or an image")
@@ -2038,6 +2041,14 @@ async def reply_dealer_ai_client_thread(
                 select(core.ApplicationProfile.id).where(core.ApplicationProfile.intake_id == intake.id)
             )
         ).scalar_one_or_none()
+        if request is not None and profile_id is not None:
+            from app.routers import application_communications as comms
+
+            profile = await db.get(core.ApplicationProfile, profile_id)
+            if profile is not None:
+                await comms.profile_routes._require_training_live_action(db, profile=profile, user=user,
+                    request=request, action="Send a client text", provider="sms", recipient=intake.phone,
+                    effect="Sends a text message to the client.")
         sms_result = await core.send_sms_checked(
             db,
             to_phone=intake.phone,
@@ -2096,6 +2107,7 @@ async def retry_dealer_ai_client_thread_sms(
     request: Request,
     user: core.CurrentUser,
     db: AsyncSession = Depends(core.get_db),
+    idempotency_key: Annotated[UUID | None, Header(alias="Idempotency-Key")] = None,
 ) -> core.ClientThreadResponse:
     """Retry only the SMS transport for an operator-authored portal message."""
     core._require_super_admin(user)
@@ -2108,7 +2120,7 @@ async def retry_dealer_ai_client_thread_sms(
                 core.BucketAIMessage.audience == "uploader",
                 core.BucketAIMessage.sender_kind == "operator",
                 core.BucketAIMessage.upload_link_id == intake.bucket_upload_link_id,
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
     if message is None:
@@ -2121,9 +2133,12 @@ async def retry_dealer_ai_client_thread_sms(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if prior is not None and prior.status in {"sent", "delivered"}:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This message was already sent by SMS")
-    from app.services import communication_images, inline_images
+    if prior is not None and prior.status in {"sent", "delivered", "queued", "sending", "uncertain"} and idempotency_key is None:
+        raise HTTPException(409, "This message was already sent or its delivery is unconfirmed. Refresh its status.")
+    from app.models.communication_dispatch import CommunicationDispatch
+    from app.routers import application_communications as comms
+    from app.services import communication_delivery, communication_images, inline_images
+
 
     try:
         images = await communication_images.load_bound(db, subject_kind="bucket_message", subject_id=str(message.id))
@@ -2132,19 +2147,45 @@ async def retry_dealer_ai_client_thread_sms(
     profile_id = (
         await db.execute(select(core.ApplicationProfile.id).where(core.ApplicationProfile.intake_id == intake.id))
     ).scalar_one_or_none()
-    sms_result = await core.send_sms_checked(
-        db,
-        to_phone=intake.phone,
-        body=message.content,
-        require_consent_kind="transactional",
-        client_id=intake.client_id,
-        profile_id=profile_id,
-        intake_id=intake.id,
-        portal_message_id=message.id,
-        context="intake_client_retry",
-        **({"images": images} if images else {}),
-    )
+    profile, state = await _portal_sms_retry_state(db, intake, profile_id)
+    intent = {"message_id": str(message.id)}
+    if idempotency_key is not None:
+        existing = (await db.scalars(select(CommunicationDispatch).where(
+            CommunicationDispatch.idempotency_key == idempotency_key))).one_or_none()
+        if existing:
+            existing, _ = await communication_delivery.claim(db, channel="sms", profile_id=profile_id,
+                actor_user_id=user.id, subject_kind="portal_sms_retry", subject_id=message.id,
+                payload=intent, idempotency_key=idempotency_key)
+            return await _portal_sms_dispatch_response(db, intake, existing, state)
+    children = await communication_delivery.retry_children(db, "sms_message", [prior.id] if prior else [])
+    delivery = communication_delivery.sms_delivery(prior, state, consumed=prior.id in children,
+        suppressed=bool(getattr(intake, "client_contact_suppressed", False))) if prior else communication_delivery.delivery_state(
+            "failed", can_send=state.can_send, blocked_reason=state.blocked_reason,
+            suppressed=bool(getattr(intake, "client_contact_suppressed", False)), opted_out=state.opted_out,
+            has_phone=bool(state.phone), consented=state.transactional_consented, provider_available=state.provider_available)
+    if not delivery["can_retry"]:
+        raise HTTPException(409, delivery["reason"] or "This message cannot be retried safely.")
+    if profile is not None:
+        await comms.profile_routes._require_training_live_action(db, profile=profile, user=user,
+            request=request, action="Retry a failed client text", provider="sms", recipient=state.phone,
+            effect="Sends a text message to the client.")
+    dispatch, created = await communication_delivery.claim(db, channel="sms", profile_id=profile_id,
+        actor_user_id=user.id, subject_kind="portal_sms_retry", subject_id=message.id, payload=intent,
+        idempotency_key=idempotency_key, retry_of_kind="sms_message" if prior else "portal_sms",
+        retry_of_id=prior.id if prior else message.id, body_text=message.content,
+        to_phone=prior.phone_e164 if prior else state.phone)
+    if not created:
+        return await _portal_sms_dispatch_response(db, intake, dispatch, state)
+    sms_result = None
     try:
+        sms_result = await core.send_sms_checked(db, to_phone=dispatch.to_phone,
+            body=message.content, require_consent_kind="transactional", client_id=intake.client_id,
+            profile_id=profile_id, intake_id=intake.id, portal_message_id=message.id,
+            dispatch_id=dispatch.id, context="intake_client_retry", **({"images": images} if images else {}))
+        sms_row = await communication_delivery.sms_dispatch_message(db, dispatch.id)
+        await communication_delivery.finish(db, dispatch, ok=sms_result.ok,
+            detail=sms_result.detail, provider_message_id=sms_result.message_id,
+            sms_message_id=sms_row.id if sms_row else None)
         await core._log(
             db, intake.bucket_id, "dealer_ai_admin_retried_client_sms",
             request=request, user=user, actor_role="underwriter",
@@ -2152,15 +2193,89 @@ async def retry_dealer_ai_client_thread_sms(
             detail=f"SMS delivery retried by {user.name or user.email}",
         )
         await db.commit()
-        intake = await core._load_admin_dealer_lead(db, intake_id)
-        warning = _client_sms_delivery_warning(sms_result)
-        return await core._client_thread_response(db, intake, **({"delivery_warning": warning} if warning else {}))
+        return await _portal_sms_dispatch_response(db, intake, dispatch, state)
     except Exception:
-        if not bool(getattr(sms_result, "ok", False)):
-            raise
-        await db.rollback()
-        return core.ClientThreadResponse(delivery_warning=_client_sms_delivery_warning(sms_result) or
-            "The text was sent, but its conversation record could not be saved or reloaded. Do not send it again automatically.")
+        if bool(getattr(sms_result, "ok", False)):
+            await db.rollback()
+            current = await db.get(CommunicationDispatch, dispatch.id)
+            if current:
+                await communication_delivery.finish(db, current, ok=True, detail="sent_not_recorded",
+                    provider_message_id=getattr(sms_result, "message_id", None))
+            return core.ClientThreadResponse(delivery_warning=_client_sms_delivery_warning(sms_result) or
+                "The text was sent, but its conversation record could not be saved or reloaded. Do not send it again automatically.",
+                dispatch_id=dispatch.id, delivery=communication_delivery.delivery_state("sent", "sent_not_recorded"))
+        current = await communication_delivery.uncertain(db, dispatch.id)
+        return core.ClientThreadResponse(dispatch_id=dispatch.id,
+            delivery=communication_delivery.delivery_state(current.status if current else "uncertain",
+                current.detail if current else "Delivery could not be confirmed."))
+
+
+async def _portal_sms_retry_state(db, intake, profile_id):
+    from app.dealer_os.services import sms_consent
+    from app.routers import application_communications as comms
+    from app.services.sms import is_opted_out, sms_available, unavailable_reason
+
+    profile = await db.get(core.ApplicationProfile, profile_id) if profile_id else None
+    if profile is not None:
+        return profile, await comms._sms_state(db, profile)
+    phone = core.consent_delivery.normalize_phone(intake.phone)
+    opted_out = bool(phone and await is_opted_out(db, phone))
+    consent = await sms_consent.consent_for(db, phone_e164=phone, kind="transactional") if phone else None
+    ready = sms_available()
+    suppressed = bool(getattr(intake, "client_contact_suppressed", False))
+    reason = ("Direct client contact is disabled for this file." if suppressed else
+        "No mobile number is on this file." if not phone else
+        "This number opted out of text messages." if opted_out else
+        "Transactional SMS consent is required." if not consent else
+        unavailable_reason() if not ready else None)
+    return None, core.ClientSmsStateRead(phone=phone,
+        can_send=bool(phone and consent and not opted_out and ready and not suppressed),
+        transactional_consented=bool(consent), opted_out=opted_out, provider_available=ready,
+        blocked_reason=reason, direct_client_contact_suppressed=suppressed)
+
+
+async def _portal_sms_dispatch_response(db, intake, dispatch, state):
+    from app.services import communication_delivery
+
+    response = await core._client_thread_response(db, intake)
+    response.dispatch_id = dispatch.id
+    response.delivery = communication_delivery.delivery_state(dispatch.status, dispatch.detail,
+        can_send=state.can_send, blocked_reason=state.blocked_reason, opted_out=state.opted_out,
+        consented=state.transactional_consented, has_phone=bool(state.phone), provider_available=state.provider_available,
+        recipient_matches=dispatch.to_phone == state.phone)
+    return response
+
+
+@core.admin_router.get("/{intake_id}/client-thread/deliveries/{idempotency_key}")
+async def get_dealer_ai_client_delivery_status(intake_id: UUID, idempotency_key: UUID,
+    user: core.CurrentUser, db: AsyncSession = Depends(core.get_db)):
+    """Recover a portal SMS attempt even before this intake becomes a file."""
+    from app.models.communication_dispatch import CommunicationDispatch
+    from app.services import communication_delivery
+
+    core._require_super_admin(user)
+    intake = await core._load_admin_dealer_lead(db, intake_id)
+    dispatch = (await db.scalars(select(CommunicationDispatch).join(core.BucketAIMessage,
+        CommunicationDispatch.subject_id == core.BucketAIMessage.id).where(
+            CommunicationDispatch.idempotency_key == idempotency_key,
+            CommunicationDispatch.actor_user_id == user.id,
+            CommunicationDispatch.subject_kind == "portal_sms_retry",
+            CommunicationDispatch.channel == "sms",
+            core.BucketAIMessage.bucket_id == intake.bucket_id,
+            core.BucketAIMessage.upload_link_id == intake.bucket_upload_link_id,
+            core.BucketAIMessage.audience == "uploader",
+            core.BucketAIMessage.sender_kind == "operator",
+        ))).one_or_none()
+    if dispatch is None:
+        raise HTTPException(404, "No delivery was recorded for this reference. Keep checking the original request.")
+    _, state = await _portal_sms_retry_state(db, intake, dispatch.profile_id)
+    delivery = communication_delivery.delivery_state(dispatch.status, dispatch.detail,
+        can_send=state.can_send, blocked_reason=state.blocked_reason, opted_out=state.opted_out,
+        consented=state.transactional_consented, has_phone=bool(state.phone), provider_available=state.provider_available,
+        recipient_matches=dispatch.to_phone == state.phone,
+        suppressed=bool(getattr(intake, "client_contact_suppressed", False)))
+    return {"dispatch_id": dispatch.id, "delivery": delivery, "sms_message_id": dispatch.sms_message_id,
+        "message_id": None, "thread_id": None, "loan_id": None}
 
 @core.admin_router.post("/{intake_id}/client-thread/resume", response_model=core.ClientThreadResponse)
 async def resume_dealer_ai_client_thread(

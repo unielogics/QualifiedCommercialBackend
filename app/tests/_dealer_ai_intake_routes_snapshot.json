@@ -50,6 +50,12 @@
   [
     "admin_router",
     "GET",
+    "/admin/ai-underwriter-leads/{intake_id}/client-thread/deliveries/{idempotency_key}",
+    "get_dealer_ai_client_delivery_status"
+  ],
+  [
+    "admin_router",
+    "GET",
     "/admin/ai-underwriter-leads/{intake_id}/contracts",
     "get_lead_contract_status"
   ],

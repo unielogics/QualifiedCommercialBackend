@@ -91,6 +91,7 @@ async def send_sms_checked(
     profile_id=None,
     intake_id=None,
     portal_message_id=None,
+    dispatch_id=None,
     context: str = "",
     ledger_body: str | None = None,
     images=None,
@@ -129,6 +130,7 @@ async def send_sms_checked(
             context=context, client_id=client_id,
             profile_id=profile_id, intake_id=intake_id,
             portal_message_id=portal_message_id,
+            **({"dispatch_id": dispatch_id} if dispatch_id is not None else {}),
         )
         return SmsResult(False, provider_name, detail=detail)
 
@@ -187,6 +189,7 @@ async def send_sms_checked(
             context=context, client_id=client_id,
             profile_id=profile_id, intake_id=intake_id,
             portal_message_id=portal_message_id,
+            **({"dispatch_id": dispatch_id} if dispatch_id is not None else {}),
         )
 
     if images:
@@ -210,6 +213,8 @@ async def send_sms_checked(
             result = replace(result, detail="sent_not_recorded")
     else:
         row = await record_result()
+        if result.ok and row is None:
+            result = replace(result, detail="sent_not_recorded")
     if not result.ok:
         try:
             from app.services.notifications import notify_sms_delivery_failure

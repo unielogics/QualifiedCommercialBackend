@@ -10534,6 +10534,10 @@ class ClientSmsMessageRead(BaseModel):
     detail: str
     context: str
     portal_message_id: UUID | None = None
+    dispatch_id: UUID | None = None
+    loan_id: UUID | None = None
+    retry_of_message_id: UUID | None = None
+    delivery: dict[str, Any] | None = None
     created_at: datetime
     images: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -10545,6 +10549,7 @@ class ClientSmsStateRead(BaseModel):
     opted_out: bool = False
     provider_available: bool = False
     blocked_reason: str | None = None
+    direct_client_contact_suppressed: bool = False
 
 
 class ClientThreadResponse(BaseModel):
@@ -10556,6 +10561,8 @@ class ClientThreadResponse(BaseModel):
     sms_messages: list[ClientSmsMessageRead] = Field(default_factory=list)
     sms_state: ClientSmsStateRead = Field(default_factory=ClientSmsStateRead)
     delivery_warning: str | None = None
+    delivery: dict[str, Any] | None = None
+    dispatch_id: UUID | None = None
 
 
 async def _client_message_reads(db, messages: list[BucketAIMessage]) -> list[BucketAIMessageRead]:
@@ -10587,14 +10594,22 @@ async def _client_thread_response(
     from app.services.communication_scope import intake_sms_rows
 
     rows = await intake_sms_rows(db, intake)
-    from app.services import inline_images
+    from app.models.communication_dispatch import CommunicationDispatch
+    from app.services import communication_delivery, inline_images
 
     sms_images = await inline_images.hydrate(db, "sms_message", [str(row.id) for row in rows]) if rows else {}
+    children = await communication_delivery.retry_children(db, "sms_message", [row.id for row in rows])
+    dispatch_ids = [row.dispatch_id for row in rows if getattr(row, "dispatch_id", None)]
+    dispatches = {row.id: row for row in (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.id.in_(dispatch_ids)))).all()} if dispatch_ids else {}
     opted_out = bool(phone and await is_opted_out(db, phone))
     consent = await sms_consent_svc.consent_for(db, phone_e164=phone, kind="transactional") if phone else None
     ready = sms_available()
     reason = None
-    if not phone:
+    suppressed = bool(getattr(intake, "client_contact_suppressed", False))
+    if suppressed:
+        reason = "Direct client contact is disabled for this file."
+    elif not phone:
         reason = "No mobile number is on this file."
     elif opted_out:
         reason = "This number opted out of text messages."
@@ -10602,35 +10617,33 @@ async def _client_thread_response(
         reason = "Transactional SMS consent is required."
     elif not ready:
         reason = unavailable_reason() or "SMS delivery is not configured."
+    sms_state = ClientSmsStateRead(
+        phone=phone, can_send=bool(phone and consent and not opted_out and ready and not suppressed),
+        transactional_consented=consent is not None, opted_out=opted_out,
+        provider_available=ready, blocked_reason=reason, direct_client_contact_suppressed=suppressed,
+    )
+    sms_reads = []
+    for row in rows:
+        dispatch = dispatches.get(getattr(row, "dispatch_id", None))
+        delivery = communication_delivery.sms_delivery(row, sms_state, consumed=row.id in children, suppressed=suppressed)
+        loan_id = dispatch.facility_id if dispatch else None
+        if delivery["can_retry"] and not row.portal_message_id and not loan_id:
+            delivery = {**delivery, "can_retry": False, "action": "none",
+                        "reason": "Review this delivery from its original conversation."}
+        sms_reads.append(ClientSmsMessageRead(
+            id=row.id, direction=row.direction, phone_e164=row.phone_e164, body=row.body,
+            provider=row.provider, provider_message_id=row.provider_message_id, status=row.status,
+            detail=row.detail, context=row.context, portal_message_id=row.portal_message_id,
+            dispatch_id=getattr(row, "dispatch_id", None), loan_id=loan_id,
+            retry_of_message_id=dispatch.retry_of_id if dispatch and dispatch.retry_of_kind == "sms_message" else None,
+            delivery=delivery, created_at=row.created_at, images=sms_images.get(str(row.id), []),
+        ))
     return ClientThreadResponse(
         messages=await _client_message_reads(db, messages),
         ai_paused_until=paused_until,
         delivery_warning=delivery_warning,
-        sms_messages=[
-            ClientSmsMessageRead(
-                id=row.id,
-                direction=row.direction,
-                phone_e164=row.phone_e164,
-                body=row.body,
-                provider=row.provider,
-                provider_message_id=row.provider_message_id,
-                status=row.status,
-                detail=row.detail,
-                context=row.context,
-                portal_message_id=row.portal_message_id,
-                created_at=row.created_at,
-                images=sms_images.get(str(row.id), []),
-            )
-            for row in rows
-        ],
-        sms_state=ClientSmsStateRead(
-            phone=phone,
-            can_send=bool(phone and consent and not opted_out and ready),
-            transactional_consented=consent is not None,
-            opted_out=opted_out,
-            provider_available=ready,
-            blocked_reason=reason,
-        ),
+        sms_messages=sms_reads,
+        sms_state=sms_state,
     )
 
 
