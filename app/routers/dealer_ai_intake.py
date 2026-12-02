@@ -10627,6 +10627,9 @@ async def _client_thread_response(
         dispatch = dispatches.get(getattr(row, "dispatch_id", None))
         delivery = communication_delivery.sms_delivery(row, sms_state, consumed=row.id in children, suppressed=suppressed)
         loan_id = dispatch.facility_id if dispatch else None
+        if dispatch and dispatch.subject_kind == "loan_collection":
+            delivery = {**delivery, "can_retry": False, "action": "none",
+                        "reason": "Review this payment notice in the loan's Reminders & late fees."}
         if delivery["can_retry"] and not row.portal_message_id and not loan_id:
             delivery = {**delivery, "can_retry": False, "action": "none",
                         "reason": "Review this delivery from its original conversation."}

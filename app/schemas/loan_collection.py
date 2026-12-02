@@ -3,6 +3,7 @@
 from datetime import date
 from decimal import Decimal
 from typing import Literal
+from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -77,3 +78,9 @@ class LateFeeWaiver(BaseModel):
         if not value:
             raise ValueError("Enter the waiver reason")
         return value
+
+
+class CollectionNotificationRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    idempotency_key: UUID
+    expected_dispatch_id: UUID

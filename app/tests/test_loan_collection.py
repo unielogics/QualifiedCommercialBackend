@@ -347,6 +347,9 @@ async def test_explicit_loan_sms_channel_uses_transactional_consent_without_chat
     monkeypatch.setattr(application_communications, "_enforce_direct_client_contact", AsyncMock())
     monkeypatch.setattr(servicing_communications, "resolve_collection_recipient",
                         AsyncMock(return_value={"phone":"+12025550101"}))
+    monkeypatch.setattr(application_communications, "_sms_state", AsyncMock(return_value=
+        application_communications.ApplicationSmsState(phone="+12025550101", can_send=True,
+            transactional_consented=True, provider_available=True)))
     await svc._deliver(db, claim, NOW)
     assert transport.await_count == 1
     assert transport.await_args.kwargs["require_consent_kind"] == "transactional"
