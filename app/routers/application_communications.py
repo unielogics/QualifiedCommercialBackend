@@ -280,6 +280,12 @@ async def _contacts(
     )
     client_email = _email((intake.email if intake else None) or (client.email if client else None))
     client_phone = (intake.phone if intake else None) or (client.phone if client else None)
+    if not client_email and getattr(profile, "dealer_id", None):
+        sources = await file_contacts.load_sources(db, profile)
+        primary = await file_contacts.client_recipient(db, profile, sources)
+        client_email = _email(primary.email)
+        client_name = primary.name or client_name
+        client_phone = client_phone or (sources.dealer.phone if sources.dealer else None)
     rows = [
         ApplicationCommunicationContact(
             id="client",

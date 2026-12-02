@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.models.bucket import BucketFile
 from app.models.coverage_closing import CoverageClosing
+from app.models.loan_collection import LoanCollectionPolicy
 from app.models.payments import (
     PaymentInstallment,
     PaymentRefund,
@@ -357,6 +358,10 @@ async def _entries(db, ids):
     result = defaultdict(list)
     if not ids:
         return result
+    from app.services.servicing_economics import credit_entries
+
+    for installment_id, credits in (await credit_entries(db, ids)).items():
+        result[installment_id].extend(credits)
     manual = (
         await db.execute(
             select(ServicingManualPayment, BucketFile.bucket_id)
@@ -487,7 +492,7 @@ def _installment_view(row, entries, as_of, refinanced):
 
 def _summary(rows, today, facility):
     open_rows = [r for r in rows if r["remaining_cents"]]
-    late = [r for r in open_rows if r["due_date"] < today]
+    late = [r for r in open_rows if r.get("is_late", r["due_date"] < today)]
     principal = _cents(facility.terms["amount"]) if rows else None
     for row in rows:
         received, scheduled = row["paid_cents"], row["principal_cents"]
@@ -536,6 +541,15 @@ async def _views(db, facilities, today):
                         row, receipts[row.id], today, ids[row.facility_id].refinanced_by_id
                     )
                 )
+    if ids:
+        from app.services.loan_collection import apply_late_threshold, settings_for
+
+        for facility_batch in batched(ids, 500):
+            policies = (await db.scalars(select(LoanCollectionPolicy).where(
+                LoanCollectionPolicy.facility_id.in_(facility_batch)
+            ))).all()
+            for policy in policies:
+                apply_late_threshold(views[policy.facility_id], settings_for(policy), today)
     return views, entries
 
 

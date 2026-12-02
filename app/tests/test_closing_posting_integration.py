@@ -59,6 +59,17 @@ def template(tmp_path_factory):
 
 async def test_client_decision_closes_one_loan_without_a_marketplace_listing(template, tmp_path, monkeypatch):
     actor = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN, name="Example officer", email="staff@example.test")
+    # SQLite drops the timezone on UTC timestamp reads. PostgreSQL returns
+    # an aware decision timestamp; preserve that contract at the test seam
+    # so a run after midnight UTC still schedules today's New York closing.
+    firm_today = coverage_closing.firm_today
+
+    def sqlite_firm_today(now=None):
+        if now is not None and now.tzinfo is None:
+            now = now.replace(tzinfo=UTC)
+        return firm_today(now)
+
+    monkeypatch.setattr(coverage_closing, "firm_today", sqlite_firm_today)
     monkeypatch.setattr(application_offer_deliveries, "render_base_pdf", AsyncMock(return_value=b"%PDF-1.4 terms"))
     monkeypatch.setattr(application_offer_deliveries, "archive_snapshot", AsyncMock(return_value=None))
     monkeypatch.setattr(workspace, "_render", lambda *_: b"%PDF-1.4 schedule")
