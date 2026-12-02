@@ -94,6 +94,10 @@ separate investor accounts against two loans sharing a borrower bucket before
 assigning live access. Existing marketplace offering-document releases keep
 their existing rules.
 
+The release migration is `0305_investor_loan_access`, following the deployed
+`0304_collection_delivery` head. It creates `cp_loan_access` and `cp_loan_files`
+without backfilling access or altering servicing balances.
+
 Apply migrations with the repository's normal `alembic upgrade head` deployment
 step. If the feature must be withdrawn, remove investor grants and hide the new
 navigation while preserving the association audit records and loan evidence.
