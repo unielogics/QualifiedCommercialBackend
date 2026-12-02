@@ -18,16 +18,23 @@ from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.application_profile import ApplicationProfile
+from app.models.communication_dispatch import CommunicationDispatch
 from app.models.coverage_closing import CoverageClosing
 from app.models.loan_collection import (
     LoanCollectionNotification,
     LoanCollectionPolicy,
     LoanLateFee,
 )
+from app.models.message_send import MessageSend
 from app.models.payments import ServicingInstallment
+from app.models.sms_message import SmsMessage
 from app.models.user import User
-from app.schemas.loan_collection import CollectionPolicyWrite, CollectionSettings
-from app.services import application_profiles, loan_servicing_payments
+from app.schemas.loan_collection import (
+    CollectionNotificationRetry,
+    CollectionPolicyWrite,
+    CollectionSettings,
+)
+from app.services import application_profiles, communication_delivery, loan_servicing_payments
 from app.services.servicing_portfolio import load_servicing_file
 
 log = logging.getLogger(__name__)
@@ -143,7 +150,7 @@ def notification_kind(settings: CollectionSettings, row: dict, now: datetime) ->
 
 async def activity(db: AsyncSession, loan_id: UUID, user: User, *, limit: int = 100,
                    fee_offset: int = 0, notification_offset: int = 0) -> dict:
-    await load_servicing_file(db, loan_id, user)
+    facility, _ = await load_servicing_file(db, loan_id, user)
     policy = await db.get(LoanCollectionPolicy, loan_id)
     installments = {row.id: row for row in (await db.scalars(
         select(ServicingInstallment).where(ServicingInstallment.facility_id == loan_id)
@@ -180,10 +187,7 @@ async def activity(db: AsyncSession, loan_id: UUID, user: User, *, limit: int = 
                   "policy_revision": row.policy_revision} for row in fees],
         "fee_count": fee_totals[0],
         "notification_count": notification_count,
-        "notifications": [{"id": row.id, **installment_fields(row), "kind": row.kind,
-                           "channel": row.channel, "scheduled_on": row.scheduled_on,
-                           "status": row.status, "detail": row.detail, "created_at": row.created_at}
-                          for row in notifications],
+        "notifications": [await _notice_view(db, facility, row, user) for row in notifications],
     }
 
 
@@ -225,6 +229,11 @@ async def _reserve(db: AsyncSession, loan_id: UUID, now: datetime) -> list[UUID]
         return []
     profile = await db.get(ApplicationProfile, facility.profile_id)
     if profile is None:
+        return []
+    from app.dealer_os.models import DealerBusiness
+
+    dealer = await db.get(DealerBusiness, profile.dealer_id) if profile.dealer_id else None
+    if dealer and dealer.is_training:
         return []
     sender = await db.get(User, policy.updated_by_user_id) if policy.updated_by_user_id else None
     if sender is None or sender.account_status != "active":
@@ -294,90 +303,342 @@ def _reminder_body(facility: CoverageClosing, row: dict, kind: str) -> tuple[str
     )
 
 
-async def _deliver(db: AsyncSession, notice_id: UUID, now: datetime) -> None:
+async def _locked_notice(db, notice_id, loan_id=None, *, skip_locked=False):
+    reference = await db.get(LoanCollectionNotification, notice_id)
+    if reference is None or (loan_id and reference.facility_id != loan_id):
+        return None, None
+    # Keep the payment/fee order: facility -> notice -> installments -> ACH.
+    facility = (await db.scalars(select(CoverageClosing).where(
+        CoverageClosing.id == reference.facility_id).with_for_update(skip_locked=skip_locked)
+        .execution_options(populate_existing=True))).one_or_none()
+    if facility is None:
+        return None, None
     notice = (await db.scalars(select(LoanCollectionNotification).where(
-        LoanCollectionNotification.id == notice_id
-    ).with_for_update(skip_locked=True))).one_or_none()
+        LoanCollectionNotification.id == notice_id, LoanCollectionNotification.facility_id == facility.id
+    ).with_for_update(skip_locked=skip_locked).execution_options(populate_existing=True))).one_or_none()
+    return facility, notice
+
+
+async def _notice_context(db, facility, notice, now, *, lock=False):
+    from app.dealer_os.models import DealerBusiness
+    from app.routers import application_communications as communications
+    from app.routers.servicing_communications import resolve_collection_recipient
+
+    policy = await db.get(LoanCollectionPolicy, facility.id, populate_existing=True)
+    settings = settings_for(policy)
+    profile = await db.get(ApplicationProfile, facility.profile_id, populate_existing=True)
+    sender = await db.get(User, policy.updated_by_user_id, populate_existing=True) if policy and policy.updated_by_user_id else None
+    context = dict(policy=policy, settings=settings, profile=profile, sender=sender, row=None,
+        recipient=None, sms_state=None, suppressed=False, blocked_reason=None, training=False, reason=None)
+    if facility.status != "closed" or facility.refinanced_by_id:
+        context["reason"] = "Loan is no longer active."
+    elif not profile or not policy or policy.revision != notice.policy_revision or not settings.reminders_enabled:
+        context["reason"] = "Collection policy changed or reminders were disabled."
+    elif not (settings.email_enabled if notice.channel == "email" else settings.sms_enabled):
+        context["reason"] = "Reminder channel was disabled."
+    elif not sender or sender.account_status != "active":
+        context["reason"] = "The configured sender no longer has active staff access."
+    if context["reason"]:
+        return context
+    try:
+        await load_servicing_file(db, facility.id, sender)
+    except HTTPException:
+        context["reason"] = "The configured sender no longer has access to this loan."
+        return context
+    if lock:
+        contractual = await loan_servicing_payments._installments(db, [facility.id], lock=True)
+        if contractual:
+            await loan_servicing_payments._ach_rows(db, [item.id for item in contractual], lock=True)
+    now = now or datetime.now(UTC)
+    views, _ = await loan_servicing_payments._views(db, [facility], local_now(settings, now).date())
+    row = next((item for item in views[facility.id] if item["id"] == notice.installment_id), None)
+    context["row"] = row
+    if row is None or notification_kind(settings, row, now) != notice.kind:
+        context["reason"] = "Payment, timing or reminder eligibility changed."
+        return context
+    snapshot = notice.delivery_snapshot
+    if snapshot and (snapshot.get("profile_id") != str(profile.id)
+            or snapshot.get("remaining_cents") != row["remaining_cents"]
+            or snapshot.get("due_date") != row["due_date"].isoformat()
+            or snapshot.get("policy") != policy.settings
+            or snapshot.get("sender_user_id") != str(sender.id)):
+        context["reason"] = "The payment amount or collection instructions changed. Review the current payment before composing a new message."
+        return context
+    dealer = await db.get(DealerBusiness, profile.dealer_id, populate_existing=True) if profile.dealer_id else None
+    context["training"] = bool(dealer and dealer.is_training)
+    try:
+        await communications._enforce_direct_client_contact(db, profile)
+    except HTTPException as exc:
+        context["suppressed"], context["blocked_reason"] = True, str(exc.detail)
+    recipient = await resolve_collection_recipient(db, profile)
+    if notice.channel == "sms":
+        state = await communications._sms_state(db, profile)
+        context["sms_state"] = state
+        context["recipient"] = state.phone
+        context["blocked_reason"] = context["blocked_reason"] or state.blocked_reason
+    else:
+        context["recipient"] = communications._email(recipient.get("email"))
+    return context
+
+
+def _snapshot(facility, notice, context):
+    subject, body = _reminder_body(facility, context["row"], notice.kind)
+    return {"profile_id": str(context["profile"].id), "sender_user_id": str(context["sender"].id),
+        "recipient": context["recipient"], "subject": subject, "body": body,
+        "remaining_cents": context["row"]["remaining_cents"], "due_date": context["row"]["due_date"].isoformat(),
+        "policy": context["policy"].settings}
+
+
+async def _attempt_state(db, attempt):
+    ledger = await db.get(MessageSend, attempt.message_send_id, populate_existing=True) if attempt.message_send_id else None
+    if ledger is None and attempt.sms_message_id:
+        ledger = await db.get(SmsMessage, attempt.sms_message_id, populate_existing=True)
+    return (ledger.status, ledger.detail) if ledger else (attempt.status, attempt.detail)
+
+
+def _delivery_metadata(status, detail, notice, context, *, consumed=False):
+    snapshot = notice.delivery_snapshot or {}
+    state = context.get("sms_state") if context else None
+    reason = context.get("reason") if context else None
+    current_recipient = context.get("recipient") if context else None
+    recorded = communication_delivery.delivery_state(status, detail, consumed=consumed)
+    if recorded["can_retry"] and (not snapshot or reason):
+        recorded.update(can_retry=False, action="none", reason=reason or
+            "This earlier notification has no verified delivery snapshot. Review its original record before composing a new message.")
+        return recorded
+    result = communication_delivery.delivery_state(status, detail,
+        consumed=consumed, can_send=not reason and (state.can_send if state else True),
+        blocked_reason=(context.get("blocked_reason") or reason) if context else None,
+        suppressed=bool(context and context.get("suppressed")),
+        opted_out=bool(state and state.opted_out), has_phone=bool(current_recipient),
+        consented=state.transactional_consented if state else True,
+        provider_available=state.provider_available if state else True,
+        recipient_matches=not context or bool(reason) or snapshot.get("recipient") == current_recipient)
+    return result
+
+
+async def _notice_view(db, facility, notice, user, now=None):
+    now = now or datetime.now(UTC)
+    attempts = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.facility_id == facility.id,
+        CommunicationDispatch.subject_kind == "loan_collection",
+        CommunicationDispatch.subject_id == notice.id,
+    ).order_by(CommunicationDispatch.created_at, CommunicationDispatch.id))).all()
+    latest = next((attempt for attempt in attempts if attempt.idempotency_key == notice.dispatch_key), None)
+    context = await _notice_context(db, facility, notice, now) if notice.delivery_snapshot else None
+    attempt_reads = []
+    for attempt in attempts:
+        raw_status, detail = await _attempt_state(db, attempt)
+        metadata = _delivery_metadata(raw_status, detail, notice, context, consumed=attempt.id != getattr(latest, "id", None))
+        attempt_reads.append({"id": attempt.id, "idempotency_key": attempt.idempotency_key if attempt.actor_user_id == user.id else None,
+            "created_at": attempt.created_at, "status": metadata["status"], "detail": detail,
+            "provider_message_id": attempt.provider_message_id, "delivery": metadata,
+            "retry_of_dispatch_id": attempt.retry_of_id, "message_send_id": attempt.message_send_id,
+            "sms_message_id": attempt.sms_message_id})
+    current = next((item for item in attempt_reads if item["id"] == getattr(latest, "id", None)), None)
+    metadata = current["delivery"] if current else _delivery_metadata(
+        "queued" if notice.status == "claimed" else notice.status, notice.detail, notice, context)
+    if notice.status == "skipped" and latest is None:
+        metadata = {"status": "skipped", "label": "Skipped", "reason": notice.detail, "action": "none", "can_retry": False}
+    installment = await db.get(ServicingInstallment, notice.installment_id)
+    snapshot = notice.delivery_snapshot or {}
+    return {"id": notice.id, "installment_id": notice.installment_id,
+        "sequence": installment.sequence if installment else None, "due_date": installment.due_date if installment else None,
+        "kind": notice.kind, "channel": notice.channel, "scheduled_on": notice.scheduled_on,
+        "status": metadata["status"], "detail": notice.detail, "created_at": notice.created_at,
+        "profile_id": facility.profile_id, "recipient": snapshot.get("recipient"),
+        "subject": snapshot.get("subject"), "body": snapshot.get("body"),
+        "dispatch_id": latest.id if latest else None,
+        "dispatch_key": latest.idempotency_key if latest and latest.actor_user_id == user.id else None,
+        "delivery": metadata, "attempts": attempt_reads}
+
+
+async def _training_gate(db, context, request, user):
+    if not context["training"]:
+        return
+    if request is None:
+        raise HTTPException(409, "Automatic delivery is disabled on Training files.")
+    from app.routers.application_profiles import _require_training_live_action
+
+    await _require_training_live_action(db, profile=context["profile"], user=user, request=request,
+        action="Retry a loan payment notification", provider="SMS / Gmail / SES",
+        recipient=context["recipient"], effect="Send the original payment reminder to the client")
+
+
+async def _handoff(db, notice_id, dispatch, now, *, request=None, actor=None):
+    from app.services import sms
+    from app.services.messaging import outbox
+    from app.services.sms import ledger as sms_ledger
+
+    result = None
+    email_ledger = None
+    dispatch_id = dispatch.id
+    try:
+        # claim() committed the durable intent. Re-lock and re-check payment
+        # state now, and hold payment locks until the provider result commits.
+        facility, notice = await _locked_notice(db, notice_id)
+        context = await _notice_context(db, facility, notice, now, lock=True)
+        snapshot = notice.delivery_snapshot
+        block = context["reason"] or (context["blocked_reason"] if context["suppressed"] else None)
+        if not block and snapshot["recipient"] != context["recipient"]:
+            block = "The original recipient differs from the current file contact."
+        state = context["sms_state"]
+        if not block and notice.channel == "sms" and not state.can_send:
+            block = state.blocked_reason or "SMS delivery is unavailable."
+        if not block and not context["recipient"]:
+            block = "No valid contact address or mobile number is on this file."
+        if not block:
+            try:
+                await _training_gate(db, context, request, actor or context["sender"])
+            except HTTPException as exc:
+                block = str(exc.detail)
+        if notice.channel == "email":
+            owner = outbox.Subject(owner_user_id=context["sender"].id if context["sender"] else None,
+                profile_id=facility.profile_id, loan_id=facility.id,
+                client_id=context["profile"].client_id if context["profile"] else None,
+                intake_id=context["profile"].intake_id if context["profile"] else None)
+            draft = outbox.Draft(to=snapshot["recipient"] or "", subject=snapshot["subject"], body_text=snapshot["body"]).with_social_footer()
+            ledger = await outbox.record(db, channel="email", status="blocked" if block else "queued", draft=draft,
+                context="loan_payment_reminder", template_key=notice.kind, subject=owner, detail=block or "")
+            if ledger is None:
+                raise RuntimeError("Payment reminder ledger is unavailable before handoff")
+            email_ledger = ledger
+            dispatch.message_send_id = notice.message_send_id = ledger.id
+            result = outbox.SendOutcome(False, block, row=ledger) if block else await outbox.deliver_email(db, draft,
+                context="loan_payment_reminder", template_key=notice.kind, subject=owner,
+                sender_user_id=context["sender"].id, recorded_row=ledger)
+        elif block:
+            await sms_ledger.record(db, direction="outbound", phone_e164=snapshot["recipient"] or "",
+                body=snapshot["body"], status="blocked", detail=block, context="loan_payment_reminder",
+                profile_id=facility.profile_id, client_id=context["profile"].client_id if context["profile"] else None,
+                intake_id=context["profile"].intake_id if context["profile"] else None, dispatch_id=dispatch.id)
+            result = sms.SmsResult(False, "", detail=block)
+        else:
+            result = await sms.send_sms_checked(db, to_phone=snapshot["recipient"], body=snapshot["body"],
+                require_consent_kind="transactional", client_id=context["profile"].client_id,
+                profile_id=facility.profile_id, intake_id=context["profile"].intake_id,
+                dispatch_id=dispatch.id, context="loan_payment_reminder")
+        sms_row = await communication_delivery.sms_dispatch_message(db, dispatch.id) if notice.channel == "sms" else None
+        refused = bool(block or (sms_row and sms_row.status == "blocked"))
+        status = communication_delivery.delivery_state("sent" if result.ok else "blocked" if refused else "failed", result.detail)["status"]
+        notice.status, notice.detail = status, str(result.detail or "")[:500]
+        if email_ledger is not None:
+            email_ledger.status, email_ledger.detail = status, notice.detail
+        await communication_delivery.finish(db, dispatch, ok=result.ok, detail=notice.detail,
+            provider_message_id=getattr(result, "message_id", None), sms_message_id=sms_row.id if sms_row else None,
+            blocked=refused)
+    except Exception:
+        log.exception("Collection reminder handoff could not be recorded notice=%s", notice_id)
+        await db.rollback()
+        current = await db.get(CommunicationDispatch, dispatch_id)
+        notice = await db.get(LoanCollectionNotification, notice_id)
+        if current is not None:
+            if result is not None:
+                notice.status = "sent" if result.ok else communication_delivery.delivery_state("failed", result.detail)["status"]
+                notice.detail = "sent_not_recorded" if result.ok else str(result.detail or "")[:500]
+                await communication_delivery.finish(db, current, ok=result.ok, detail=notice.detail,
+                    provider_message_id=getattr(result, "message_id", None))
+            else:
+                notice.status, notice.detail = "uncertain", "Delivery could not be confirmed. No automatic resend will occur."
+                await communication_delivery.uncertain(db, dispatch_id)
+                notice = await db.get(LoanCollectionNotification, notice_id)
+                notice.status, notice.detail = "uncertain", "Delivery could not be confirmed. No automatic resend will occur."
+                await db.commit()
+
+
+async def _deliver(db: AsyncSession, notice_id: UUID, now: datetime | None = None) -> None:
+    facility, notice = await _locked_notice(db, notice_id, skip_locked=True)
     if not notice or notice.status != "claimed":
         return
-    policy = await db.get(LoanCollectionPolicy, notice.facility_id)
-    facility = await db.get(CoverageClosing, notice.facility_id, populate_existing=True)
-    settings = settings_for(policy)
-    reason = None
-    sender = await db.get(User, policy.updated_by_user_id) if policy and policy.updated_by_user_id else None
-    if not facility or facility.status != "closed" or facility.refinanced_by_id:
-        reason = "Loan is no longer active"
-    elif not policy or policy.revision != notice.policy_revision or not settings.reminders_enabled:
-        reason = "Collection policy changed or reminders were disabled"
-    elif not (settings.email_enabled if notice.channel == "email" else settings.sms_enabled):
-        reason = "Reminder channel was disabled"
-    elif not sender or sender.account_status != "active":
-        reason = "The configured sender no longer has active staff access"
-    if reason:
-        notice.status, notice.detail = "skipped", reason
+    context = await _notice_context(db, facility, notice, now, lock=True)
+    if context["reason"]:
+        notice.status, notice.detail = "skipped", context["reason"]
         await db.commit()
         return
-    try:
-        # Revalidate sender scope and the current payment state immediately
-        # before sending; claims are never a frozen permission to contact.
-        _, profile = await load_servicing_file(db, facility.id, sender)
-        views, _ = await loan_servicing_payments._views(db, [facility], local_now(settings, now).date())
-        row = next((item for item in views[facility.id] if item["id"] == notice.installment_id), None)
-        if row is None or notification_kind(settings, row, now) != notice.kind:
-            notice.status, notice.detail = "skipped", "Payment, timing or reminder eligibility changed"
-            await db.commit()
-            return
-        from app.routers.application_communications import _enforce_direct_client_contact
-        from app.routers.servicing_communications import resolve_collection_recipient
+    notice.delivery_snapshot = _snapshot(facility, notice, context)
+    notice.status, notice.detail, notice.dispatch_key = "sending", "Provider handoff in progress", notice.id
+    dispatch, created = await communication_delivery.claim(db, channel=notice.channel,
+        profile_id=facility.profile_id, facility_id=facility.id, actor_user_id=context["sender"].id,
+        subject_kind="loan_collection", subject_id=notice.id,
+        payload={"notice_id": str(notice.id), "snapshot": notice.delivery_snapshot, "retry_of": None},
+        idempotency_key=notice.dispatch_key, body_text=notice.delivery_snapshot["body"],
+        to_phone=notice.delivery_snapshot["recipient"] if notice.channel == "sms" else None)
+    if created:
+        await _handoff(db, notice_id, dispatch, now)
 
-        await _enforce_direct_client_contact(db, profile)
-        recipient = await resolve_collection_recipient(db, profile)
-        subject, body = _reminder_body(facility, row, notice.kind)
-        # A durable handoff state prevents a second worker, timeout or restart
-        # from automatically duplicating a possibly accepted provider request.
-        notice.status, notice.detail = "sending", "Provider handoff in progress"
-        await db.commit()
-        if notice.channel == "email":
-            from app.services.messaging import outbox
 
-            result = await outbox.deliver_email(
-                db, outbox.Draft(to=recipient.get("email") or "", subject=subject, body_text=body),
-                context="loan_payment_reminder", template_key=notice.kind,
-                subject=outbox.Subject(owner_user_id=sender.id, profile_id=profile.id,
-                                      client_id=profile.client_id, intake_id=profile.intake_id),
-                sender_user_id=sender.id, durable_handoff=True,
-            )
-            notice.message_send_id = result.row.id if result.row else None
-        else:
-            from app.services.sms import send_sms_checked
+async def retry_notification(db, loan_id, notice_id, payload: CollectionNotificationRetry, user, request, *, now=None):
+    actor_id = user.id
+    await load_servicing_file(db, loan_id, user)
+    facility, notice = await _locked_notice(db, notice_id, loan_id)
+    if notice is None:
+        raise HTTPException(404, "Payment notification not found on this loan.")
+    snapshot = notice.delivery_snapshot
+    existing = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.idempotency_key == payload.idempotency_key))).one_or_none()
+    intent = {"notice_id": str(notice.id), "snapshot": snapshot, "retry_of": str(payload.expected_dispatch_id)}
+    if existing:
+        dispatch, _ = await communication_delivery.claim(db, channel=notice.channel,
+            profile_id=facility.profile_id, facility_id=facility.id, actor_user_id=user.id,
+            subject_kind="loan_collection", subject_id=notice.id, payload=intent,
+            idempotency_key=payload.idempotency_key)
+        return await _delivery_envelope(db, facility, notice, user, dispatch, now)
+    original = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.idempotency_key == notice.dispatch_key,
+        CommunicationDispatch.subject_id == notice.id, CommunicationDispatch.facility_id == loan_id,
+        CommunicationDispatch.subject_kind == "loan_collection"))).one_or_none() if notice.dispatch_key else None
+    if original is None or original.id != payload.expected_dispatch_id or not snapshot:
+        raise HTTPException(409, "This notification changed or has no verified original delivery. Refresh its activity before retrying.")
+    context = await _notice_context(db, facility, notice, now, lock=True)
+    raw_status, detail = await _attempt_state(db, original)
+    children = await communication_delivery.retry_children(db, "collection_attempt", [original.id])
+    metadata = _delivery_metadata(raw_status, detail, notice, context, consumed=original.id in children)
+    if not metadata["can_retry"]:
+        raise HTTPException(409, metadata["reason"] or "This notification cannot be retried safely. Check delivery status.")
+    await _training_gate(db, context, request, user)
+    notice.status, notice.detail, notice.dispatch_key = "sending", "Provider handoff in progress", payload.idempotency_key
+    dispatch, created = await communication_delivery.claim(db, channel=notice.channel,
+        profile_id=facility.profile_id, facility_id=facility.id, actor_user_id=user.id,
+        subject_kind="loan_collection", subject_id=notice.id, payload=intent,
+        idempotency_key=payload.idempotency_key, retry_of_kind="collection_attempt", retry_of_id=original.id,
+        body_text=snapshot["body"], to_phone=snapshot["recipient"] if notice.channel == "sms" else None)
+    attempt_id = dispatch.id
+    if created:
+        await _handoff(db, notice_id, dispatch, now, request=request, actor=user)
+    facility = await db.get(CoverageClosing, loan_id, populate_existing=True)
+    notice = await db.get(LoanCollectionNotification, notice_id, populate_existing=True)
+    dispatch = await db.get(CommunicationDispatch, attempt_id, populate_existing=True)
+    user = await db.get(User, actor_id, populate_existing=True)
+    return await _delivery_envelope(db, facility, notice, user, dispatch, now)
 
-            result = await send_sms_checked(
-                db, to_phone=recipient.get("phone"), body=body,
-                require_consent_kind="transactional", client_id=profile.client_id,
-                profile_id=profile.id, intake_id=profile.intake_id, context="loan_payment_reminder",
-            )
-        delivery_status = getattr(getattr(result, "row", None), "status", None)
-        notice.status = "sent" if result.ok else delivery_status if delivery_status in {"blocked", "uncertain"} else "failed"
-        notice.detail = (result.detail or "")[:500]
-        await db.commit()
-    except HTTPException as exc:
-        notice.status, notice.detail = "blocked", str(exc.detail)[:500]
-        await db.commit()
-    except Exception:
-        log.exception("Collection reminder handoff failed notice=%s", notice_id)
-        await db.rollback()
-        current = await db.get(LoanCollectionNotification, notice_id)
-        if current:
-            current.status = "uncertain"
-            current.detail = "Delivery could not be confirmed. No automatic resend will occur."
-            await db.commit()
+
+async def _delivery_envelope(db, facility, notice, user, dispatch, now=None):
+    notification = await _notice_view(db, facility, notice, user, now)
+    requested = next((attempt for attempt in notification["attempts"] if attempt["id"] == dispatch.id), None)
+    return {"notification": notification, "dispatch_id": dispatch.id,
+        "delivery": requested["delivery"] if requested else notification["delivery"]}
+
+
+async def delivery_status(db, loan_id, idempotency_key, user, *, now=None):
+    facility, profile = await load_servicing_file(db, loan_id, user)
+    dispatch = (await db.scalars(select(CommunicationDispatch).where(
+        CommunicationDispatch.idempotency_key == idempotency_key,
+        CommunicationDispatch.facility_id == loan_id, CommunicationDispatch.profile_id == profile.id,
+        CommunicationDispatch.actor_user_id == user.id, CommunicationDispatch.subject_kind == "loan_collection"
+    ))).one_or_none()
+    if dispatch is None:
+        raise HTTPException(404, "No delivery was recorded for this reference. Keep checking the original request.")
+    notice = await db.get(LoanCollectionNotification, dispatch.subject_id)
+    if notice is None or notice.facility_id != loan_id:
+        raise HTTPException(404, "Payment notification not found on this loan.")
+    return await _delivery_envelope(db, facility, notice, user, dispatch, now)
 
 
 async def run_collection_jobs(*, now: datetime | None = None, session_factory=None) -> dict:
     from app.db import SessionLocal
 
     session_factory = session_factory or SessionLocal
-    now = now or datetime.now(UTC)
+    fixed_now = now
     async with session_factory() as db:
         # Scan only explicitly saved policies; migration and reads never
         # activate a previously unconfigured loan.
@@ -386,7 +647,7 @@ async def run_collection_jobs(*, now: datetime | None = None, session_factory=No
     for loan_id in ids:
         try:
             async with session_factory() as db:
-                claims = await _reserve(db, loan_id, now)
+                claims = await _reserve(db, loan_id, fixed_now or datetime.now(UTC))
                 # A crash between reservation and handoff leaves a safe,
                 # never-sent claim. Recover it; sending/uncertain records are
                 # deliberately excluded from automatic retries.
@@ -398,7 +659,7 @@ async def run_collection_jobs(*, now: datetime | None = None, session_factory=No
             results["notifications_claimed"] += len(claims)
             for notice_id in pending:
                 async with session_factory() as db:
-                    await _deliver(db, notice_id, now)
+                    await _deliver(db, notice_id, fixed_now)
         except Exception:
             log.exception("Collection policy evaluation failed loan=%s", loan_id)
     return results

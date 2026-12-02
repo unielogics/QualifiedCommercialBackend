@@ -35,4 +35,7 @@ class CommunicationDispatch(TimestampMixin, Base):
     provider_message_id: Mapped[str | None] = mapped_column(String(160))
     sms_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
     email_message_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
+    message_send_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("message_sends.id", ondelete="SET NULL"), index=True
+    )
     result_thread_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))

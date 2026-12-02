@@ -3,12 +3,16 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.deps import CurrentUser
-from app.schemas.loan_collection import CollectionPolicyWrite, LateFeeWaiver
+from app.schemas.loan_collection import (
+    CollectionNotificationRetry,
+    CollectionPolicyWrite,
+    LateFeeWaiver,
+)
 from app.services import loan_collection
 
 router = APIRouter(prefix="/servicing/loans", tags=["loan collections"])
@@ -38,3 +42,14 @@ async def get_activity(loan_id: UUID, user: CurrentUser, db: Database,
 async def post_waiver(loan_id: UUID, fee_id: UUID, payload: LateFeeWaiver,
                       user: CurrentUser, db: Database):
     return await loan_collection.waive_fee(db, loan_id, fee_id, payload.reason, user)
+
+
+@router.post("/{loan_id}/collection-notifications/{notice_id}/retry")
+async def retry_notification(loan_id: UUID, notice_id: UUID, payload: CollectionNotificationRetry,
+    request: Request, user: CurrentUser, db: Database):
+    return await loan_collection.retry_notification(db, loan_id, notice_id, payload, user, request)
+
+
+@router.get("/{loan_id}/collection-notifications/deliveries/{idempotency_key}")
+async def get_notification_delivery(loan_id: UUID, idempotency_key: UUID, user: CurrentUser, db: Database):
+    return await loan_collection.delivery_status(db, loan_id, idempotency_key, user)

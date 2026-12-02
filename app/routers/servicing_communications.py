@@ -165,6 +165,8 @@ async def _conversation(db, profile, context, **extra) -> LoanSmsConversation:
         delivery = communication_delivery.sms_delivery(row, context.sms_state,
             consumed=row.id in children,
             suppressed=context.direct_client_contact_suppressed)
+        if dispatch and dispatch.subject_kind == "loan_collection":
+            delivery.update(can_retry=False, action="none", reason="Review this payment notice in Reminders & late fees.")
         if delivery["can_retry"] and dispatch and dispatch.facility_id and dispatch.facility_id != context.loan_id:
             delivery.update(can_retry=False, action="none", reason="Review this delivery from its originating loan.")
         if delivery["can_retry"] and row.portal_message_id:
@@ -391,6 +393,8 @@ async def retry_loan_sms(loan_id: UUID, message_id: UUID, payload: LoanSmsRetry,
     if message.portal_message_id:
         raise HTTPException(409, "Retry this text from the Files conversation to preserve its attachments.")
     original_dispatch = await db.get(CommunicationDispatch, message.dispatch_id) if message.dispatch_id else None
+    if original_dispatch and original_dispatch.subject_kind == "loan_collection":
+        raise HTTPException(409, "Retry this payment notice from Reminders & late fees so current payment and policy checks are applied.")
     if original_dispatch and original_dispatch.facility_id not in {None, loan_id}:
         raise HTTPException(404, "That text belongs to another loan.")
     if original_dispatch is None or original_dispatch.facility_id != loan_id:

@@ -67,6 +67,8 @@ class LoanCollectionNotification(TimestampMixin, Base):
     scheduled_on: Mapped[date] = mapped_column(Date)
     status: Mapped[str] = mapped_column(String(24), default="claimed")
     detail: Mapped[str | None] = mapped_column(String(500))
+    dispatch_key: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), index=True)
+    delivery_snapshot: Mapped[dict | None] = mapped_column(JSONB)
     message_send_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("message_sends.id", ondelete="SET NULL")
     )
