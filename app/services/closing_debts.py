@@ -63,9 +63,13 @@ def _snapshot(body, retire, superseded, *, accepted):
         amount = money(amount if amount is not None else row.get("balance"))
         if amount == "0.00":
             raise HTTPException(409, "Enter a positive payoff or remove the settled debt from this plan.")
-        result.append({"debt_id": key, "lender": lender, "amount": amount, "basis": basis,
+        snapshot = {"debt_id": key, "lender": lender, "amount": amount, "basis": basis,
                        "balance": money(row["balance"]) if row.get("balance") is not None else None,
-                       "payoff_file_id": letter.get("file_id"), "payoff_date": letter.get("payoff_date")})
+                       "payoff_file_id": letter.get("file_id"), "payoff_date": letter.get("payoff_date") or row.get("payoff_date")}
+        through = (row.get("evidence") or {}).get("closing_payoff_review", {}).get("good_through")
+        if through:
+            snapshot["payoff_good_through"] = through
+        result.append(snapshot)
         seen.add(key)
     return result
 

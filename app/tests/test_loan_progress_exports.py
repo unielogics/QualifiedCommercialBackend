@@ -53,10 +53,11 @@ def test_future_schedule_pdf_columns_and_totals_align_without_an_aggregate_perce
     html = pdf.build_debt_schedule_html(business_name="Synthetic", total_balance=1400, total_monthly=200, rows=rows)
     parsed = Rows()
     parsed.feed(html)
-    assert "% paid down" in parsed.rows[0] and "Origination date" in parsed.rows[0]
-    assert len(parsed.rows[0]) == 16
+    assert "Qualified Commercial" in parsed.rows[0][0]
+    assert "% paid down" in parsed.rows[1] and "Origination date" in parsed.rows[1]
+    assert len(parsed.rows[1]) == 16
     assert all(width == 16 for width in parsed.widths)
-    assert "20.0%" in parsed.rows[1] and "01/15/2024" in parsed.rows[1]
+    assert "20.0%" in parsed.rows[2] and "01/15/2024" in parsed.rows[2]
     assert any("-20.0%" in row for row in parsed.rows)
     assert not any("%" in cell for cell in parsed.rows[-1])
     assert "Balance reduction, not cumulative payments or fees" in html

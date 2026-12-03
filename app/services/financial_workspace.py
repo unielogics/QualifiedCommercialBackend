@@ -726,8 +726,12 @@ async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, bod
 async def stage_draft(db: AsyncSession, profile: ApplicationProfile, family: FinancialFormFamily, draft: FinancialFormDraft, body: dict, *, actor: Any = None, payoff_ids=frozenset()) -> FinancialFormDraft:
     if family.kind == "debt_schedule":
         body = copy.deepcopy(body)
-        from app.services.financial_debt_actions import preserve_closing_history
+        from app.services.financial_debt_actions import (
+            preserve_closing_history,
+            preserve_payoff_reviews,
+        )
 
+        preserve_payoff_reviews(db, profile.id, body, draft.body)
         preserve_closing_history(body, draft.body)
         before = {str(row.get("id")): row for row in draft.body.get("debts") or []}
         normalized_rows = []
@@ -938,7 +942,15 @@ def _render(kind: str, body: dict, facts: dict) -> bytes:
     if kind == "balance_sheet":
         return dealer_forms_pdf.render_balance_sheet_pdf(body=visible, financial_totals=facts)
     rows = financial_statements.debt_rows_from_body(visible) or []
-    return dealer_forms_pdf.render_debt_schedule_pdf(business_name=visible.get("business_name") or "the business", rows=rows, total_balance=facts.get("total_outstanding_balance"), total_monthly=facts.get("total_monthly_debt_service"), no_debt=visible.get("no_debt") is True)
+    source_rows = {str(row.get("id")): row for row in visible.get("debts", [])}
+    for row in rows:
+        original = source_rows.get(str(row.get("id")), {})
+        row["payoff_amount"] = original.get("payoff_amount")
+        row["closing_payoff_review"] = (original.get("evidence") or {}).get("closing_payoff_review")
+    from app.services.financial_cockpit import accepted_schedule_currency
+
+    currency = accepted_schedule_currency({"body": visible, "key_facts": facts, "source": "form", "status": "published"})["currency"]
+    return dealer_forms_pdf.render_debt_schedule_pdf(business_name=visible.get("business_name") or "the business", rows=rows, total_balance=facts.get("total_outstanding_balance"), total_monthly=facts.get("total_monthly_debt_service"), no_debt=visible.get("no_debt") is True, currency=currency)
 
 
 def _write_pdf(key: str, pdf: bytes) -> None:

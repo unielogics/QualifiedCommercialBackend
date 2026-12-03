@@ -305,7 +305,7 @@ def _stale_requested_document_error(message: str) -> HTTPException:
 def _is_active(status_value: str, expires_at: datetime | None) -> bool:
     if status_value != "active":
         return False
-    if expires_at and expires_at <= _now():
+    if expires_at and expires_at.replace(tzinfo=expires_at.tzinfo or UTC) <= _now():
         return False
     return True
 
@@ -462,6 +462,11 @@ async def _load_share_or_404(db: AsyncSession, token: str) -> BucketShare:
         or not _is_active(share.status, share.expires_at)
     ):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Share link not found or inactive")
+    if _file_delivery_only(share):
+        from app.services.coverage_plan_packages import delivery_share_available
+
+        if not await delivery_share_available(db, share):
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Share link not found or inactive")
     return share
 
 
@@ -824,6 +829,42 @@ def _share_read(share: BucketShare, *, passcode: str | None = None) -> BucketSha
     data.share_url = _public_url(f"/buckets/share/{share.token}")
     data.passcode = passcode
     return data
+
+
+def _file_delivery_only(share) -> bool:
+    return getattr(share, "file_delivery_only", False) is True
+
+
+def _share_bucket_read(share) -> BucketRead:
+    if not _file_delivery_only(share):
+        return BucketRead.model_validate(share.bucket)
+    # A PDF delivery grants no access to the surrounding room's description,
+    # client identity, lifecycle/retention flags or document catalog.
+    bucket = share.bucket
+    return BucketRead(id=bucket.id, name="Coverage Plan package", bucket_type=None,
+        client_name=None, purpose="Saved Coverage Plan illustration", description=None,
+        status="shared", created_by_id=None, created_at=bucket.created_at,
+        updated_at=bucket.updated_at, archived_at=None)
+
+
+def _share_delivery_read(share) -> BucketShareRead:
+    data = _share_read(share)
+    if _file_delivery_only(share):
+        data.files = []  # the separate delivery file list excludes storage keys
+        for field in ("can_add_notes", "can_upload", "can_see_internal_notes", "can_use_ai_chat",
+                      "can_view_ai_summary", "can_view_ai_tasks", "can_propose_tasks"):
+            setattr(data, field, False)
+    return data
+
+
+def _delivery_file_read(file) -> BucketShareFileRead:
+    # Explicit projection: future room/evidence metadata is not client delivery
+    # metadata. The empty key also keeps the legacy review DTO safe.
+    return BucketShareFileRead(id=file.id, bucket_id=file.bucket_id,
+        requested_document_id=None, file_name=file.file_name, s3_key="",
+        content_type=file.content_type, size_bytes=file.size_bytes,
+        uploaded_by_name=None, uploaded_by_email=None, status="uploaded",
+        created_at=file.created_at, updated_at=file.created_at)
 
 
 def _public_share_read(share: BucketPublicShare) -> BucketPublicShareRead:
@@ -2460,6 +2501,13 @@ async def patch_share(
     ).scalar_one_or_none()
     if share is None or share.bucket_id != bucket_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Share not found")
+    if _file_delivery_only(share):
+        room_permissions = ("can_add_notes", "can_upload", "can_see_internal_notes", "can_use_ai_chat",
+                            "can_view_ai_summary", "can_view_ai_tasks", "can_propose_tasks")
+        if any(getattr(payload, field, None) is True for field in room_permissions):
+            raise HTTPException(status.HTTP_409_CONFLICT, "PDF delivery cannot grant room access")
+        if "file_ids" in payload.model_fields_set and set(payload.file_ids or []) != {file.id for file in share.files}:
+            raise HTTPException(status.HTTP_409_CONFLICT, "PDF delivery files cannot be changed")
     changes = []
     for field in payload.model_fields_set:
         value = getattr(payload, field)
@@ -4516,7 +4564,7 @@ async def share_access(
     for file in share.files:
         if not _selected_access_file(file):
             continue
-        item = BucketShareFileRead.model_validate(file)
+        item = _delivery_file_read(file) if _file_delivery_only(share) else BucketShareFileRead.model_validate(file)
         if share.can_preview:
             item.preview_url = _download_url(
                 file.s3_key,
@@ -4537,23 +4585,23 @@ async def share_access(
     # the operator (no share/vendor owner) or by this same share — not by other
     # share recipients or vendors on the bucket (which would leak their PII and
     # comments). Legacy visibility permission never opens the staff-only channel.
-    notes = [
+    notes = [] if _file_delivery_only(share) else [
         n for n in share.bucket.notes
         if not internal_note_ai.private_channel(n)
         and (share.can_see_internal_notes
              or (n.visibility == "shared" and n.vendor_access_id is None and n.share_id in (None, share.id)))
     ]
-    review = await latest_review(db, share.bucket_id)
-    tasks = await visible_action_items(db, share.bucket_id, route="share", share_id=share.id, approved_only=True) if share.can_view_ai_tasks else []
+    review = await latest_review(db, share.bucket_id) if not _file_delivery_only(share) and share.can_view_ai_summary else None
+    tasks = await visible_action_items(db, share.bucket_id, route="share", share_id=share.id, approved_only=True) if not _file_delivery_only(share) and share.can_view_ai_tasks else []
     await _log(db, share.bucket_id, "share_accessed", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="share", target_id=str(share.id))
     await db.commit()
-    share_out = _share_read(share)
+    share_out = _share_delivery_read(share)
     return BucketShareAccessRead(
-        bucket=BucketRead.model_validate(share.bucket),
+        bucket=_share_bucket_read(share),
         share=share_out,
         files=files,
         notes=[BucketNoteRead.model_validate(n) for n in notes],
-        ai_summary=share_visible_summary(review, share) if share.can_view_ai_summary else None,
+        ai_summary=share_visible_summary(review, share) if not _file_delivery_only(share) and share.can_view_ai_summary else None,
         ai_tasks=[BucketAIActionItemRead.model_validate(item) for item in tasks],
     )
 
@@ -4562,15 +4610,16 @@ async def share_access(
 async def share_info(token: str, db: AsyncSession = Depends(get_db)) -> BucketShareInfoRead:
     share = await _load_share_or_404(db, token)
     return BucketShareInfoRead(
-        bucket=BucketRead.model_validate(share.bucket),
+        bucket=_share_bucket_read(share),
+        file_delivery_only=_file_delivery_only(share),
         recipient_name=share.recipient_name,
         recipient_email=share.recipient_email,
         can_download=share.can_download,
-        can_add_notes=share.can_add_notes,
-        can_use_ai_chat=share.can_use_ai_chat,
-        can_view_ai_summary=share.can_view_ai_summary,
-        can_view_ai_tasks=share.can_view_ai_tasks,
-        can_propose_tasks=share.can_propose_tasks,
+        can_add_notes=not _file_delivery_only(share) and share.can_add_notes,
+        can_use_ai_chat=not _file_delivery_only(share) and share.can_use_ai_chat,
+        can_view_ai_summary=not _file_delivery_only(share) and share.can_view_ai_summary,
+        can_view_ai_tasks=not _file_delivery_only(share) and share.can_view_ai_tasks,
+        can_propose_tasks=not _file_delivery_only(share) and share.can_propose_tasks,
     )
 
 
@@ -4648,7 +4697,7 @@ async def share_ai_summary(
     db: AsyncSession = Depends(get_db),
 ) -> BucketAISummaryRead:
     share = await _load_share_or_404(db, token)
-    if not share.can_view_ai_summary:
+    if _file_delivery_only(share) or not share.can_view_ai_summary:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "AI summary is disabled for this share")
     if not _verify_passcode(passcode, share.passcode_hash):
         await _log(db, share.bucket_id, "share_passcode_failed", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="share", target_id=str(share.id), detail="ai summary")
@@ -4665,7 +4714,7 @@ async def share_ai_tasks(
     db: AsyncSession = Depends(get_db),
 ) -> list[BucketAIActionItem]:
     share = await _load_share_or_404(db, token)
-    if not share.can_view_ai_tasks:
+    if _file_delivery_only(share) or not share.can_view_ai_tasks:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "AI tasks are disabled for this share")
     if not _verify_passcode(passcode, share.passcode_hash):
         await _log(db, share.bucket_id, "share_passcode_failed", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="share", target_id=str(share.id), detail="ai tasks")
@@ -4682,7 +4731,7 @@ async def share_ai_chat(
     db: AsyncSession = Depends(get_db),
 ) -> BucketAIChatResponse:
     share = await _load_share_or_404(db, token)
-    if not share.can_use_ai_chat:
+    if _file_delivery_only(share) or not share.can_use_ai_chat:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "AI chat is disabled for this share")
     if not _verify_passcode(payload.passcode or "", share.passcode_hash):
         await _log(db, share.bucket_id, "share_passcode_failed", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="share", target_id=str(share.id), detail="ai chat")
@@ -4728,6 +4777,14 @@ async def shared_file_review(
     file = _file_belongs_to_share(share, file_id)
     if file is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+    if _file_delivery_only(share):
+        await _log(db, share.bucket_id, "shared_file_review_opened", request=request,
+            actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user",
+            target_type="file", target_id=str(file.id), detail=file.file_name)
+        await db.commit()
+        return BucketFileReviewRead(file=_delivery_file_read(file), annotations=[], sheets=None,
+            preview_url=_download_url(file.s3_key, file_name=file.file_name, disposition="inline",
+                content_type=file.content_type, version_id=getattr(file, "s3_version_id", None)))
     annotations = await _file_annotations(db, share.bucket_id, file_id)
     await _log(db, share.bucket_id, "shared_file_review_opened", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="file", target_id=str(file.id), detail=file.file_name)
     await db.commit()
@@ -4783,7 +4840,7 @@ async def create_shared_file_annotation(
         await _log(db, share.bucket_id, "shared_file_annotation_denied", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="file", target_id=str(file_id), detail="preview disabled")
         await db.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Preview is disabled for this share")
-    if not share.can_add_notes:
+    if _file_delivery_only(share) or not share.can_add_notes:
         await _log(db, share.bucket_id, "shared_file_annotation_denied", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="file", target_id=str(file_id), detail="notes disabled")
         await db.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Notes are disabled for this share")
@@ -4823,7 +4880,7 @@ async def create_shared_note(
     db: AsyncSession = Depends(get_db),
 ) -> BucketNote:
     share = await _load_share_or_404(db, token)
-    if not share.can_add_notes:
+    if _file_delivery_only(share) or not share.can_add_notes:
         await _log(db, share.bucket_id, "shared_note_denied", request=request, actor_name=share.recipient_name, actor_email=share.recipient_email, actor_role="shared_user", target_type="note", target_id=str(share.id), detail="notes disabled")
         await db.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Notes are disabled for this share")
