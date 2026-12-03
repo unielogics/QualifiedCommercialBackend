@@ -273,3 +273,71 @@ A submit renders the statement to PDF and stores it on the checklist row as a
 for an upload, so every reader downstream treats a typed form and a read
 document alike. One `document.received` timeline line per submit; one
 `forms.packet_sent` line per packet minted.
+
+## Coverage Plan balance corrections (staff)
+
+`GET /api/v1/application-profiles/{profile_id}/debt-schedule/rows/{row_id}/balance`
+reads one canonical obligation without creating a form workspace. It returns
+the entered balance and date, source currency, edit availability and reason,
+current version/draft tokens, and the existing debt-paydown reading. The
+calculated estimate is an illustration; the entered amount remains the plan's
+basis and recorded lender payoff quotes remain separate.
+
+`PATCH` on the same path accepts only `balance`, `balance_as_of`,
+`expected_balance`, `expected_balance_as_of`, `expected_source_digest`,
+`expected_version_id`, `expected_draft_revision`, and a UUID `idempotency_key`.
+The caller must send the expected values from its last GET. Amounts must be
+finite, nonnegative, at most 1,000,000,000, and have at most two decimal places.
+The date uses the server's New York day and bounds returned by GET.
+
+Only `super_admin` and `loan_exec` with access to that exact profile may use
+these routes. Paid, removed and duplicate rows are read-only. Document-only
+lines must first be adopted in the full debt schedule. Other working schedule
+changes and conflicting source currencies require full-schedule review.
+
+A save publishes a new immutable debt schedule version and its branded PDF,
+files it in the existing document room, records the correction, and refreshes
+the financial projections. It preserves other obligation fields, payoff quotes,
+and the coverage plan. Confirmed source currencies survive; an imported
+unconfirmed currency stays unconfirmed. A changed source, draft, balance or
+date returns 409 instead of overwriting it. Retrying the same request and UUID
+returns its existing receipt; reusing that UUID for different values returns
+409. The receipt includes version identity and the refreshed financial cockpit.
+
+## Coverage Plan closing payoff quotes (staff)
+
+`GET /api/v1/application-profiles/{profile_id}/debt-schedule/rows/{row_id}/payoff`
+returns the recorded payoff, separately usable payoff, quote dates/basis,
+optional source PDF, internal note, review state, eligible same-room PDFs and
+the same immutable-version/draft concurrency tokens used by balance editing.
+It does not create a workflow. Only exact-profile `super_admin`/`loan_exec`
+access is allowed, including the existing training-profile restrictions.
+
+`PATCH` accepts `payoff_amount` (finite, nonnegative cents up to 1,000,000,000,
+or null to clear), optional `quoted_on`, `good_through`, `source_file_id`, and
+an internal `note` of at most 1,000 characters. Send `expected_payoff_amount`,
+`expected_source_digest`, `expected_version_id`, `expected_draft_revision` and
+a UUID `idempotency_key` from the last GET. A null amount requires null dates
+and source. The optional quote date cannot be future; date bounds use the
+firm's New York day and known origination. Good-through is inclusive and may
+be future. An already expired quote can be recorded but is immediately
+review-required and unavailable for funding calculations and closing.
+
+Explicit Save records staff review, not lender verification. No attachment is
+required for a manual amount. An attached PDF must be an independent, usable,
+latest document in this file's current room. Generated reports and native
+financial forms are not payoff evidence. Replacement, deletion, reassignment
+or hash/version changes to selected evidence require a fresh review. A manual
+entry demotes the former selected payoff document; clearing never restores an
+older quote. Zero remains an explicit quote and does not mark the debt paid;
+the existing closing transition still rejects a selected zero payoff.
+
+A save publishes a new immutable debt schedule version/PDF and returns its
+identity plus current cockpit. It never changes entered balance/date,
+payments, estimates, loan terms or working Coverage Plan selections. Generic
+workspace draft/import/restore writes cannot create, remove or rewrite the
+server-owned payoff review; changed amounts remain unreviewed. Existing
+explicit document-selection actions retain their scoped validation workflow.
+Repeated identical UUID requests replay their receipt; stale or changed
+requests return 409. Financial illustrations show only quote amount, basis
+and dates; internal notes and actor audit remain private.

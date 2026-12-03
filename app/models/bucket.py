@@ -574,6 +574,7 @@ class BucketShare(TimestampMixin, Base):
     recipient_name: Mapped[str] = mapped_column(String(180), nullable=False)
     recipient_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
     passcode_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_delivery_only: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     can_preview: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     can_download: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     can_add_notes: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")

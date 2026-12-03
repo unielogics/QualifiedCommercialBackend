@@ -1082,6 +1082,14 @@ def stated_on(raw: dict[str, Any], stored: dict[str, Any] | None, saved_at: Any)
     schedule resaved to fix a name did not restate its balances); otherwise
     the day the version itself was saved.
     """
+    if stored and stored.get("balance_as_of"):
+        evidence = stored.get("evidence") or {}
+        dated = evidence.get("balance_dated") if isinstance(evidence, dict) else None
+        mine, theirs = _num(raw.get("balance")), _num(stored.get("balance"))
+        if (isinstance(dated, dict) and dated.get("source") == "desk"
+            and dated.get("on") == _iso_date(stored["balance_as_of"])
+            and mine is not None and theirs is not None and abs(mine - theirs) < 0.005):
+            return stored["balance_as_of"]
     if raw.get("balance_as_of"):
         return raw["balance_as_of"]
     if stored and stored.get("balance_as_of"):
@@ -1105,6 +1113,8 @@ def debt_rows(rows: list[dict[str, Any]], *, today: date | None = None) -> list[
     stated (`balance_as_of`) by the payments since. The stated balance is
     never replaced; the estimate rides beside it (services/debt_paydown.py).
     """
+    from app.services.financial_debt_actions import public_payoff_quote
+
     today = today or firm_today()
     out: list[dict[str, Any]] = []
     for row in rows:
@@ -1139,6 +1149,7 @@ def debt_rows(rows: list[dict[str, Any]], *, today: date | None = None) -> list[
                 "published_payoff_amount": _num(row.get("published_payoff_amount")),
                 "payoff_requires_review": bool(row.get("payoff_requires_review")),
                 "payoff_review_reason": row.get("payoff_review_reason"),
+                "payoff_quote": public_payoff_quote(row),
                 "origin": row.get("origin"),
                 "count_in_dscr": bool(row.get("count_in_dscr", True)),
                 "vendor_key": (str(row.get("vendor_key") or "").strip() or None),
@@ -1247,6 +1258,9 @@ def accepted_schedule_currency(accepted_schedule):
                 "currency_issue": "Reconcile conflicting debt-schedule currencies before comparing or assigning loan cash relief."}
     if stated:
         return {"currency": stated[0], "currency_basis": "explicit_accepted_schedule", "currency_issue": None}
+    if body.get("currency_confirmation") == "unconfirmed":
+        return {"currency": None, "currency_basis": "unconfirmed_accepted_schedule",
+                "currency_issue": "Confirm the accepted debt schedule's currency before assigning its cash relief."}
     if (accepted_schedule.get("source") == "form" and accepted_schedule.get("status") in {"published", "filed"}
             and body.get("schema_version") == sheet_layout.DEBT_SCHEMA_VERSION):
         return {"currency": "USD", "currency_basis": "first_party_qc_ds_v2_usd", "currency_issue": None}
@@ -2970,6 +2984,7 @@ def _debt_dicts(rows: list[DealerDebt]) -> list[dict[str, Any]]:
         "mca_modified",
         "mca_modification_note",
         "balance_as_of",
+        "evidence",  # explicit desk date corrections, never part of the public row projection
     )
     out = []
     for row in rows:

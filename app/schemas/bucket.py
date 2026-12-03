@@ -640,6 +640,7 @@ class BucketShareRead(ORMModel):
     token: str
     recipient_name: str
     recipient_email: str | None
+    file_delivery_only: bool = False
     can_preview: bool
     can_download: bool
     can_add_notes: bool
@@ -767,6 +768,7 @@ class BucketShareAccessRequest(BaseModel):
 
 class BucketShareInfoRead(BaseModel):
     bucket: BucketRead
+    file_delivery_only: bool = False
     recipient_name: str
     recipient_email: str | None
     can_download: bool

@@ -12,8 +12,11 @@ financial form content, not a signed-document certificate.
 
 from __future__ import annotations
 
+import base64
 import html
+import re
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 from app.services import debt_types
@@ -626,6 +629,25 @@ _SCHEDULE_STYLE = """
   .disclaimer { margin-top: 8px; font-size: 9px; color: #6b7280; border-top: 1px solid #d1d5db; padding-top: 6px; break-inside: avoid; page-break-inside: avoid; }
 """
 
+_DEBT_BRAND_STYLE = """
+  .debt-document { margin-top: 0; border: 0; }
+  .debt-document > thead { display: table-header-group; }
+  .debt-document > thead > tr.document-heading > td {
+    border: 0; padding: 0 0 12px; font-size: inherit; background: white; }
+  .debt-document > tbody > tr { break-inside: avoid; page-break-inside: avoid; }
+  .debt-brand { min-height: 42px; margin-bottom: 12px;
+    display: flex; align-items: center; gap: 12px; border-bottom: 1px solid #d1d5db; padding-bottom: 7px; }
+  .debt-brand img { height: 32px; width: auto; max-width: 180px; object-fit: contain; }
+  .debt-brand strong { color: #172b4d; font-size: 14px; letter-spacing: .03em; }
+  .closing-payoff { display: block; white-space: normal; font-size: 8px; line-height: 1.3; margin-top: 3px; color: #374151; }
+"""
+
+
+def _debt_brand_html() -> str:
+    path = Path(__file__).resolve().parents[1] / "assets" / "qc_logo.png"
+    logo = "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
+    return f'<header class="debt-brand"><img src="{logo}" alt="Qualified Commercial logo"><strong>Qualified Commercial</strong></header>'
+
 _SCHEDULE_COLUMNS = (
     "#",
     "Lender",
@@ -653,11 +675,12 @@ def _cell(value: Any) -> str:
     return html.escape(text) if text else "&mdash;"
 
 
-def _money_cell(value: Any) -> str:
+def _money_cell(value: Any, *, currency: str | None = "USD") -> str:
     if value in (None, ""):
         return "&mdash;"
     amount = finite_amount(value)
-    return f"${amount:,.2f}" if amount is not None else html.escape(str(value))
+    prefix = "$" if currency == "USD" else f"{html.escape(currency)} " if currency else ""
+    return f"{prefix}{amount:,.2f}" if amount is not None else html.escape(str(value))
 
 
 def _date_cell(value: Any) -> str:
@@ -700,31 +723,49 @@ def _row_note_html(row: dict[str, Any]) -> str:
     return f"<tr class='note'><td colspan='{len(_SCHEDULE_COLUMNS)}'>{' &middot; '.join(parts)}</td></tr>"
 
 
-def _schedule_row_html(row: dict[str, Any], number: int | None = None) -> str:
+def _schedule_row_html(row: dict[str, Any], number: int | None = None, *, currency: str | None = "USD") -> str:
     from app.services.debt_terms import normalize_terms
 
     row = normalize_terms(row)
     progress = loan_progress_fields(row)
     rate = row.get("rate")
     factor = row.get("factor_rate")
+    payoff = ""
+    quote = row.get("closing_payoff_review") or {}
+    quote = quote if isinstance(quote, dict) else {}
+    if row.get("payoff_amount") is not None:
+        label = "PDF-backed closing payoff" if quote.get("kind") == "pdf" else "Manual closing payoff" if quote.get("kind") == "manual" else "Recorded closing payoff"
+        if row.get("closing_payoff_review") is not None:
+            from app.services.financial_debt_actions import (
+                PAYOFF_REVIEW_KEY,
+                manual_payoff_review_reason,
+            )
+
+            if manual_payoff_review_reason({"payoff_amount": row["payoff_amount"], "evidence": {PAYOFF_REVIEW_KEY: row["closing_payoff_review"]}}):
+                label += " (needs review)"
+        dates = [f"As of {_date_cell(quote['quoted_on'])}"] if quote.get("quoted_on") else []
+        if quote.get("good_through"):
+            dates.append(f"Good through {_date_cell(quote['good_through'])}")
+        payoff = f'<small class="closing-payoff">{label}: {_money_cell(row["payoff_amount"], currency=currency)}'
+        payoff += ("<br>" + " · ".join(dates) if dates else "") + "</small>"
     cells = [
         # "Debt #1" on the owner's list, and the number the completeness
         # message names an obligation by.
         f"<td class='num'>{number if number is not None else '&mdash;'}</td>",
         f"<td>{_cell(row.get('lender'))}</td>",
         f"<td>{_cell(debt_types.debt_type_label(row.get('debt_type')))}</td>",
-        f"<td class='num'>{_money_cell(row.get('original_amount'))}</td>",
-        f"<td class='num'>{_money_cell(row.get('balance'))}</td>",
+        f"<td class='num'>{_money_cell(row.get('original_amount'), currency=currency)}</td>",
+        f"<td class='num'>{_money_cell(row.get('balance'), currency=currency)}{payoff}</td>",
         f"<td class='num'>{_cell(format_paid_down_pct(progress['paid_down_pct']))}</td>",
         f"<td class='num'>{(f'{float(rate):g}%' if rate not in (None, '') else '&mdash;')}</td>",
-        f"<td class='num'>{_money_cell(row.get('monthly_payment'))}{' <small>calculated</small>' if row.get('monthly_payment_source') == 'native_terms' else ''}</td>",
+        f"<td class='num'>{_money_cell(row.get('monthly_payment'), currency=currency)}{' <small>calculated</small>' if row.get('monthly_payment_source') == 'native_terms' else ''}</td>",
         f"<td>{_date_cell(progress['originated_on'])}</td>",
         f"<td>{_date_cell(row.get('maturity_on'))}</td>",
         f"<td>{_cell((row.get('secured') or '').title() or None)}</td>",
         f"<td>{_cell((row.get('payment_status') or '').title() or None)}</td>",
         f"<td>{_cell(row.get('collateral'))}</td>",
         f"<td class='num'>{(f'{float(factor):.3f}×' if factor is not None else '&mdash;')}</td>",
-        f"<td class='num'>{_money_cell(row.get('payment_amount'))}</td>",
+        f"<td class='num'>{_money_cell(row.get('payment_amount'), currency=currency)}</td>",
         f"<td>{_cell((row.get('payment_frequency') or '').title() or None)}</td>",
     ]
     return f"<tr>{''.join(cells)}</tr>" + _row_note_html(row)
@@ -738,6 +779,7 @@ def build_debt_schedule_html(
     debts: list[tuple[str, float, float]] | None = None,
     rows: list[dict[str, Any]] | None = None,
     no_debt: bool = False,
+    currency: str | None = "USD",
 ) -> str:
     """The schedule as a lender reads it, as HTML; `render_debt_schedule_pdf`
     prints it. Split out so the layout is testable where WeasyPrint is not
@@ -751,47 +793,54 @@ def build_debt_schedule_html(
     only holds funder, payback and payment; it renders the narrow table rather
     than eleven columns of em dashes.
     """
+    currency = str(currency).strip().upper() if currency is not None else None
+    if currency is not None and not re.fullmatch(r"[A-Z]{3}", currency):
+        currency = None
+    currency_note = f"Currency: {currency}." if currency else "Currency not confirmed; amounts are shown without a currency symbol."
     if rows is not None:
         header = "".join(f"<th>{column}</th>" for column in _SCHEDULE_COLUMNS)
-        body_rows = "".join(_schedule_row_html(row, number) for number, row in enumerate(rows, start=1))
+        body_rows = "".join(_schedule_row_html(row, number, currency=currency) for number, row in enumerate(rows, start=1))
         totals = (
             "<tr class='totals'>"
             "<td colspan='4'>Total</td>"
-            f"<td class='num'>{_statement_money(total_balance)}</td>"
+            f"<td class='num'>{_money_cell(total_balance, currency=currency)}</td>"
             "<td colspan='2'></td>"
-            f"<td class='num'>{_statement_money(total_monthly)}</td>"
+            f"<td class='num'>{_money_cell(total_monthly, currency=currency)}</td>"
             f"<td colspan='{len(_SCHEDULE_COLUMNS) - 8}'></td>"
             "</tr>"
         )
         count = len(rows)
         style = _SCHEDULE_STYLE
-        table = f"<table><tr>{header}</tr>{body_rows}{totals}</table>"
+        columns = len(_SCHEDULE_COLUMNS)
         summary = (
             f"{count} obligation{'' if count == 1 else 's'} &middot; "
-            f"{_statement_money(total_monthly)} a month &middot; {_statement_money(total_balance)} outstanding"
+            f"{_money_cell(total_monthly, currency=currency)} a month &middot; {_money_cell(total_balance, currency=currency)} outstanding"
         )
     else:
         style = _STYLE
-        narrow = "".join(
-            f"<tr><td>{html.escape(lender)}</td><td>${balance:,.2f}</td><td>${monthly:,.2f}</td></tr>"
+        columns = 3
+        header = "<th>Lender</th><th>Current balance</th><th>Monthly payment</th>"
+        body_rows = "".join(
+            f"<tr><td>{html.escape(lender)}</td><td>{_money_cell(balance, currency=currency)}</td><td>{_money_cell(monthly, currency=currency)}</td></tr>"
             for lender, balance, monthly in (debts or [])
         )
-        table = (
-            "<table><tr><th>Lender</th><th>Current balance</th><th>Monthly payment</th></tr>"
-            f"{narrow}"
-            f"<tr class='totals'><td>Total</td><td>{_statement_money(total_balance)}</td>"
-            f"<td>{_statement_money(total_monthly)}</td></tr></table>"
+        totals = (
+            f"<tr class='totals'><td>Total</td><td>{_money_cell(total_balance, currency=currency)}</td>"
+            f"<td>{_money_cell(total_monthly, currency=currency)}</td></tr>"
         )
         summary = ""
 
     body = f"""
     <html>
-      <head><style>{style}</style></head>
+      <head><meta charset="utf-8"><style>{style}{_DEBT_BRAND_STYLE}</style></head>
       <body>
+        <table class="debt-document"><thead><tr class="document-heading"><td colspan="{columns}">
+        {_debt_brand_html()}
         <h1>Business Debt Schedule</h1>
         <div class="muted">{html.escape(business_name)}{f" &middot; {summary}" if summary else ""}</div>
+        <div class="muted">{html.escape(currency_note)}</div>
         {'<p>The business declares that it has no outstanding business debt.</p>' if no_debt else ''}
-        {table}
+        </td></tr><tr>{header}</tr></thead><tbody>{body_rows}{totals}</tbody></table>
         <div class="disclaimer">
           {f'<span>{html.escape(PAID_DOWN_HINT)}</span><br>' if rows is not None else ''}
           {html.escape(FORM_DISCLAIMER)} Submitted electronically {datetime.now(UTC).isoformat()}.
@@ -810,6 +859,7 @@ def render_debt_schedule_pdf(
     debts: list[tuple[str, float, float]] | None = None,
     rows: list[dict[str, Any]] | None = None,
     no_debt: bool = False,
+    currency: str | None = "USD",
 ) -> bytes:
     """`build_debt_schedule_html`, printed."""
     from weasyprint import HTML
@@ -822,6 +872,7 @@ def render_debt_schedule_pdf(
             debts=debts,
             rows=rows,
             no_debt=no_debt,
+            currency=currency,
         )
     ).write_pdf()
     if pdf is None:

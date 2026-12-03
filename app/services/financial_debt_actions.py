@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -13,6 +14,155 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.financial_debt_evidence import FinancialDebtEvidence
+
+PAYOFF_REVIEW_KEY = "closing_payoff_review"
+_PAYOFF_TRANSITION_KEY = "approved_payoff_review_transition"
+
+
+@contextmanager
+def reviewed_payoff_transition(db, profile_id, row_id, review):
+    """Private server authorization; no field in a form body can grant it."""
+    previous = db.info.get(_PAYOFF_TRANSITION_KEY)
+    db.info[_PAYOFF_TRANSITION_KEY] = {"profile_id": str(profile_id), "row_id": str(row_id), "review": deepcopy(review)}
+    try:
+        yield
+    finally:
+        if previous is None:
+            db.info.pop(_PAYOFF_TRANSITION_KEY, None)
+        else:
+            db.info[_PAYOFF_TRANSITION_KEY] = previous
+
+
+def preserve_payoff_reviews(db, profile_id, body: dict, previous: dict) -> None:
+    """Generic draft/import/restore writes cannot author or erase staff review.
+
+    An owned draft retains an explicitly reviewed document selection until its
+    later publication. New imports can supply figures, never this authority.
+    """
+    prior = {str(row.get("id")): row for row in previous.get("debts", [])}
+    approval = getattr(db, "info", {}).get(_PAYOFF_TRANSITION_KEY) or {}
+    for row in body.get("debts", []):
+        original_evidence = row.get("evidence")
+        evidence = original_evidence if isinstance(original_evidence, dict) else {}
+        evidence = deepcopy(evidence)
+        supplied = evidence.get(PAYOFF_REVIEW_KEY)
+        if (approval.get("profile_id") == str(profile_id) and approval.get("row_id") == str(row.get("id"))
+            and supplied == approval.get("review")):
+            row["evidence"] = evidence
+            continue
+        known = prior.get(str(row.get("id")), {}).get("evidence") or {}
+        if isinstance(known, dict) and PAYOFF_REVIEW_KEY in known:
+            evidence[PAYOFF_REVIEW_KEY] = deepcopy(known[PAYOFF_REVIEW_KEY])
+        else:
+            evidence.pop(PAYOFF_REVIEW_KEY, None)
+            old_row = prior.get(str(row.get("id")), {})
+            old_source = next((str(item.get("file_id")) for item in old_row.get("evidence_links", [])
+                if item.get("role") == "payoff" and item.get("is_current")), None)
+            new_source = next((str(item.get("file_id")) for item in row.get("evidence_links", [])
+                if item.get("role") == "payoff" and item.get("is_current")), None)
+            try:
+                current_amount, old_amount = row.get("payoff_amount"), old_row.get("payoff_amount")
+                same_amount = current_amount is None and old_amount is None or current_amount is not None and old_amount is not None and Decimal(str(current_amount)) == Decimal(str(old_amount))
+            except Exception:  # noqa: BLE001
+                same_amount = False
+            if (not same_amount
+                or old_source is not None and old_source != new_source):
+                evidence[PAYOFF_REVIEW_KEY] = {"kind": "unreviewed", "amount": row.get("payoff_amount")}
+        if evidence or isinstance(original_evidence, dict):
+            row["evidence"] = evidence
+
+
+def independent_payoff_source(file) -> bool:
+    """An illustration or our own schedule cannot evidence its own quote."""
+    from app.services.provenance import is_internal_package_output
+
+    return bool(file is not None and not is_internal_package_output(file)
+        and getattr(file, "source_kind", None) not in {"generated", "drafted_form"}
+        and not str(getattr(file, "source_detail", None) or "").startswith("financial_version:"))
+
+
+def payoff_quote_metadata(row: dict) -> dict:
+    evidence = row.get("evidence")
+    review = evidence.get(PAYOFF_REVIEW_KEY) if isinstance(evidence, dict) else None
+    return review if isinstance(review, dict) else {}
+
+
+def public_payoff_quote(row: dict) -> dict:
+    review = payoff_quote_metadata(row)
+    return {key: review.get(key) for key in ("kind", "quoted_on", "good_through")}
+
+
+def manual_payoff_review_reason(row: dict, *, today: date | None = None, check_expiry: bool = True) -> str | None:
+    """Staff review is explicit, and is not lender verification or a payment."""
+    from app.services.local_time import firm_today
+
+    evidence = row.get("evidence")
+    if not isinstance(evidence, dict) or PAYOFF_REVIEW_KEY not in evidence:
+        return None
+    review = payoff_quote_metadata(row)
+    if not review or not isinstance(review.get("kind"), str) or review.get("kind") not in {"manual", "pdf", "cleared", "legacy_document"}:
+        return "The recorded payoff review is incomplete. Review and save the current quote."
+    current, reviewed = row.get("payoff_amount"), review.get("amount")
+    try:
+        same = current is None and reviewed is None or current is not None and reviewed is not None and Decimal(str(current)) == Decimal(str(reviewed))
+    except Exception:  # noqa: BLE001 - malformed historical review is unavailable
+        same = False
+    if not same:
+        return "The payoff amount changed after its staff review. Review and save the current quote."
+    if current is None:
+        return None
+    today = today or firm_today()
+    for key in ("quoted_on", "good_through"):
+        if review.get(key):
+            try:
+                day = date.fromisoformat(review[key])
+            except (TypeError, ValueError):
+                return "The recorded payoff quote date needs review."
+            if key == "quoted_on" and day > today:
+                return "The payoff quote is dated in the future and needs review."
+            if key == "good_through" and check_expiry and day < today:
+                return "The payoff quote's good-through date has passed. Review a current quote before using it."
+    return None
+
+
+async def manual_payoff_review_debt_ids(db, profile_id: UUID, *, check_expiry: bool = True) -> set[str]:
+    if not isinstance(db, AsyncSession):
+        return set()
+    from app.dealer_os.models import DealerDebt
+    from app.models.application_profile import ApplicationProfile
+    from app.models.bucket import BucketFile
+    from app.services.financial_version_selection import accepted_debt_schedule_snapshot
+
+    version = await accepted_debt_schedule_snapshot(db, profile_id)
+    if version is not None:
+        rows = version.body.get("debts") or []
+    else:
+        projected = (await db.execute(select(DealerDebt).where(DealerDebt.profile_id == profile_id))).scalars().all()
+        rows = [{"id": str(row.id), "payoff_amount": row.payoff_amount, "evidence": row.evidence} for row in projected]
+    flagged, sources = set(), {}
+    for row in rows:
+        if manual_payoff_review_reason(row, check_expiry=check_expiry):
+            flagged.add(str(row.get("id")))
+        review = payoff_quote_metadata(row)
+        if review.get("kind") == "pdf" and row.get("payoff_amount") is not None:
+            try:
+                sources[str(row["id"])] = (UUID(str(review["source_file_id"])), review)
+            except (KeyError, ValueError, TypeError):
+                flagged.add(str(row.get("id")))
+    if sources:
+        ids = {item[0] for item in sources.values()}
+        usable = await reviewed_payoff_source_ids(db, ids)
+        files = {file.id: file for file in (await db.execute(select(BucketFile).where(BucketFile.id.in_(ids))
+            .execution_options(populate_existing=True))).scalars()}
+        profile = await db.get(ApplicationProfile, profile_id)
+        for row_id, (file_id, review) in sources.items():
+            file = files.get(file_id)
+            if (file_id not in usable or file is None or not independent_payoff_source(file) or file.deleted_at is not None or profile is None
+                or file.bucket_id != profile.primary_bucket_id
+                or file.content_hash != review.get("source_hash") or file.s3_key != review.get("source_s3_key")
+                or file.s3_version_id != review.get("source_s3_version_id")):
+                flagged.add(row_id)
+    return flagged
 
 
 def active_debt(row: Any) -> bool:
@@ -171,7 +321,7 @@ async def superseded_payoff_debt_ids(db: AsyncSession, profile_id: UUID) -> set[
         FinancialDebtEvidence.role == "payoff", FinancialDebtEvidence.is_current.is_(True),
     ))).scalars().all())
     current = await reviewed_payoff_source_ids(db, {link.file_id for link in links})
-    return {str(link.debt_id) for link in links if link.file_id not in current}
+    return {str(link.debt_id) for link in links if link.file_id not in current} | await manual_payoff_review_debt_ids(db, profile_id)
 
 
 async def reviewed_payoff_source_ids(db: AsyncSession, file_ids: set[UUID]) -> set[UUID]:
@@ -216,6 +366,6 @@ def payoff_review_projection(rows: list[dict], superseded_ids: set[str]) -> list
             row["published_payoff_amount"] = row.get("payoff_amount")
             row["payoff_amount"] = None
             row["payoff_requires_review"] = True
-            row["payoff_review_reason"] = "A newer or unavailable payoff document must be reviewed and saved before this amount can be used."
+            row["payoff_review_reason"] = manual_payoff_review_reason(row) or "A newer or unavailable payoff document must be reviewed and saved before this amount can be used."
     return result
 
