@@ -42,7 +42,8 @@ def preserve_payoff_reviews(db, profile_id, body: dict, previous: dict) -> None:
     prior = {str(row.get("id")): row for row in previous.get("debts", [])}
     approval = getattr(db, "info", {}).get(_PAYOFF_TRANSITION_KEY) or {}
     for row in body.get("debts", []):
-        evidence = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+        original_evidence = row.get("evidence")
+        evidence = original_evidence if isinstance(original_evidence, dict) else {}
         evidence = deepcopy(evidence)
         supplied = evidence.get(PAYOFF_REVIEW_KEY)
         if (approval.get("profile_id") == str(profile_id) and approval.get("row_id") == str(row.get("id"))
@@ -67,7 +68,7 @@ def preserve_payoff_reviews(db, profile_id, body: dict, previous: dict) -> None:
             if (not same_amount
                 or old_source is not None and old_source != new_source):
                 evidence[PAYOFF_REVIEW_KEY] = {"kind": "unreviewed", "amount": row.get("payoff_amount")}
-        if evidence or "evidence" in row:
+        if evidence or isinstance(original_evidence, dict):
             row["evidence"] = evidence
 
 
