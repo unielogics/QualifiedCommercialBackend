@@ -201,7 +201,7 @@ async def listings(
 
 async def _listing_or_404(db: AsyncSession, ref: str) -> CpListing:
     listing = await L.load_listing(db, ref=ref.upper())
-    if listing is None or listing.status in {E.ListingStatus.DRAFT, E.ListingStatus.WITHDRAWN}:
+    if listing is None or listing.published_at is None or listing.status in {E.ListingStatus.DRAFT, E.ListingStatus.WITHDRAWN}:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Offering not found.")
     return listing
 
@@ -230,7 +230,7 @@ async def listing_detail(ref: str, ctx: ClearedMember, db: Db) -> S.ListingDetai
         title_status=listing.title_status, servicer_label=listing.servicer_label,
         documents=[S.DocumentOut(**L.document_out(d)) for d in L.ready_documents(listing)],
         my_subscriptions=[S.SubscriptionOut(**s) for s in mine],
-        can_subscribe=(not ctx.preview) and listing.status in E.SUBSCRIBABLE_STATUSES and L.remaining_amount(listing, committed) > 0 and (not ppm_access["managed"] or ppm_access["current"]),
+        can_subscribe=(not ctx.preview) and listing.status in E.SUBSCRIBABLE_STATUSES and not L.card(listing, committed)["funding_review_required"] and L.remaining_amount(listing, committed) > 0 and (not ppm_access["managed"] or ppm_access["current"]),
         financials=L.partner_financials(listing),
     )
 

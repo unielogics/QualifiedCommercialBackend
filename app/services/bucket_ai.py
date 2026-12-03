@@ -3043,6 +3043,12 @@ async def _reconcile_analysis_consumers(
             from app.capital_partners.services.refresh import after_saved_source
 
             await after_saved_source(db, profile_id, reason="saved_file_analysis")
+            from app.services.funding_opportunities import advisory_mark_dirty
+
+            await advisory_mark_dirty(
+                db, profile_id, reason="file_analysis_updated",
+                event_key=f"analysis:{analysis.id}:{analysis.content_hash[:16]}:{analysis.analysis_version}",
+            )
             try:
                 # Readiness is an advisory projection of the durable analysis,
                 # not part of making the provider result durable.  A policy or

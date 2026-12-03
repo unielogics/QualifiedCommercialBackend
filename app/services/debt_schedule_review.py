@@ -1017,4 +1017,7 @@ async def apply_review(
         row.evidence = evidence
 
     await db.flush()
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="debt_schedule_reviewed")
     return saved

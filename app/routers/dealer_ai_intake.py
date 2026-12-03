@@ -2051,6 +2051,7 @@ class DealerIntakeResponse(BaseModel):
 
 class DealerAILeadRow(BaseModel):
     id: UUID
+    funding_opportunity: dict[str, Any] | None = None
     mca_refinance_policy: dict[str, Any] | None = None
     variant: str
     requested_program_name: str | None = None

@@ -155,6 +155,7 @@ class UnifiedFileRow(BaseModel):
     forecast_earnings: float | None = None
     estimated_close_date: date | None = None
     approved_dscr: float | None = None
+    funding_opportunity: dict | None = None
     capital_readiness: dict | None = None
     capital_readiness_score: float | None = None
     capital_readiness_band: str | None = None

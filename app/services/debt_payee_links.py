@@ -104,4 +104,7 @@ async def link_payee(db, profile, row_id: UUID, vendor_key: str | None, *, actor
         "linked_by_user_id": str(actor.id) if getattr(actor, "id", None) else None,
     }}
     await db.flush()
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="debt_payee_link_updated")
     return await inventory(db, profile)

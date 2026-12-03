@@ -9,6 +9,8 @@ from fastapi import HTTPException
 from app.capital_partners import router_admin
 from app.capital_partners.services import ppm, prefill, sync
 from app.models.application_profile import ApplicationProfile
+from app.models.coverage_closing import CoverageClosing
+from app.models.payments import ActualFundingConfirmation
 from app.models.production_package import ProductionPackage
 from app.services import application_programs, deal_budget, financial_cockpit, use_of_funds
 from app.tests import test_capital_partners as capital_tests
@@ -33,7 +35,8 @@ def budget():
 
 @pytest.fixture
 def real_sources(monkeypatch):
-    monkeypatch.setattr(capital_tests, "MODELS", [*capital_tests.MODELS, ApplicationProfile, ProductionPackage])
+    monkeypatch.setattr(capital_tests, "MODELS", [*capital_tests.MODELS, ApplicationProfile, ProductionPackage,
+                                                CoverageClosing, ActualFundingConfirmation])
     monkeypatch.setattr(application_programs, "active_selections", AsyncMock(return_value=[]))
     monkeypatch.setattr(application_programs, "published_candidates", AsyncMock(return_value=[]))
     monkeypatch.setattr(use_of_funds, "source_funding_data", AsyncMock(return_value=(Decimal("250000.00"), "synthetic_request", None, False)))

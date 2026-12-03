@@ -317,6 +317,9 @@ class DocumentGrantOut(_Out):
 
 
 class ListingCard(BaseModel):
+    offering_type: Literal["initial_funding", "resale"] = "initial_funding"
+    servicing_facility_id: UUID | None = None
+    funding_review_required: bool = False
     id: UUID
     ref: str
     name: str

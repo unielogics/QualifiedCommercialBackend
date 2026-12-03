@@ -1134,6 +1134,11 @@ async def _decorate_pipeline_state(
 ) -> None:
     profile_map = await _profile_map_for_rows(rows, db)
     profile_ids = {profile.id for profile in profile_map.values()}
+    opportunities = {}
+    if user.role in INTERNAL_ROLES:
+        from app.services.funding_opportunities import bulk_summaries
+
+        opportunities = await bulk_summaries(db, list(profile_ids))
     readiness_by_profile: dict[UUID, ApplicationCapitalReadinessSnapshot] = {}
     if profile_ids:
         latest_versions = (
@@ -1201,6 +1206,7 @@ async def _decorate_pipeline_state(
     }
     for row in rows:
         profile = _profile_for_row(row, profile_map)
+        row.funding_opportunity = opportunities.get(profile.id) if profile else None
         readiness = readiness_by_profile.get(profile.id) if profile else None
         status_value = _pipeline_status_for_row(row, profile)
         can_view_economics = user.role in INTERNAL_ROLES

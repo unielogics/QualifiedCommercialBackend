@@ -130,6 +130,22 @@ async def job_marketplace_saved_refresh() -> None:
         log.info("Marketplace saved-source refresh: %s", result)
 
 
+async def job_funding_opportunity_drain() -> None:
+    from app.services.funding_opportunities import drain_pending
+
+    result = await drain_pending(limit=10)
+    if result["evaluated"] or result["failed"]:
+        log.info("Funding opportunity refresh: %s", result)
+
+
+async def job_funding_opportunity_recovery() -> None:
+    from app.services.funding_opportunities import run_recovery
+
+    result = await run_recovery(limit=100)
+    if result["queued"]:
+        log.info("Funding opportunity recovery: %s", result)
+
+
 def start_scheduler() -> None:
     """Idempotent — safe to call from FastAPI startup hooks (which fire
     on every uvicorn reload in dev). `replace_existing=True` collapses
@@ -715,6 +731,22 @@ def start_scheduler() -> None:
         max_instances=1,
     )
 
+    scheduler.add_job(
+        _wrap(job_funding_opportunity_drain), "interval", minutes=1,
+        id="funding_opportunity_drain", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(job_funding_opportunity_recovery), "cron", hour=9, minute=10,
+        id="funding_opportunity_recovery", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(job_funding_opportunity_recovery), "interval", minutes=5,
+        id="funding_opportunity_catchup", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(job_funding_opportunity_recovery), "date", run_date=datetime.now(timezone.utc) + timedelta(minutes=2),
+        id="funding_opportunity_first_reading", replace_existing=True,
+    )
     scheduler.start()
     log.info("scheduler started with %d jobs", len(scheduler.get_jobs()))
 

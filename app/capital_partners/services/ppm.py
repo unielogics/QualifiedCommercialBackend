@@ -29,7 +29,8 @@ from app.services.investor_report import safe_text
 from .. import enums as E
 from ..models import CpIssuerSettings, CpListing, CpListingDocument, CpListingEvent
 from ..schemas import PpmDraftIn, PpmGenerateIn, PpmReinstateIn, PpmReviewIn
-from . import membership_policy, ppm_presets, prefill, storage, sync
+from . import membership_policy, ppm_presets, storage, sync
+from .offering_source import is_resale, source_snapshot_for_listing
 
 POLICY_VERSION = "saved-ppm-v2"
 APPROVAL_AUDIT_STATEMENT = "Staff approved the current saved PPM against its bound offering facts."
@@ -141,21 +142,27 @@ async def saved_context(db: AsyncSession, listing: CpListing) -> dict[str, Any]:
     """Current persisted facts only; no generation, materialization or writes."""
     issuer = (await db.execute(select(CpIssuerSettings).where(CpIssuerSettings.key == "default"))).scalar_one_or_none()
     fields, profile_id, listing_snapshot = await _saved_listing_fields(db, listing)
+    source_listing = SimpleNamespace(**fields, profile_id=profile_id, source_snapshot=listing_snapshot)
+    resale = is_resale(source_listing)
     fresh = {}
+    profile = None
     if profile_id:
         profile = await db.get(ApplicationProfile, profile_id, populate_existing=True)
         if profile is None:
             raise _error("source_missing", "The file behind this listing was not found.", 404)
-        fresh = await prefill.readiness_snapshot(db, profile)
+        fresh = await source_snapshot_for_listing(db, source_listing, profile)
+    elif resale:
+        fresh = await source_snapshot_for_listing(db, source_listing, None)
     financials = fresh.get("financials") or {}
-    if profile_id:
+    if profile_id and not resale:
         from app.services import use_of_funds
         financials = {**financials, "use_of_funds": use_of_funds.ai_context(await use_of_funds.read_budget(db, profile))}
     terms = financials.get("proposed_terms") or {}
     budget = public_budget(financials.get("deal_budget")) if financials.get("deal_budget") else {}
     issuer_name = _text(getattr(issuer, "issuer_name", None)) or membership_policy.CONFIRMED_ISSUER_NAME
     member_policy = membership_policy.describe(issuer)
-    industry = _text(getattr(profile, "naics_label", None) or getattr(profile, "industry", None))[:180] if profile_id else ""
+    industry = (_text((listing_snapshot.get("profile") or {}).get("naics_label") or (listing_snapshot.get("profile") or {}).get("industry"))[:180]
+        if resale else _text(getattr(profile, "naics_label", None) or getattr(profile, "industry", None))[:180] if profile_id else "")
     bound = {"policy": POLICY_VERSION, "profile_id": profile_id, "listing": fields, "issuer_name": issuer_name,
         "industry": industry,
         "membership_policy": member_policy,
@@ -163,13 +170,13 @@ async def saved_context(db: AsyncSession, listing: CpListing) -> dict[str, Any]:
         "file": {key: value for key, value in (fresh.get("file_fingerprints") or {}).items() if key != "package"}}
     missing = []
     from .listings import publish_issues
-    saved_listing = SimpleNamespace(**fields, profile_id=profile_id, source_snapshot=listing_snapshot,
+    saved_listing = SimpleNamespace(**fields, profile_id=profile_id, source_snapshot=fresh if resale else listing_snapshot,
         documents=listing.documents, _ppm_access=getattr(listing, "_ppm_access", {}))
     for issue in publish_issues(saved_listing):
         if issue["code"].startswith("ppm_"):
             continue
         missing.append({"key": issue["code"], "label": issue["message"], "section": issue["section"], "required": True})
-    if fresh:
+    if fresh and not resale:
         previous = (listing_snapshot or {}).get("file_fingerprints") or {}
         if any(previous.get(key) != value for key, value in (fresh.get("file_fingerprints") or {}).items() if key != "package"):
             missing.append({"key": "listing_snapshot", "label": "Refresh the listing from the latest saved file before approving the PPM.", "section": "snapshot", "required": True})

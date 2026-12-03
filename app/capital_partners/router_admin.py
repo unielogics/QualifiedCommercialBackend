@@ -316,6 +316,9 @@ async def draft_listing(payload: S.ListingAIDraftIn, admin: CpAdmin, db: Db) -> 
         raise HTTPException(422, "Pass profile_id, loan_id or intake_id.")
     from .services import listing_draft
 
+    if payload.listing_id:
+        _require_profile_refresh_allowed(await _load_admin_listing(db, payload.listing_id))
+
     try:
         return S.ListingAIDraftOut(**await listing_draft.prepare(db, admin, payload))
     except LookupError as exc:
@@ -406,6 +409,34 @@ async def list_listings(admin: CpAdmin, db: Db, status_filter: str | None = Quer
     return [S.ListingCard(**L.card(r, committed.get(r.id, L.ZERO))) for r in rows]
 
 
+@router.post("/listings/reconcile-funding")
+async def reconcile_listing_funding(admin: CpAdmin, db: Db) -> dict[str, int]:
+    """Repair earlier offerings from authoritative funding records, without republishing."""
+    from .services.funding_lifecycle import funding_metadata, reconcile_listing
+
+    rows = (await db.scalars(select(CpListing).where(CpListing.status.in_({
+        E.ListingStatus.DRAFT, E.ListingStatus.OPEN, E.ListingStatus.CLOSING,
+        E.ListingStatus.FULLY_SUBSCRIBED,
+        E.ListingStatus.FUNDED,
+    })).order_by(CpListing.profile_id, CpListing.id))).all()
+    updated = 0
+    review_required = 0
+    for listing in rows:
+        updated += int(await reconcile_listing(db, listing, actor_user_id=admin.id))
+        review_required += int((funding_metadata(listing) or {}).get("state") == "review_required")
+    await db.flush()
+    return {"updated": updated, "review_required": review_required}
+
+
+def _require_profile_refresh_allowed(listing: CpListing) -> None:
+    from .services.offering_source import is_resale
+
+    if is_resale(listing):
+        raise HTTPException(409, "This resale uses the funded loan's recorded terms. Review its sale pricing and offering documents here; the current application proposal cannot replace them.")
+    if (listing.source_snapshot or {}).get("funding_lifecycle") or listing.status in {E.ListingStatus.FUNDED, E.ListingStatus.REPAID, E.ListingStatus.WORKOUT}:
+        raise HTTPException(409, "This original offering has recorded funding or requires funding review. Its historical financing cannot be replaced by the current application proposal.")
+
+
 _LISTING_FIELDS = [
     "source_kind", "loan_id", "profile_id", "vertical", "program_label", "name", "summary", "city", "state", "collateral_type",
     "lien_position", "note_rate_pct", "term_months", "ltv_pct", "ltv_kind", "loan_amount", "offered_amount", "minimum_investment",
@@ -416,7 +447,10 @@ _LISTING_FIELDS = [
 
 def _apply(listing: CpListing, payload: S.ListingIn) -> None:
     data = payload.model_dump(exclude_unset=True)
-    protected = {"refresh_job", "active_financials", "active_listing", "active_generated_document_ids"}
+    protected = {"refresh_job", "active_financials", "active_listing", "active_generated_document_ids",
+        "servicing_facility_id", "servicing_terms_ref", "funded_terms", "servicing_as_of",
+        "remaining_principal_cents", "remaining_scheduled_cents", "borrower_payment_frequency",
+        "investor_payment_frequency", "sale_review_required", "funding_lifecycle"}
     SYNC.preserve_active_financials(listing)
     internal = {key: deepcopy((listing.source_snapshot or {})[key]) for key in protected if key in (listing.source_snapshot or {})}
     for key in _LISTING_FIELDS:
@@ -434,7 +468,10 @@ def _apply(listing: CpListing, payload: S.ListingIn) -> None:
                     products[0]["primary"] = True
                 value = products
             if key == "source_snapshot":
-                value = {**{k: v for k, v in (value or {}).items() if k not in protected}, **internal}
+                if (listing.source_snapshot or {}).get("servicing_facility_id") or (listing.source_snapshot or {}).get("funding_lifecycle"):
+                    value = deepcopy(listing.source_snapshot)
+                else:
+                    value = {**{k: v for k, v in (value or {}).items() if k not in protected}, **internal}
             setattr(listing, key, value)
 
     if listing.profile_id is None:
@@ -456,6 +493,13 @@ def _apply(listing: CpListing, payload: S.ListingIn) -> None:
 
 async def _apply_file_financing(db: AsyncSession, listing: CpListing, *, prior: Any = None, payload: S.ListingIn | None = None) -> None:
     """Staff saves inherit the file's loan rather than creating another copy."""
+    from .services.offering_source import is_resale, source_snapshot_for_listing
+
+    if is_resale(listing):
+        await source_snapshot_for_listing(db, listing, None)
+        return
+    if (listing.source_snapshot or {}).get("funding_lifecycle"):
+        return
     if listing.profile_id is None:
         return
     from app.models.application_profile import ApplicationProfile
@@ -494,7 +538,7 @@ async def _guard_financing_change(db: AsyncSession, listing: CpListing, fresh: d
 
 
 async def _guard_committed_listing_edit(db: AsyncSession, listing: CpListing, payload: S.ListingIn) -> None:
-    protected = {"loan_id", "profile_id", "loan_amount", "offered_amount", "minimum_investment", "note_rate_pct", "term_months", "products",
+    protected = {"source_kind", "loan_id", "profile_id", "loan_amount", "offered_amount", "minimum_investment", "note_rate_pct", "term_months", "products",
         "collateral_type", "lien_position", "ltv_pct", "ltv_kind", "payment_frequency", "maturity_date", "personal_guarantee", "expected_funding_date", "maturity_date_mode"}
     values = payload.model_dump(exclude_unset=True)
     from app.services.loan_dates import listing_dates
@@ -507,14 +551,26 @@ async def _guard_committed_listing_edit(db: AsyncSession, listing: CpListing, pa
         if key in {"loan_amount", "offered_amount", "minimum_investment", "note_rate_pct", "term_months", "ltv_pct"}:
             return SYNC.economic_number(value)
         return SYNC.normalized_financing(value)
+    from .services.offering_source import is_resale
+
+    frozen = {"source_kind", "loan_id", "profile_id", "loan_amount", "note_rate_pct", "term_months", "products", "maturity_date"}
+    if listing.published_at is not None:
+        frozen |= {"collateral_type", "lien_position", "ltv_pct", "ltv_kind", "personal_guarantee", "guarantee_text"}
+    if is_resale(listing) and any(comparable(key, getattr(listing, key, None)) != comparable(key, values[key]) for key in frozen & values.keys()):
+        raise HTTPException(409, "The funded loan's contractual terms and linked file are fixed. Review the resale participation amount and minimum investment separately.")
     if not any(comparable(key, existing_dates.get(key) if key in {"expected_funding_date", "maturity_date_mode"} else getattr(listing, key, None)) != comparable(key, values[key]) for key in protected & values.keys()):
         return
     committed = (await L.committed_amounts(db, [listing.id])).get(listing.id, Decimal(0))
-    if listing.status in {E.ListingStatus.FUNDED, E.ListingStatus.REPAID, E.ListingStatus.WORKOUT} or committed > 0:
+    if (listing.source_snapshot or {}).get("funding_lifecycle") or listing.status in {E.ListingStatus.FUNDED, E.ListingStatus.REPAID, E.ListingStatus.WORKOUT} or committed > 0:
         raise HTTPException(status.HTTP_409_CONFLICT, "This offering has committed or funded capital. Its financing, participation amount and linked file cannot be edited without reviewing those commitments.")
 
 
 async def _require_current_file_snapshot(db: AsyncSession, listing: CpListing) -> None:
+    from .services.offering_source import is_resale, source_snapshot_for_listing
+
+    if is_resale(listing):
+        await source_snapshot_for_listing(db, listing, None)
+        return
     if listing.profile_id is None:
         return
     from app.models.application_profile import ApplicationProfile
@@ -564,6 +620,9 @@ async def get_listing(listing_id: uuid.UUID, admin: CpAdmin, db: Db) -> S.Listin
 @router.patch("/listings/{listing_id}", response_model=S.ListingAdminOut)
 async def patch_listing(listing_id: uuid.UUID, payload: S.ListingIn, admin: CpAdmin, db: Db) -> S.ListingAdminOut:
     listing = await _load_admin_listing(db, listing_id)
+    from .services.funding_lifecycle import reconcile_listing
+
+    await reconcile_listing(db, listing, actor_user_id=admin.id)
     if listing.status in {E.ListingStatus.REPAID, E.ListingStatus.WITHDRAWN}:
         raise HTTPException(status.HTTP_409_CONFLICT, detail={"code": "closed", "message": "A repaid or withdrawn listing is read-only."})
     await _guard_committed_listing_edit(db, listing, payload)
@@ -583,6 +642,13 @@ async def publish_listing(listing_id: uuid.UUID, payload: S.PublishIn, admin: Cp
     if not payload.confirmed:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Confirm the publish.")
     listing = await _load_admin_listing(db, listing_id)
+    from .services.funding_lifecycle import reconcile_listing, review_required
+
+    await reconcile_listing(db, listing)
+    if listing.status not in {E.ListingStatus.DRAFT, E.ListingStatus.OPEN}:
+        raise _rule(L.RuleError("not_draft", "Only a draft or open offer can publish a reviewed update."))
+    if review_required(listing):
+        raise _rule(L.RuleError("funding_review_required", "Review the recorded funding linkage before publishing this original offering."))
     await _require_current_file_snapshot(db, listing)
     try:
         await L.publish(db, listing, actor_user_id=admin.id, reason=payload.reason,
@@ -602,6 +668,10 @@ async def refresh_listing_snapshot(listing_id: uuid.UUID, admin: CpAdmin, db: Db
     figures and the desk's plan (what changes, the coverage before and after),
     so what members see follows what the desk decided on the file."""
     listing = await _load_admin_listing(db, listing_id)
+    from .services.funding_lifecycle import reconcile_listing
+
+    await reconcile_listing(db, listing, actor_user_id=admin.id)
+    _require_profile_refresh_allowed(listing)
     if listing.profile_id is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "This listing was not cut from a file, so there is nothing to re-read.")
     from app.models.application_profile import ApplicationProfile
@@ -662,6 +732,10 @@ async def publish_listing_package(listing_id: uuid.UUID, admin: CpAdmin, db: Db)
     stamped with what was pushed so unpublished changes can be named later.
     Members see the documents once the listing itself is published."""
     listing = await _load_admin_listing(db, listing_id)
+    from .services.funding_lifecycle import reconcile_listing
+
+    await reconcile_listing(db, listing, actor_user_id=admin.id)
+    _require_profile_refresh_allowed(listing)
     # Serialize retries/concurrent package updates and reload the attachment
     # receipt and rows after acquiring the lock, before choosing versions.
     await db.refresh(listing, attribute_names=["source_snapshot", "documents", "status"], with_for_update=True)

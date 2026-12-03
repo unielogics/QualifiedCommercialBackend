@@ -2818,6 +2818,9 @@ async def put_bank_accounts(
     if unknown:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, f"Unknown account: {', '.join(unknown)}")
     profile.counted_bank_accounts = list(dict.fromkeys(payload.counted))
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="counted_bank_accounts_updated")
     await profiles.log_profile_action(
         db,
         profile,
@@ -2934,6 +2937,9 @@ async def patch_debt_schedule_row(
     changed = financial_statements.apply_debt_row_patch(row, changes)
     if changed:
         await db.flush()
+        from app.services.funding_opportunities import advisory_mark_dirty
+
+        await advisory_mark_dirty(db, profile.id, reason="debt_schedule_row_updated")
         await profiles.log_profile_action(
             db, profile, user, "financial_form.debt_schedule_row_edited",
             f"Edited {row.lender} on the business debt schedule ({', '.join(changed)})",
@@ -2981,6 +2987,9 @@ async def set_debt_balance_dates(
         )
         # The desk's list of paydowns reads a weekly reading; this file's is taken again now.
         await debt_outlook.refresh_profile(db, profile.id, actor=user)
+        from app.services.funding_opportunities import advisory_mark_dirty
+
+        await advisory_mark_dirty(db, profile.id, reason="debt_balance_date_updated")
         await db.commit()
     return FinancialCockpitRead(**await financial_cockpit.load_cockpit(db, profile))
 
@@ -3036,6 +3045,9 @@ async def void_debt_schedule(
         target_type="financial_form",
         target_id=profile.id,
     )
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="debt_schedule_voided")
     await db.commit()
     return FinancialCockpitRead(**await financial_cockpit.load_cockpit(db, profile))
 
@@ -3072,6 +3084,9 @@ async def restore_debt_schedule(
         target_type="financial_form",
         target_id=profile.id,
     )
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="debt_schedule_restored")
     await db.commit()
     return FinancialCockpitRead(**await financial_cockpit.load_cockpit(db, profile))
 

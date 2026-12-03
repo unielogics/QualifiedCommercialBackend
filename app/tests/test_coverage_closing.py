@@ -109,6 +109,7 @@ def file(monkeypatch):
         db.refresh = AsyncMock()
         monkeypatch.setattr(closing.profiles, "log_profile_action", AsyncMock())
         monkeypatch.setattr("app.services.servicing_funding.record_funding_at_close", AsyncMock())
+        monkeypatch.setattr("app.capital_partners.services.funding_lifecycle.sync_funding", AsyncMock())
         monkeypatch.setattr(
             "app.routers.application_profiles.apply_underwriting_changes", AsyncMock()
         )

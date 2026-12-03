@@ -103,11 +103,23 @@ def days_left(listing: CpListing, now: datetime | None = None) -> int | None:
 
 
 def card(listing: CpListing, committed: Decimal, *, now: datetime | None = None) -> dict[str, Any]:
+    from .funding_lifecycle import funding_metadata, offering_type
+
+    funding = funding_metadata(listing) or {}
+    snapshot = listing.source_snapshot or {}
+    raw_facility_id = snapshot.get("servicing_facility_id") or funding.get("facility_id")
+    try:
+        facility_id = uuid.UUID(str(raw_facility_id)) if raw_facility_id else None
+    except (TypeError, ValueError, AttributeError):
+        facility_id = None
     offered = _d(listing.offered_amount)
     remaining = remaining_amount(listing, committed)
     pct = int(round(100 * float(committed) / float(offered))) if offered > 0 else 0
     place = ", ".join(p for p in (listing.city, listing.state) if p) or None
     return {
+        "offering_type": offering_type(listing),
+        "servicing_facility_id": facility_id,
+        "funding_review_required": funding.get("state") == "review_required",
         "id": listing.id,
         "ref": listing.ref,
         "name": listing.name,
@@ -591,11 +603,13 @@ async def market(db: AsyncSession, f: MarketFilters) -> dict[str, Any]:
     rows = (
         await db.execute(
             select(CpListing)
-            .where(CpListing.status.in_(sorted(E.MARKET_STATUSES)))
+            .where(CpListing.status.in_(sorted(E.MARKET_STATUSES)), CpListing.published_at.is_not(None))
             .order_by(CpListing.published_at.desc().nullslast())
         )
     ).scalars().all()
-    rows = [member_view(row) for row in rows]
+    from .funding_lifecycle import funding_metadata
+
+    rows = [member_view(row) for row in rows if (funding_metadata(row) or {}).get("state") != "review_required"]
     committed = await committed_amounts(db, [r.id for r in rows])
     base = [r for r in rows if f.vertical == "all" or r.vertical == f.vertical]
     now = now_utc()
@@ -670,7 +684,7 @@ async def sold(db: AsyncSession) -> dict[str, Any]:
     rows = (
         await db.execute(
             select(CpListing)
-            .where(CpListing.status.in_(sorted(E.SOLD_STATUSES)))
+            .where(CpListing.status.in_(sorted(E.SOLD_STATUSES)), CpListing.published_at.is_not(None))
             .order_by(CpListing.funded_at.desc().nullslast(), CpListing.published_at.desc().nullslast())
         )
     ).scalars().all()
@@ -728,6 +742,10 @@ async def create_subscription(
     ip_address: str | None,
     user_agent: str | None,
 ) -> CpSubscription:
+    from .funding_lifecycle import guard_initial_funding
+
+    # Funding and reservations serialize in profile -> listing order.
+    await guard_initial_funding(db, listing)
     if listing.status not in E.SUBSCRIBABLE_STATUSES:
         raise RuleError("not_open", "This offering is not open to subscribe.")
     from .ppm import require_current_review
@@ -796,6 +814,11 @@ def _check_sub(action: str, sub: CpSubscription) -> None:
 
 
 async def send_documents(db: AsyncSession, sub: CpSubscription, *, actor_user_id: uuid.UUID, notes: str | None) -> None:
+    from .funding_lifecycle import guard_initial_funding
+
+    listing = await db.get(CpListing, sub.listing_id)
+    if listing is not None:
+        await guard_initial_funding(db, listing)
     _check_sub("send_documents", sub)
     sub.status = E.SubscriptionStatus.DOCUMENTS_SENT
     sub.documents_sent_at = now_utc()
@@ -808,6 +831,9 @@ async def send_documents(db: AsyncSession, sub: CpSubscription, *, actor_user_id
 async def mark_signed(
     db: AsyncSession, sub: CpSubscription, listing: CpListing, member: CpMember, *, actor_user_id: uuid.UUID, signed_at: datetime | None, notes: str | None
 ) -> list:
+    from .funding_lifecycle import guard_initial_funding
+
+    await guard_initial_funding(db, listing)
     _check_sub("mark_signed", sub)
     when = signed_at or now_utc()
     sub.status = E.SubscriptionStatus.SIGNED
@@ -877,6 +903,11 @@ async def cancel_subscription(db: AsyncSession, sub: CpSubscription, listing: Cp
 
 async def publish(db: AsyncSession, listing: CpListing, *, actor_user_id: uuid.UUID, reason: str,
                   expected_ppm_document_id: uuid.UUID | None = None, expected_ppm_source_fingerprint: str | None = None) -> None:
+    from .funding_lifecycle import reconcile_listing, review_required
+
+    await reconcile_listing(db, listing)
+    if review_required(listing):
+        raise RuleError("funding_review_required", "Review the recorded funding linkage before publishing this original offering.")
     from .ppm import _lock, bind_access_state, record_publication, saved_context
     await _lock(db, listing)
     if listing.status not in {E.ListingStatus.DRAFT, E.ListingStatus.OPEN}:
@@ -927,10 +958,27 @@ _LISTING_TRANSITIONS: dict[str, set[str]] = {
 async def transition(
     db: AsyncSession, listing: CpListing, *, to: str, actor_user_id: uuid.UUID, reason: str | None, outcome: str | None, effective_at: datetime | None
 ) -> None:
+    if to == E.ListingStatus.FUNDED:
+        from .funding_lifecycle import reconcile_listing
+
+        await reconcile_listing(db, listing)
+    if to in {E.ListingStatus.OPEN, E.ListingStatus.CLOSING, E.ListingStatus.FULLY_SUBSCRIBED}:
+        from .funding_lifecycle import guard_initial_funding
+
+        await guard_initial_funding(db, listing)
     allowed = _LISTING_TRANSITIONS.get(listing.status, set())
     if to not in allowed:
         raise RuleError("bad_transition", f"A listing that is {listing.status} cannot move to {to}.")
     when = effective_at or now_utc()
+    from .funding_lifecycle import funding_metadata, review_required
+
+    if to == E.ListingStatus.FUNDED and review_required(listing):
+        if not reason or len(reason.strip()) < 3:
+            raise RuleError("funding_review_required", "Record a reason confirming which financing funded before marking this original offer funded.")
+        listing.source_snapshot = {**(listing.source_snapshot or {}), "funding_lifecycle": {
+            **(funding_metadata(listing) or {}), "state": "funded", "review_required": False,
+            "reviewed_by_user_id": str(actor_user_id), "reviewed_at": when.isoformat(), "review_reason": reason.strip(),
+        }}
     listing.status = to
     if to == E.ListingStatus.FUNDED:
         listing.funded_at = listing.funded_at or when

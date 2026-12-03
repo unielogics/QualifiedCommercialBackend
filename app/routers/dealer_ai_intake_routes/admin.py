@@ -101,6 +101,9 @@ async def list_dealer_ai_leads(
     probability_status: str | None = None,
     variant_filter: str | None = None,
     archived_filter: Literal["active", "funded", "archived", "all"] = "active",
+    opportunity_filter: Literal[
+        "all", "opportunity", "improving", "needs_review", "pending", "unavailable", "watch"
+    ] = "all",
     partner_user_id: UUID | None = None,
     limit: int = 50,
     offset: int = 0,
@@ -161,9 +164,20 @@ async def list_dealer_ai_leads(
             row for row in rows
             if str(core._lead_result(row[0]).get("probability_status") or "") == probability_status
         ]
+    from app.services.funding_opportunity_projection import matches_filter, summaries_for_intakes
+
+    opportunities = {}
+    if opportunity_filter != "all":
+        opportunities = await summaries_for_intakes(db, [row[0].id for row in rows])
+        rows = [
+            row for row in rows
+            if matches_filter(opportunities.get(row[0].id), opportunity_filter)
+        ]
     total = len(rows)
     page_rows = rows[offset:offset + limit]
     page = [row for row, _ in page_rows]
+    if opportunity_filter == "all":
+        opportunities = await summaries_for_intakes(db, [row.id for row in page])
     underwriting_by_intake = await core._underwriting_statuses_by_intake(
         db, [row.id for row in page]
     )
@@ -203,6 +217,7 @@ async def list_dealer_ai_leads(
     )
     channel_unread = await core._channel_unread_by_intake(db, user=user, intakes=page)
     for item in items:
+        item.funding_opportunity = opportunities.get(item.id)
         item.unseen_activity_count = counts.get(item.bucket_id, 0)
         item.channel_unread_count = channel_unread.get(item.id, 0)
     return core.DealerAILeadListResponse(

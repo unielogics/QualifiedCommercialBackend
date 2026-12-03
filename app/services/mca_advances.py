@@ -255,4 +255,7 @@ async def save_advances(
         if str(row.id) not in claimed and row.origin == origin:
             await db.delete(row)
     await db.flush()
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="advances_saved")
     return await advance_rows(db, profile)

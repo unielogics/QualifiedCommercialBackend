@@ -132,6 +132,9 @@ async def save(
     else:
         statement.status = "draft"
     await db.flush()
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="financial_statement_saved")
     return statement
 
 

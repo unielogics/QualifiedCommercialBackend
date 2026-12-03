@@ -502,6 +502,7 @@ async def schedule(db, profile, user, payload):
 
 
 async def close(db, profile, user, payload):
+    from app.capital_partners.services.funding_lifecycle import sync_funding
     from app.routers.application_profiles import apply_underwriting_changes
     from app.services.closing_debts import post_closing_debts
     from app.services.loan_servicing_payments import initialize_servicing_schedule
@@ -515,6 +516,7 @@ async def close(db, profile, user, payload):
         and facility.closing_reference == payload.reference
         and creditor == facility.creditor_name
     ):
+        await sync_funding(db, profile.id, facility=facility, actor_user_id=user.id)
         return state
     require_state(state, payload.expected_revision, {"scheduled"})
     if state["funding_blockers"]:
@@ -555,6 +557,7 @@ async def close(db, profile, user, payload):
     from app.services.servicing_funding import record_funding_at_close
 
     await record_funding_at_close(db, profile, facility, user)
+    await sync_funding(db, profile.id, facility=facility, actor_user_id=user.id)
     await initialize_servicing_schedule(db, facility)
     facility.debt_id = await post_closing_debts(db, profile=profile, facility=facility, user=user)
     await apply_underwriting_changes(
