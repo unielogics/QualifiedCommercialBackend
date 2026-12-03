@@ -2947,19 +2947,25 @@ async def advisory_recompute_profiles(
     """
 
     for profile in {row.id: row for row in profiles}.values():
+        from app.services.funding_opportunities import advisory_mark_dirty
+
+        profile_id = profile.id
+        await advisory_mark_dirty(
+            db, profile_id, reason="file_evidence_updated", event_key=event_key
+        )
         try:
             async with db.begin_nested():
                 await recompute(
                     db,
                     profile,
-                    idempotency_key=f"evidence-lifecycle:{event_key}:{profile.id}",
+                    idempotency_key=f"evidence-lifecycle:{event_key}:{profile_id}",
                     expected_snapshot_version=None,
                 )
         except Exception:  # noqa: BLE001
             log.exception(
                 "capital readiness lifecycle projection failed event=%s profile=%s",
                 event_key,
-                profile.id,
+                profile_id,
             )
 
 
@@ -3981,6 +3987,11 @@ async def recompute(
         )
     if current_periods:
         await db.flush()
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(
+        db, profile.id, reason="readiness_snapshot_updated", event_key=f"readiness:{row.id}"
+    )
     return row
 
 

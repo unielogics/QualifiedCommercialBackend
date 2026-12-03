@@ -1089,6 +1089,9 @@ async def save_debt_rows(
         if str(row.id) not in claimed and row.origin == origin:
             row.status = "dismissed"
     await db.flush()
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    await advisory_mark_dirty(db, profile.id, reason="debt_schedule_saved")
 
 
 async def debt_body_for_profile(

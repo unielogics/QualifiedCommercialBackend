@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from app.capital_partners import enums as E
 from app.capital_partners import router_admin as routes
 from app.capital_partners.models import CpListingDocument
-from app.capital_partners.services import sync
+from app.capital_partners.services import funding_lifecycle, sync
 from app.models.application_profile import ApplicationProfile
 from app.models.financial_form_version import FinancialFormDraft
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
@@ -59,7 +59,15 @@ def fixture(*, presentation=True):
     return listing, profile, intake, artifacts, PackageDB(profile, intake)
 
 
+@pytest.fixture
+def unfunded_listing(monkeypatch):
+    # These micro-DB cases isolate package copying and source freshness.
+    # Real funding guards are covered with ORM rows in the lifecycle suites.
+    monkeypatch.setattr(funding_lifecycle, "reconcile_listing", AsyncMock(return_value=False))
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unfunded_listing")
 @pytest.mark.parametrize("presentation", [True, False])
 async def test_marketplace_push_versions_the_complete_generation_and_preserves_other_documents(presentation):
     listing, profile, intake, artifacts, db = fixture(presentation=presentation)
@@ -100,6 +108,7 @@ async def test_marketplace_push_versions_the_complete_generation_and_preserves_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unfunded_listing")
 @pytest.mark.parametrize("fault", ["missing", "generation", "fingerprint", "superseded"])
 async def test_mismatched_presentation_is_rejected_before_any_listing_copy(fault):
     listing, _profile, _intake, artifacts, db = fixture()
@@ -124,6 +133,7 @@ async def test_mismatched_presentation_is_rejected_before_any_listing_copy(fault
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("unfunded_listing")
 async def test_source_freshness_rejection_is_not_bypassed_by_presentation_push():
     listing, _profile, _intake, _artifacts, db = fixture()
     with patch.object(routes, "_load_admin_listing", AsyncMock(return_value=listing)), \

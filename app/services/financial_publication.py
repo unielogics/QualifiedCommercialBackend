@@ -158,6 +158,12 @@ async def current_version_context(db: AsyncSession, *, profile_id: UUID | None =
 
 
 async def invalidate_financial_review_caches(db: AsyncSession, profile: ApplicationProfile, version: FinancialFormVersion | None = None, *, correction_revision: int | None = None) -> None:
+    from app.services.funding_opportunities import advisory_mark_dirty
+
+    # Keep this in the authoritative source transaction. A later advisory
+    # refresh may roll back its own savepoint and must not restore old green.
+    event_key = f"financial-version:{version.id}" if version is not None else f"financial-correction:{profile.id}:{correction_revision}"
+    await advisory_mark_dirty(db, profile.id, reason="financial_authority_updated", event_key=event_key)
     if profile.primary_bucket_id is None:
         return
     from app.services.financial_calculation_policy import CALCULATION_POLICY_VERSION

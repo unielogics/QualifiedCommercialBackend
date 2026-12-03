@@ -53,7 +53,7 @@ async def test_completed_and_fallback_review_queries_both_reject_stale_results()
 @pytest.mark.asyncio
 async def test_publication_invalidates_the_intake_fallback_and_loaded_review():
     bucket_id, version_id = uuid4(), uuid4()
-    profile = SimpleNamespace(primary_bucket_id=bucket_id)
+    profile = SimpleNamespace(id=uuid4(), primary_bucket_id=bucket_id)
     review = BucketAIReview(id=uuid4(), bucket_id=bucket_id, context_snapshot={"review_type": "main_street_v1"})
     intake = SimpleNamespace(latest_review_id=review.id, latest_review=review, result_snapshot={"key_metrics": {"dscr": 8}}, intake_state={"existing": "kept"})
     db = SimpleNamespace(execute=AsyncMock(side_effect=[Result(), Result([intake])]), flush=AsyncMock(), identity_map={review.id: review})

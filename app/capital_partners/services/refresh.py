@@ -23,6 +23,7 @@ from app.models.application_profile import ApplicationProfile
 from .. import enums as E
 from ..models import CpListing
 from . import listings, ppm, prefill, sync
+from .offering_source import file_refresh_blocker, require_file_refresh_allowed
 
 log = logging.getLogger(__name__)
 KEY = "refresh_job"
@@ -63,6 +64,9 @@ def state(listing):
 
 async def read_state(db, listing):
     result = state(listing)
+    blocker = file_refresh_blocker(listing)
+    if blocker:
+        return {**result, "status": "blocked", "error_code": blocker["code"], "message": blocker["message"]}
     if result["status"] != "succeeded":
         return result
     current = await ppm.read_state(db, listing)
@@ -92,6 +96,7 @@ def _lock_busy(exc):
 
 
 def _enqueue(listing, *, actor_id=None, source_fingerprint=None, immediate=False, reason="saved_file"):
+    require_file_refresh_allowed(listing)
     now = _now()
     old = _job(listing)
     if source_fingerprint and old.get("source_fingerprint") == source_fingerprint and old.get("status") in {"queued", "running", "succeeded"}:
@@ -110,9 +115,10 @@ async def queue_profile(db, profile_id, *, actor_id=None, reason="saved_file"):
     """Called in a real saved-source transaction; no browser or GET needed."""
     rows = (await db.execute(select(CpListing).where(CpListing.profile_id == profile_id,
         CpListing.status.in_(LIVE)).with_for_update(skip_locked=True))).scalars().all()
-    for listing in rows:
+    queued = [listing for listing in rows if file_refresh_blocker(listing) is None]
+    for listing in queued:
         _enqueue(listing, actor_id=actor_id, reason=reason)
-    return len(rows)
+    return len(queued)
 
 
 async def after_saved_source(db, profile_id, *, actor_id=None, reason="saved_file"):
@@ -155,6 +161,7 @@ async def _source(db, profile):
 
 
 async def request(db, listing, *, actor_id=None, idempotency_key=None):
+    require_file_refresh_allowed(listing)
     if not listing.profile_id:
         raise HTTPException(422, {"code": "refresh_source_missing", "message": "This listing has no linked saved file to refresh."})
     if listing.status not in LIVE:
@@ -194,7 +201,18 @@ async def request(db, listing, *, actor_id=None, idempotency_key=None):
 
 async def _claim(db, listing_id):
     listing = await _load(db, listing_id, lock=True)
-    if listing is None or listing.status not in LIVE:
+    if listing is None:
+        return None
+    blocker = file_refresh_blocker(listing)
+    if blocker:
+        job = _job(listing)
+        if job.get("status") in {"queued", "running"}:
+            job.update(status="blocked", error_code=blocker["code"], message=blocker["message"],
+                lease_until=None, completed_at=_now().isoformat())
+            _put(listing, job)
+            await db.commit()
+        return None
+    if listing.status not in LIVE:
         return None
     job = _job(listing)
     now = _now()
@@ -262,6 +280,7 @@ async def run_one(session_factory, listing_id):
                 raise HTTPException(409, {"code": "refresh_superseded"})
             if listing.status not in LIVE:
                 raise HTTPException(409, {"code": "refresh_closed"})
+            require_file_refresh_allowed(listing)
             latest, latest_fresh = await _source(db, profile)
             if latest != source:
                 raise HTTPException(409, {"code": "refresh_source_changed"})
@@ -333,6 +352,8 @@ async def recover_sources(session_factory, *, limit=3):
         async with session_factory() as db:
             try:
                 listing = await _load(db, listing_id)
+                if file_refresh_blocker(listing):
+                    continue
                 job = _job(listing)
                 if job.get("status") in {"queued", "running"}:
                     continue

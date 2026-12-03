@@ -171,6 +171,8 @@ def canonical_financing_fields(financials: dict[str, Any], existing: dict[str, A
 
 
 def apply_canonical_financing(listing: CpListing, fresh: dict[str, Any]) -> None:
+    from .offering_source import require_file_refresh_allowed
+    require_file_refresh_allowed(listing)
     existing = {key: getattr(listing, key, None) for key in ("products", "loan_amount", "offered_amount", "minimum_investment", "maturity_date")}
     for key, value in canonical_financing_fields(fresh.get("financials") or {}, existing, is_new=getattr(listing, "id", None) is None).items():
         setattr(listing, key, value)
@@ -426,6 +428,21 @@ async def _operating_projection(db, profile, cockpit):
 
 
 async def sync_for_listing(db: AsyncSession, listing: CpListing) -> dict[str, Any] | None:
+    from .offering_source import RESALE_REVIEW_MESSAGE, is_resale, source_snapshot_for_listing
+
+    if is_resale(listing):
+        source = await source_snapshot_for_listing(db, listing, None)
+        snapshot = listing.source_snapshot or {}
+        published = bool(listing.published_at)
+        pending = published and publication_changed(listing)
+        return {"published": published, "published_at": listing.published_at,
+            "published_by": str(listing.published_by_id) if listing.published_by_id else None,
+            "up_to_date": published and isinstance(snapshot.get("active_listing"), dict) and not pending,
+            "changed": [{"key": "offering", "label": "Resale offering review"}] if pending else [],
+            "listing_status": listing.status, "package": (snapshot.get("published") or {}).get("package"),
+            "source_basis": "funded_loan", "profile_refresh_allowed": False,
+            "source": {"facility_id": source["servicing_facility_id"], "terms_ref": source["servicing_terms_ref"]},
+            "message": RESALE_REVIEW_MESSAGE}
     if listing.profile_id is None:
         return None
     profile = await db.get(ApplicationProfile, listing.profile_id)

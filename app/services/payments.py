@@ -1570,6 +1570,9 @@ async def confirm_actual_funding(
         and existing.source == payload.source
     ):
         profile.underwriting_funded_amount = payload.actual_funded_amount
+        from app.capital_partners.services.funding_lifecycle import sync_funding
+
+        await sync_funding(db, profile.id, confirmation=existing, actor_user_id=actor.id)
         return existing
     version = 1
     if existing:
@@ -1604,6 +1607,9 @@ async def confirm_actual_funding(
         summary="Recorded actual funding confirmation",
         metadata={"amount": str(payload.actual_funded_amount), "funding_date": str(payload.actual_funding_date)},
     )
+    from app.capital_partners.services.funding_lifecycle import sync_funding
+
+    await sync_funding(db, profile.id, confirmation=row, actor_user_id=actor.id)
     return row
 
 

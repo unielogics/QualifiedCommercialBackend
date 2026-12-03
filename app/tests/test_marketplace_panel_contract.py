@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from app.capital_partners import router_admin as routes
 from app.capital_partners.models import CpListing
 from app.capital_partners.schemas import ListingIn
-from app.capital_partners.services import listing_draft
+from app.capital_partners.services import funding_lifecycle, listing_draft
 from app.tests.test_shared_financing_marketplace import financing
 
 
@@ -50,6 +50,9 @@ def panel(monkeypatch):
         return listing
 
     fresh = saved_file()
+    # This panel micro-DB has no funding records; the lifecycle suites exercise
+    # the real profile/listing locks and authoritative funding transitions.
+    monkeypatch.setattr(funding_lifecycle, "reconcile_listing", AsyncMock(return_value=False))
     monkeypatch.setattr(routes.P, "existing_listing", AsyncMock(side_effect=existing_for))
     monkeypatch.setattr(routes.P, "readiness_snapshot", AsyncMock(return_value=fresh))
     monkeypatch.setattr(routes.R, "next_listing_ref", AsyncMock(return_value="SYN-0001"))

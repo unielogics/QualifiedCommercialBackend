@@ -130,6 +130,11 @@ async def emit(
                 from app.capital_partners.services.refresh import after_saved_source
 
                 await after_saved_source(db, profile.id, actor_id=actor_id, reason="saved_file")
+                from app.services.funding_opportunities import advisory_mark_dirty
+
+                await advisory_mark_dirty(
+                    db, profile.id, reason="file_source_received", event_key=f"file-event:{row.id}"
+                )
             return row
     except Exception:  # noqa: BLE001
         log.exception("file_events.emit failed kind=%s", kind)
