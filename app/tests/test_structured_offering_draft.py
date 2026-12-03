@@ -298,7 +298,10 @@ async def test_committed_summary_only_patch_retains_reviewed_minimum_and_prices(
     fields = sync.canonical_financing_fields(financials, {}, is_new=True)
     listing = CpListing(id=uuid4(), profile_id=profile.id, status="open", vertical="business", name="Reviewed offering", source_snapshot=deepcopy(fresh), **fields)
     db = SimpleNamespace(get=AsyncMock(return_value=profile), flush=AsyncMock())
+    # This micro-DB test isolates summary edits. Real-ORM lifecycle coverage
+    # lives in test_marketplace_funding_controls and test_marketplace_funding_lifecycle.
     with patch.object(routes, "_load_admin_listing", AsyncMock(return_value=listing)), \
+         patch("app.capital_partners.services.funding_lifecycle.reconcile_listing", AsyncMock()), \
          patch.object(routes.P, "readiness_snapshot", AsyncMock(return_value=fresh)), \
          patch.object(routes.L, "committed_amounts", AsyncMock(return_value={listing.id: 100_000})) as commitments, \
          patch.object(routes.L, "log_event", AsyncMock()), patch.object(routes, "_listing_admin_out", AsyncMock(return_value={"ok": True})):

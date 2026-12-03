@@ -99,7 +99,7 @@ def test_canonical_primary_and_eight_explicit_alternatives_round_trip():
 async def test_performance_only_edit_and_mixed_decimal_json_do_not_reprice_committed_product():
     old = {"program_key": "private_loan_bridge", "label": "Private", "primary": True, "amount": "200000.00", "rate_pct": "0.00", "term_months": 24,
         "monthly_payment": "3333.33", "dscr": -.53}
-    listing = SimpleNamespace(id=uuid4(), status="open", products=[old])
+    listing = SimpleNamespace(id=uuid4(), status="open", published_at=None, source_snapshot={}, products=[old])
     payload = ListingIn(products=[ListingProductIn(**{**old, "amount": 200_000, "monthly_payment": 3333.33, "dscr": -.2, "notes": "New evidence reviewed"})])
     with patch.object(routes.L, "committed_amounts", AsyncMock()) as commitments:
         await routes._guard_committed_listing_edit(SimpleNamespace(), listing, payload)
@@ -108,7 +108,7 @@ async def test_performance_only_edit_and_mixed_decimal_json_do_not_reprice_commi
 
 @pytest.mark.asyncio
 async def test_committed_participation_amount_cannot_be_reduced_below_existing_allocations():
-    listing = SimpleNamespace(id=uuid4(), status="open", offered_amount=200_000)
+    listing = SimpleNamespace(id=uuid4(), status="open", published_at=None, source_snapshot={}, offered_amount=200_000)
     with patch.object(routes.L, "committed_amounts", AsyncMock(return_value={listing.id: 100_000})):
         with pytest.raises(HTTPException) as error:
             await routes._guard_committed_listing_edit(SimpleNamespace(), listing, ListingIn(offered_amount=50_000))
