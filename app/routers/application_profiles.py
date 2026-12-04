@@ -6212,20 +6212,22 @@ async def get_application_evidence_file_url(
     if not _can_review_manual_bank_evidence(user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Evidence review role required")
     profile = await profiles.load_profile(db, profile_id, user)
-    evidence = await profiles.evidence_state(db, profile)
-    evidence_ids = {row.id for row in evidence.files}
     primary_id = getattr(profile, "primary_bucket_id", None)
-    if file_id not in evidence_ids and primary_id is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Evidence file not found")
-    file = await db.get(BucketFile, file_id)
+    file = await db.get(BucketFile, file_id) if primary_id is not None else None
+    from app.services.provenance import is_internal_package_output
+
+    # Primary evidence (including its history) already has exact ownership.
+    # Only external linked files need the complete selected-evidence inventory.
+    own_file = (file is not None and getattr(file, "bucket_id", None) == primary_id
+                and not is_internal_package_output(file))
+    if not own_file:
+        evidence = await profiles.evidence_state(db, profile)
+        if file_id not in {row.id for row in evidence.files}:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Evidence file not found")
+        if file is None:
+            file = await db.get(BucketFile, file_id)
     if file is None or file.status != "uploaded" or file.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Evidence file not found")
-    if file_id not in evidence_ids:
-        from app.services.provenance import is_internal_package_output
-        # History is available for this file's own primary evidence. Selected
-        # files from linked external buckets retain their exact prior scope.
-        if primary_id is None or getattr(file, "bucket_id", None) != primary_id or is_internal_package_output(file):
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Evidence file not found")
     if expected_content_hash is not None and (
         not file.content_hash or file.content_hash.casefold() != expected_content_hash.casefold()
     ):
@@ -6245,6 +6247,9 @@ async def get_application_evidence_file_url(
         "url": _download_url(file.s3_key, file_name=file.file_name, disposition="attachment" if download else "inline", content_type=file.content_type,
                              **({"version_id": file.s3_version_id} if getattr(file, "s3_version_id", None) else {})),
         "expires_in": 900,
+        "file": {"id": file.id, "file_name": file.file_name, "content_type": file.content_type,
+                 "size_bytes": getattr(file, "size_bytes", None), "created_at": getattr(file, "created_at", None),
+                 "content_hash": getattr(file, "content_hash", None)},
     }
     sheets = await run_in_threadpool(_sheet_preview_payload, file)
     if sheets is not None:

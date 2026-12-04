@@ -52,6 +52,28 @@ async def _can_access_loan(user, loan_id: UUID, db: AsyncSession) -> bool:
     return visible is not None
 
 
+async def _document_reads(db: AsyncSession, rows: list[Document]) -> list[DocumentRead]:
+    """Batch current-binary metadata; request/receipt dates are not upload times."""
+    ids = {row.current_file_version_id for row in rows if row.current_file_version_id}
+    versions = {row.id: row for row in (await db.execute(select(DocumentFileVersion).where(
+        DocumentFileVersion.id.in_(ids), DocumentFileVersion.status.in_(["uploaded", "duplicate"]),
+    ))).scalars()} if ids else {}
+    result = []
+    for row in rows:
+        current = versions.get(row.current_file_version_id)
+        exact = current is not None and current.document_id == row.id and current.s3_key == row.s3_key
+        # A migrated baseline's name/date may describe the request, so retain
+        # unknown provenance rather than presenting it as an original upload.
+        uploaded = exact and current.source != "legacy_baseline"
+        result.append(DocumentRead.model_validate(row).model_copy(update={
+            "file_name": current.file_name if uploaded else None,
+            "uploaded_at": current.uploaded_at if uploaded else None,
+            "content_type": current.content_type if exact else None,
+            "preview_path": f"/documents/{row.id}/preview" if row.s3_key and (not row.current_file_version_id or exact) else None,
+        }))
+    return result
+
+
 @router.get("", response_model=list[DocumentRead])
 async def list_documents(
     loan_id: UUID | None = None,
@@ -73,7 +95,7 @@ async def list_documents(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Not allowed")
     stmt = scope_loan_query(user, stmt)
     rows = (await db.execute(stmt)).scalars().all()
-    return [DocumentRead.model_validate(r) for r in rows]
+    return await _document_reads(db, rows)
 
 
 _VAULT_ROLES = {
@@ -289,7 +311,7 @@ async def list_vault_loan_documents(
         )
     ).scalars().all()
     return VaultDocumentPage(
-        items=[DocumentRead.model_validate(document) for document in documents],
+        items=await _document_reads(db, documents),
         total=total,
         limit=limit,
         offset=offset,
@@ -817,6 +839,35 @@ async def document_version_history(document_id: UUID, user: CurrentUser, db: Asy
         raise HTTPException(404, "Document not found")
     can_upload = user.role != Role.REGIONAL_MANAGER and doc.status != DocStatus.SKIPPED and not await _is_recorded_payment_evidence(db, doc.id)
     return file_versions.history(doc, await file_versions.versions(db, doc), can_upload=can_upload)
+
+
+@router.get("/{document_id}/preview")
+async def document_preview(document_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)) -> dict:
+    """Preview the exact current binary through its existing loan scope."""
+    doc = await db.get(Document, document_id)
+    if user.role not in _VAULT_ROLES or doc is None or not doc.s3_key or not await _can_access_loan(user, doc.loan_id, db):
+        raise HTTPException(404, "Document not found")
+    version = await db.get(DocumentFileVersion, doc.current_file_version_id) if doc.current_file_version_id else None
+    if doc.current_file_version_id and (version is None or version.document_id != doc.id
+        or version.s3_key != doc.s3_key or version.status not in {"uploaded", "duplicate"}):
+        raise HTTPException(404, "Document version not found")
+    from urllib.parse import quote
+
+    parameters = {"Bucket": get_settings().s3_bucket, "Key": doc.s3_key,
+                  "ResponseContentDisposition": "inline; filename*=UTF-8''" + quote(version.file_name if version else doc.name, safe="")}
+    if version and version.s3_version_id:
+        parameters["VersionId"] = version.s3_version_id
+    if version:
+        parameters["ResponseContentType"] = version.content_type
+    url = await asyncio.to_thread(upload_validation._s3_client().generate_presigned_url,
+        "get_object", Params=parameters, ExpiresIn=900)
+    return {"url": url, "expires_in": 900, "file": {
+        "id": doc.id, "file_name": version.file_name if version else doc.name,
+        "content_type": version.content_type if version else None,
+        "uploaded_at": version.uploaded_at if version and version.source != "legacy_baseline" else None,
+        "content_hash": version.content_hash if version else None,
+        "document_version_number": version.version_number if version else doc.document_version_number,
+    }}
 
 
 @router.get("/{document_id}/versions/{version_id}/download")

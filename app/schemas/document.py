@@ -35,6 +35,10 @@ class DocumentRead(ORMModel):
     document_latest_version_number: int = 0
     document_version_status: str = "current"
     document_has_pending_version: bool = False
+    file_name: str | None = None
+    uploaded_at: datetime | None = None
+    content_type: str | None = None
+    preview_path: str | None = None
 
 
 class VaultTotals(BaseModel):

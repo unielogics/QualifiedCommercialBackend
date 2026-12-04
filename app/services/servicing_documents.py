@@ -46,9 +46,9 @@ def _eligible_files(profile: ApplicationProfile):
 
 
 async def contract_files(
-    db: AsyncSession, loan, profile, search: str, offset: int, limit: int
+    db: AsyncSession, loan, profile, search: str, offset: int, limit: int, sort: str = "newest"
 ) -> dict:
-    stmt = select(BucketFile.id, BucketFile.file_name).where(
+    stmt = select(BucketFile.id, BucketFile.file_name, BucketFile.created_at).where(
         *_eligible_files(profile),
         ~select(ServicingContract.id)
         .where(
@@ -63,13 +63,16 @@ async def contract_files(
         )
     rows = (
         await db.execute(
-            stmt.order_by(BucketFile.file_name, BucketFile.id).offset(offset).limit(limit + 1)
+            stmt.order_by(BucketFile.created_at.asc() if sort == "oldest" else BucketFile.created_at.desc(),
+                          BucketFile.id.asc()).offset(offset).limit(limit + 1)
         )
     ).all()
     return {
         "as_of": firm_today(),
         "has_more": len(rows) > limit,
-        "items": [{"id": r.id, "file_name": r.file_name} for r in rows[:limit]],
+        "items": [{"id": r.id, "file_name": r.file_name, "created_at": r.created_at,
+                   "preview_path": f"/application-profiles/{profile.id}/evidence/files/{r.id}/url"}
+                  for r in rows[:limit]],
     }
 
 

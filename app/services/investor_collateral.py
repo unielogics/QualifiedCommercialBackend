@@ -127,7 +127,9 @@ async def read(db, profile, user=None):
     return CollateralRead(profile_id=profile.id, enabled=value.get("enabled", False), properties=value.get("properties") or [], assets=value.get("assets") or [],
         revision=value.get("revision", 0), updated_at=value.get("updated_at"), updated_by_user_id=value.get("updated_by_user_id"),
         can_edit=bool(user and user.role in EDIT_ROLES), property_options=await property_options(db, profile),
-        source_file_options=[{"id": str(file.id), "label": safe_label(file.file_name)} for file in files if not is_internal_package_output(file)],
+        source_file_options=[{"id": str(file.id), "label": safe_label(file.file_name),
+            "created_at": file.created_at.isoformat() if getattr(file, "created_at", None) else None}
+            for file in files if not is_internal_package_output(file)],
         warnings=list(dict.fromkeys(warnings)), ledger=collateral_ledger(value))
 
 

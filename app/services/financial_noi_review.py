@@ -184,6 +184,7 @@ def catalog(analyses, candidates, *, entity=None, metric_review=None, now=None):
             "forecast_markers": {key: facts.get(key) for key in ("is_forecast", "is_projection", "forecast", "projected",
                 "statement_type", "report_type", "period_type", "reporting_type", "statement_basis")}})
         sources.append({"file_id": str(row.get("file_id")), "file_name": row.get("file_name"),
+            "created_at": row.get("document_created_at"),
             "kind": "business_tax_return" if is_tax else "profit_and_loss", "year": year,
             "currency": currency, "basis": basis, "period_start": first, "period_end": last,
             "proposed_annual_value": proposed, "eligible": reason is None, "reason": reason,

@@ -129,9 +129,9 @@ async def admin_documents(loan_id: UUID, admin: CpAdmin, db: Db):
 @admin_router.get("/{loan_id}/document-candidates")
 async def admin_document_candidates(loan_id: UUID, admin: CpAdmin, db: Db,
     q: Annotated[str, Query(max_length=180)] = "", offset: Annotated[int, Query(ge=0)] = 0,
-    limit: Annotated[int, Query(ge=1, le=100)] = 50):
+    limit: Annotated[int, Query(ge=1, le=100)] = 50, sort: Literal["newest", "oldest"] = "newest"):
     facility, profile = await loans.load_facility(db, loan_id)
-    return await loans.candidates(db, facility, profile, q, offset, limit)
+    return await loans.candidates(db, facility, profile, q, offset, limit, sort)
 
 
 @admin_router.put("/{loan_id}/documents/{file_id}")

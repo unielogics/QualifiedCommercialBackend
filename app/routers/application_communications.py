@@ -223,6 +223,8 @@ class ApplicationEmailAttachmentOption(BaseModel):
     content_type: str
     size_bytes: int | None = None
     expected_version: int | None = None
+    created_at: datetime | None = None
+    preview_path: str | None = None
 
 
 class ApplicationEmailAttachmentOptions(BaseModel):
@@ -459,6 +461,8 @@ async def _email_attachment_options(
                 file_name=_safe_attachment_filename(file.file_name),
                 content_type=file.content_type or "application/octet-stream",
                 size_bytes=int(file.size_bytes or 0),
+                created_at=getattr(file, "created_at", None),
+                preview_path=f"/application-profiles/{profile.id}/evidence/files/{file.id}/url",
             )
         )
     return ApplicationEmailAttachmentOptions(

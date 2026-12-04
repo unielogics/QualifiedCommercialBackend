@@ -595,6 +595,7 @@ async def load_workspace(db: AsyncSession, profile: ApplicationProfile, *, kind:
 
     document_versions = await linked_document_versions(db, files)
     evidence = [{"file_id": str(file.id), "file_name": file.file_name, "content_type": getattr(file, "content_type", None), "classification": None,
+                 "created_at": file.created_at.isoformat() if getattr(file, "created_at", None) else None,
                  **document_versions.get(str(file.id), {})} for file in files]
     facts = facts_for_body(kind, visible)
     computed = sheets._computed(kind, visible)
@@ -959,11 +960,11 @@ def _write_pdf(key: str, pdf: bytes) -> None:
     _put_bucket_object(key, "application/pdf", pdf)
 
 
-async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind: str, expected_revision: int, idempotency_key: str, family_id: UUID | None = None, base_version_id: UUID | None = None, actor: Any = None, submit: bool = False, payoff_ids=frozenset()) -> dict:
+async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind: str, expected_revision: int, idempotency_key: str, family_id: UUID | None = None, base_version_id: UUID | None = None, actor: Any = None, submit: bool = False, payoff_ids=frozenset(), include_workspace: bool = True) -> dict:
     family, draft = await resolve_family(db, profile, kind=kind, family_id=family_id, actor=actor)
     prior = (await db.execute(select(FinancialFormVersion).where(FinancialFormVersion.family_id == family.id, FinancialFormVersion.idempotency_key == idempotency_key))).scalar_one_or_none()
     if prior:
-        snapshot = await load_workspace(db, profile, kind=kind, family_id=family.id, actor=actor)
+        snapshot = await load_workspace(db, profile, kind=kind, family_id=family.id, actor=actor) if include_workspace else {}
         return {**snapshot, "saved_version": _version_read(prior), "saved_completion": debt_schedule_completion(prior.body) if kind == "debt_schedule" else None}
     _check_revision(draft, expected_revision)
     if base_version_id != draft.base_version_id or draft.base_version_id != family.current_version_id:
@@ -1152,7 +1153,9 @@ async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind
     from app.services.financial_publication import after_publication
 
     await after_publication(db, profile, family=family, version=version, file=file, actor=actor, submit=submit or kind == "debt_schedule" and filed)
-    snapshot = await load_workspace(db, profile, kind=kind, family_id=family.id, actor=actor)
+    # Narrow row editors return their own current cockpit. Avoid assembling a
+    # second, unused source/version/worksheet response after publication.
+    snapshot = await load_workspace(db, profile, kind=kind, family_id=family.id, actor=actor) if include_workspace else {}
     return {**snapshot, "saved_version": _version_read(version), "saved_completion": debt_schedule_completion(body) if kind == "debt_schedule" else None}
 
 

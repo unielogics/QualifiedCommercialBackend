@@ -322,14 +322,17 @@ async def set_file(db, facility, profile, file_id, active, actor_id, *, upload=F
     return link
 
 
-async def candidates(db, facility, profile, q, offset, limit):
+async def candidates(db, facility, profile, q, offset, limit, sort="newest"):
     stmt = select(BucketFile, CpLoanFile.active).outerjoin(CpLoanFile, and_(
         CpLoanFile.bucket_file_id == BucketFile.id, CpLoanFile.facility_id == facility.id,
     )).where(BucketFile.bucket_id == profile.primary_bucket_id, *available_file())
     if q.strip():
         from sqlalchemy import func
         stmt = stmt.where(func.lower(BucketFile.file_name).contains(q.strip().lower(), autoescape=True))
-    rows = (await db.execute(stmt.order_by(BucketFile.created_at.desc(), BucketFile.id).offset(offset).limit(limit + 1))).all()
+    rows = (await db.execute(stmt.order_by(
+        BucketFile.created_at.asc() if sort == "oldest" else BucketFile.created_at.desc(), BucketFile.id,
+    ).offset(offset).limit(limit + 1))).all()
     return {"items": [{"id": f.id, "file_name": f.file_name, "content_type": f.content_type,
-                        "size_bytes": f.size_bytes, "created_at": f.created_at, "linked": bool(active)}
+                        "size_bytes": f.size_bytes, "created_at": f.created_at, "linked": bool(active),
+                        "preview_path": f"/buckets/admin/{profile.primary_bucket_id}/files/{f.id}/url"}
                        for f, active in rows[:limit]], "has_more": len(rows) > limit}
