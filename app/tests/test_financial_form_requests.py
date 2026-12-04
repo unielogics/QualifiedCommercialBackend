@@ -205,6 +205,25 @@ async def test_default_pdf_request_cannot_open_a_form_and_form_route_rechecks_pr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("document_type", ["real_estate_schedule", "operating_plan"])
+async def test_legacy_implicit_form_can_strengthen_to_multiple_uploads(env, document_type):
+    db, owner, client, deliver = env
+    for quantity in (1, 2):
+        response = await client.post(f"/application-profiles/{owner.id}/file-requests", json={"request_id": str(uuid4()), "notify": False,
+            "items": [{"document_type": document_type, "name": "Current financial information", "quantity": quantity}]})
+        assert response.status_code == 200, response.text
+    state = (await db.execute(select(ApplicationRequirementState))).scalar_one()
+    tasks = (await db.execute(select(ApplicationCollectionTask).where(ApplicationCollectionTask.status != "cancelled"))).scalars().all()
+    assert state.provenance["requirement_kind"] == "document"
+    assert "form_kind" not in state.provenance["collection_config"]
+    assert "collection_mode" not in state.provenance["collection_config"]
+    assert len(tasks) == 1 and tasks[0].action_type == "upload_documents"
+    assert tasks[0].config["minimum_count"] == 2
+    assert "form_kind" not in tasks[0].config
+    deliver.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_overlapping_debt_upload_membership_does_not_erase_explicit_online_form(env):
     db, owner, client, _deliver = env
     for mode in ("form", "document"):

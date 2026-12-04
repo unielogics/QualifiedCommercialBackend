@@ -140,14 +140,14 @@ async def apply_memberships(db, state, memberships: dict) -> None:
     metadata = deepcopy(state.provenance or {})
     active = [FileRequestItem(**member["item"]) for member in memberships.values() if not member.get("cancelled_at")]
     effective = active[-1].model_copy(update={"quantity": max(item.quantity for item in active)})
-    forms = [item for item in active if item.online_form_kind]
+    forms = [item for item in active if item.collection_mode == "form"]
     if forms:
         if effective.quantity != 1 or effective.unit != "files":
             raise HTTPException(409, "A single online form cannot also collect multiple documents; use a separate subject or period")
         # Canonical debt collection intentionally reuses one standing state.
-        # A later overlapping upload request must not silently erase its form.
-        mode = "form" if any(item.collection_mode == "form" for item in forms) else None
-        effective = effective.model_copy(update={"document_type": forms[-1].document_type, "collection_mode": mode})
+        # A later overlapping upload request must not erase an explicit form opt-in.
+        # Legacy implicit forms can still strengthen to multi-document collection.
+        effective = effective.model_copy(update={"document_type": forms[-1].document_type, "collection_mode": "form"})
     config = item_config(effective, UUID(metadata["file_request_id"]))
     if effective.document_type == "debt_schedule":
         from app.services.requirement_lifecycle import normalize_subject, profile_subjects
