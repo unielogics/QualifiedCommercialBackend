@@ -1422,9 +1422,7 @@ async def update_application_programs(
     _require_underwriting_actor(user)
     profile = await profiles.load_profile(db, profile_id, user)
     before = [item.program_key for item in await application_programs.active_selections(db, profile.id)]
-    from app.services.deal_budget import snapshot as budget_snapshot
-    before_fee_budget = budget_snapshot(profile)
-    await application_programs.set_programs(db, profile, payload, user)
+    fee_default_change = await application_programs.set_programs(db, profile, payload, user)
     readiness = await application_programs.get_program_readiness(db, profile)
     await profiles.log_profile_action(
         db,
@@ -1441,8 +1439,7 @@ async def update_application_programs(
             "after": [item.program_key for item in readiness.selections],
             "selection_mode": readiness.selection_mode,
             "reason": payload.reason,
-            "working_fee_default_change": {"before": before_fee_budget, "after": budget_snapshot(profile)}
-            if before_fee_budget != budget_snapshot(profile) else None,
+            "working_fee_default_change": fee_default_change,
         },
     )
     await db.commit()

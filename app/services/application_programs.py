@@ -1723,7 +1723,7 @@ async def set_programs(
     profile: ApplicationProfile,
     payload: ApplicationProgramsPatch,
     user: User,
-) -> None:
+) -> dict | None:
     # Match readiness's bucket-before-profile lock order. The identity map must
     # also be refreshed after waiting before checking a displayed revision.
     if isinstance(db, AsyncSession):
@@ -1732,6 +1732,8 @@ async def set_programs(
                 await db.execute(select(Bucket.id).where(Bucket.id == profile.primary_bucket_id).with_for_update())
             await db.execute(select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update())
         await db.refresh(profile, attribute_names=["program_selection_mode", "program_selection_locked_at", "program_selection_locked_by_user_id", "deal_budget", "forecast_fee_points", "forecast_consulting_fee"])
+    from app.services.deal_budget import snapshot as budget_snapshot
+    before_fee_budget = budget_snapshot(profile)
     active = await active_selections(db, profile.id)
     if payload.expected_selection_signature is not None and payload.expected_selection_signature != selection_signature(profile, active):
         raise HTTPException(409, "Selected programs changed; reload before saving")
@@ -1748,8 +1750,8 @@ async def set_programs(
         from app.services.fee_pricing_policy import default_context, seed_default_origination
         keys = [item.program_key for item in selected]
         context = await default_context(db, profile, program_keys=keys) if isinstance(db, AsyncSession) else (None, None)
-        seed_default_origination(profile, keys, actor_user_id=user.id, default_percent=context[0], default_program_key=context[1])
-        return
+        changed = seed_default_origination(profile, keys, actor_user_id=user.id, default_percent=context[0], default_program_key=context[1])
+        return {"before": before_fee_budget, "after": budget_snapshot(profile)} if changed else None
 
     wanted = list(dict.fromkeys(key.strip() for key in payload.program_keys if key.strip()))
     if any(key.startswith("arf_") for key in wanted):
@@ -1812,7 +1814,8 @@ async def set_programs(
     await db.flush()
     from app.services.fee_pricing_policy import default_context, seed_default_origination
     context = await default_context(db, profile, program_keys=wanted) if isinstance(db, AsyncSession) else (None, None)
-    seed_default_origination(profile, wanted, actor_user_id=user.id, default_percent=context[0], default_program_key=context[1])
+    changed = seed_default_origination(profile, wanted, actor_user_id=user.id, default_percent=context[0], default_program_key=context[1])
+    return {"before": before_fee_budget, "after": budget_snapshot(profile)} if changed else None
 
 
 def _selection_criteria_blockers(selection, candidate):

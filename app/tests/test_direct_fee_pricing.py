@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException
 from sqlalchemy import select
 
 from app.db import get_db
@@ -19,7 +19,7 @@ from app.models.bucket import Bucket
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.routers import application_profiles as routes
 from app.routers import arf as arf_routes
-from app.schemas.application_profile import ApplicationProgramsPatch
+from app.schemas.application_profile import ApplicationProgramsPatch, ProgramFitCandidate
 from app.schemas.deal_budget import DealBudgetPatch
 from app.schemas.funding_program import PublicFundingProgramCatalogItem
 from app.services import (
@@ -293,3 +293,47 @@ async def test_public_referral_creation_seeds_only_working_qc_pricing_and_retry_
     await arf_routes.save_contact_referral(payload, env.db)
     assert profile.deal_budget == before
     marketing.assert_awaited_once()
+
+
+@pytest.mark.parametrize("held_authored", [False, True])
+async def test_program_audit_receipt_uses_state_reloaded_after_lock_not_earlier_route_read(env, monkeypatch, held_authored):
+    env.profile.deal_budget = {}
+    env.profile.forecast_fee_points = None
+    fee_pricing_policy.seed_default_origination(env.profile)
+    await env.db.flush()
+    original_refresh = env.db.refresh
+    refreshed = False
+
+    async def held_update(instance, *args, **kwargs):
+        nonlocal refreshed
+        if instance is env.profile and "program_selection_mode" in (kwargs.get("attribute_names") or []):
+            assert not refreshed
+            refreshed = True
+            # Emulate another fee writer committing while this request waits
+            # for its profile lock. Exercise the real ORM reload and writer.
+            newer = deepcopy(instance.deal_budget)
+            newer["revision"] = 2
+            newer["rows"][0]["value"] = "5"
+            if held_authored:
+                newer["rows"][0].update(origin="manual", source_ref=None)
+            instance.deal_budget = newer
+            deal_budget.project_legacy(instance, newer)
+            await env.db.flush()
+        return await original_refresh(instance, *args, **kwargs)
+
+    monkeypatch.setattr(env.db, "refresh", held_update)
+    candidate = ProgramFitCandidate(program_key="private_funding", program_name="Private funding", catalog_id=uuid4(),
+        public_slug="private-funding", eligible=False, recommendation_status="criteria_unavailable", criteria_status="not_published")
+    monkeypatch.setattr(application_programs, "published_candidates", AsyncMock(return_value=[candidate]))
+    readiness = SimpleNamespace(selections=[SimpleNamespace(program_key="private_funding")], selection_mode="manual")
+    monkeypatch.setattr(application_programs, "get_program_readiness", AsyncMock(return_value=readiness))
+    await routes.update_application_programs(env.profile.id,
+        ApplicationProgramsPatch(program_keys=["private_funding"], confirmed=True), env.actor, BackgroundTasks(), env.db)
+    receipt = env.audit.call_args.kwargs["metadata"]["working_fee_default_change"]
+    assert refreshed
+    if held_authored:
+        assert receipt is None and env.profile.forecast_fee_points == 5
+    else:
+        assert receipt["before"]["revision"] == 2 and receipt["before"]["rows"][0]["value"] == "5"
+        assert receipt["after"]["revision"] == 3 and receipt["after"]["rows"][0]["value"] == "6.5"
+        assert env.profile.forecast_fee_points == 6.5
