@@ -35,6 +35,8 @@ class FinancialCockpitRead(BaseModel):
     #: its expense groups and debt service; see app/services/financial_baseline.py.
     baseline: dict[str, Any] = Field(default_factory=dict)
     operating_plan: dict[str, Any] = Field(default_factory=dict)
+    #: Saved work is present independently of published or accepted operands.
+    financial_forms: dict[str, list[dict[str, Any]]] = Field(default_factory=dict)
     operating_evidence: dict[str, Any] = Field(default_factory=dict)
     metric_review: dict[str, Any] = Field(default_factory=dict)
     net_profit: dict[str, Any] = Field(default_factory=dict)

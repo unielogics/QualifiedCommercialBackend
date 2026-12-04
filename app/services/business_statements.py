@@ -179,8 +179,15 @@ def _slot_matches(slot: BucketRequestedDocument, kind: str) -> tuple[bool, bool]
     row). A row named exactly as our form is dedicated even before the
     evidence vocabulary knows the word."""
     schema = bss.SCHEMA_FOR[kind]
-    if (getattr(slot, "requirement_source", None) or {}).get("form_kind") == kind:
-        return True, True
+    source = getattr(slot, "requirement_source", None)
+    source = source if isinstance(source, dict) else {}
+    config = source.get("collection_config")
+    config = config if isinstance(config, dict) else {}
+    configured = source.get("form_kind") or config.get("form_kind")
+    if configured:
+        # Staff collection requests retain form_kind in collection_config
+        # when readiness refreshes their provenance. Labels are not identity.
+        return (True, True) if configured == kind else (False, False)
     classes = classifications_for_requested_doc(slot.name or "", slot.category)
     named = (slot.name or "").strip().casefold() == schema.label.casefold()
     if named or classes == {schema.classification}:
@@ -202,6 +209,8 @@ async def slot_for_kind(
         return None
     combined: BucketRequestedDocument | None = None
     for slot in await _bucket_slots(db, profile.primary_bucket_id):
+        if slot.status in {"closed", "not_applicable"}:
+            continue
         dedicated, matches = _slot_matches(slot, kind)
         if dedicated:
             return slot

@@ -3247,7 +3247,11 @@ async def load_cockpit(db: AsyncSession, profile: ApplicationProfile) -> dict[st
         profile_id=str(profile.id), association_owner=document_associations.owner_context(profile),
     )
     cockpit["profile_id"] = str(profile.id)
-    from app.services import operating_plan_evidence, operating_plan_service
+    from app.services import (
+        financial_form_presence,
+        operating_plan_evidence,
+        operating_plan_service,
+    )
     from app.services.financial_workspace import filter_current_files, source_files_for_profile
     from app.services.merchant_processing import current_offer
 
@@ -3259,7 +3263,10 @@ async def load_cockpit(db: AsyncSession, profile: ApplicationProfile) -> dict[st
     from app.services.operating_plan_goals import read_goal
 
     cockpit["_operating_goal"] = await read_goal(db, profile)
-    cockpit["operating_plan"] = await operating_plan_service.published_context(db, profile, cockpit)
+    cockpit["financial_forms"] = await financial_form_presence.for_profile(db, profile.id)
+    plan_forms = cockpit["financial_forms"]["operating_plan"]
+    plan_presence = plan_forms[0] if plan_forms else financial_form_presence.project(None, None, None, kind="operating_plan")
+    cockpit["operating_plan"] = await operating_plan_service.published_context(db, profile, cockpit, presence=plan_presence)
     from app.services.deal_budget import snapshot as operating_budget_snapshot
     from app.services.financial_plan_operating import refresh_cockpit
 

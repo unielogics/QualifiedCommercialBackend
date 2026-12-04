@@ -62,12 +62,13 @@ def item_config(item: FileRequestItem, request_id: UUID) -> dict:
         # Explicit upload/association selects which obligation a file satisfies.
         "explicit_assignment_only": True,
         "automation_approved": True,
-        **({"form_kind": item.document_type} if _online_form(item) else {}),
+        **({"collection_mode": item.collection_mode} if item.collection_mode else {}),
+        **({"form_kind": item.online_form_kind} if _online_form(item) else {}),
     }
 
 
 def _online_form(item: FileRequestItem) -> bool:
-    return item.document_type in {"real_estate_schedule", "operating_plan"} and item.quantity == 1 and item.unit == "files"
+    return item.online_form_kind is not None
 
 
 
@@ -88,13 +89,14 @@ def _same_operating_request(state, item):
 
 
 def request_label(item: FileRequestItem) -> str:
-    amount = f"{item.quantity} {item.unit if item.quantity != 1 else item.unit.rstrip('s')}"
+    amount = "1 online form" if item.collection_mode == "form" else f"{item.quantity} {item.unit if item.quantity != 1 else item.unit.rstrip('s')}"
     details = [value for value in (item.subject, item.period) if value not in {"business", "current"}]
     return (f"{item.name} · {amount}" + (" · " + " · ".join(details) if details else ""))[:180]
 
 
 def batch_fingerprint(items: list[FileRequestItem]) -> str:
-    return hashlib.sha256(json.dumps([item.model_dump() for item in items], sort_keys=True).encode()).hexdigest()
+    # Absent additive options must keep pre-existing retry fingerprints valid.
+    return hashlib.sha256(json.dumps([item.model_dump(exclude_none=True) for item in items], sort_keys=True).encode()).hexdigest()
 
 
 async def lock_profile(db: AsyncSession, profile: ApplicationProfile) -> None:
@@ -124,7 +126,11 @@ def batch_memberships(state: ApplicationRequirementState) -> dict:
 
 
 def request_identity(item: FileRequestItem) -> str:
-    values = [item.document_type.casefold(), item.unit, " ".join(item.subject.casefold().split()), " ".join(item.period.casefold().split())]
+    values = [(item.online_form_kind or item.document_type).casefold(), item.unit, " ".join(item.subject.casefold().split()), " ".join(item.period.casefold().split())]
+    if item.online_form_kind and item.document_type not in {"operating_plan", "real_estate_schedule"}:
+        values.append("online_form")
+    elif item.collection_mode == "document" and item.document_type in {"operating_plan", "real_estate_schedule"}:
+        values.append("document_upload")
     if item.document_type not in DOCUMENT_CLASSES:
         values.append(" ".join(item.name.casefold().split()))
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
@@ -134,6 +140,14 @@ async def apply_memberships(db, state, memberships: dict) -> None:
     metadata = deepcopy(state.provenance or {})
     active = [FileRequestItem(**member["item"]) for member in memberships.values() if not member.get("cancelled_at")]
     effective = active[-1].model_copy(update={"quantity": max(item.quantity for item in active)})
+    forms = [item for item in active if item.collection_mode == "form"]
+    if forms:
+        if effective.quantity != 1 or effective.unit != "files":
+            raise HTTPException(409, "A single online form cannot also collect multiple documents; use a separate subject or period")
+        # Canonical debt collection intentionally reuses one standing state.
+        # A later overlapping upload request must not erase an explicit form opt-in.
+        # Legacy implicit forms can still strengthen to multi-document collection.
+        effective = effective.model_copy(update={"document_type": forms[-1].document_type, "collection_mode": "form"})
     config = item_config(effective, UUID(metadata["file_request_id"]))
     if effective.document_type == "debt_schedule":
         from app.services.requirement_lifecycle import normalize_subject, profile_subjects
@@ -143,12 +157,12 @@ async def apply_memberships(db, state, memberships: dict) -> None:
     if metadata.get("source_context"):
         config["source_context"] = deepcopy(metadata["source_context"])
     label = request_label(effective)
-    request_message = effective.instructions or f"Please provide {label}."
+    request_message = effective.instructions or f"Please {'complete' if _online_form(effective) else 'provide'} {label}."
     definition = deepcopy(metadata["external_definition"])
     definition.update(collection_config=config, label=label, objective_text=effective.instructions,
                       ai_request_message_template=request_message,
                       requirement_kind="form" if _online_form(effective) else "document")
-    metadata.update(request_batches=memberships, request_item=effective.model_dump(), collection_config=config,
+    metadata.update(request_batches=memberships, request_item=effective.model_dump(exclude_none=True), collection_config=config,
                     external_definition=definition, request_instructions=effective.instructions,
                     objective_text=effective.instructions, request_message=request_message,
                     requirement_kind=definition["requirement_kind"])
@@ -157,7 +171,15 @@ async def apply_memberships(db, state, memberships: dict) -> None:
     requested = await db.get(BucketRequestedDocument, state.requested_document_id)
     if requested:
         requested.name, requested.description = label, effective.instructions or None
-        requested.requirement_source = {**(requested.requirement_source or {}), "collection_config": config}
+        source = {**(requested.requirement_source or {}), "collection_config": config}
+        if _online_form(effective):
+            from app.services.form_kinds import slot_category
+
+            source["form_kind"] = effective.online_form_kind
+            requested.category = slot_category(effective.online_form_kind, requested.category)
+        else:
+            source.pop("form_kind", None)
+        requested.requirement_source = source
 
 
 async def create_batch(
@@ -221,7 +243,7 @@ async def create_batch(
                          and ((state.provenance or {}).get("canonical_key") == semantic_key
                               or item.document_type == "debt_schedule" and state_key(state) == semantic_key
                               or _same_operating_request(state, item))), None)
-        membership = {"fingerprint": fingerprint, "item": item.model_dump(), "created_at": datetime.now(UTC).isoformat(), "cancelled_at": None}
+        membership = {"fingerprint": fingerprint, "item": item.model_dump(exclude_none=True), "created_at": datetime.now(UTC).isoformat(), "cancelled_at": None}
         if previous is not None:
             if item.document_type in {"debt_schedule", "operating_plan"}:
                 metadata = deepcopy(previous.provenance or {})
@@ -251,6 +273,9 @@ async def create_batch(
         # Their exact meaning needs staff review before claiming fulfillment.
         requires_review = custom or item.document_type == "operating_plan" or item.period.strip().casefold() not in {"current", "any", "any period"}
         requirement_kind = "form" if _online_form(item) else "document"
+        from app.services.form_kinds import slot_category
+
+        request_category = slot_category(item.online_form_kind, "Other") if _online_form(item) else "Other"
         definition = {
             "requirement_key": key, "canonical_key": semantic_key,
             "label": label, "category": "Other", "required_level": "required",
@@ -259,16 +284,17 @@ async def create_batch(
             "verification_required": requires_review,
             "completion_mode": "requires_human_verify" if requires_review else "ai_can_complete",
             "objective_text": item.instructions,
-            "completion_criteria": "Provide the requested document type, subject, period and quantity.",
-            "ai_request_message_template": item.instructions or f"Please provide {label}.",
+            "completion_criteria": "Complete the requested online financial form for the stated subject and period." if _online_form(item) else "Provide the requested document type, subject, period and quantity.",
+            "ai_request_message_template": item.instructions or f"Please {'complete' if _online_form(item) else 'provide'} {label}.",
             "can_underwriter_waive": True,
         }
         requested = BucketRequestedDocument(
             id=uuid5(namespace, f"document:{index}"), bucket_id=profile.primary_bucket_id,
-            name=label, category="Other", description=item.instructions or None,
+            name=label, category=request_category, description=item.instructions or None,
             required=True, allow_multiple_files=True, status="requested", is_custom=True,
             requirement_key=key,
-            requirement_source={"kind": source_kind, "file_request_id": str(request_id), "collection_config": config},
+            requirement_source={"kind": source_kind, "file_request_id": str(request_id), "collection_config": config,
+                **({"form_kind": item.online_form_kind} if _online_form(item) else {})},
         )
         db.add(requested)
         # The requirement maps this FK as a scalar, without an ORM relationship
@@ -286,7 +312,7 @@ async def create_batch(
                 "source_kind": source_kind, "source_key": str(request_id),
                 "file_request_id": str(request_id), "request_fingerprint": fingerprint,
                 "request_batches": {str(request_id): membership},
-                "request_item": item.model_dump(), "request_instructions": item.instructions,
+                "request_item": item.model_dump(exclude_none=True), "request_instructions": item.instructions,
                 "requested_by_user_id": str(user.id) if user is not None else None,
                 **({"source_context": deepcopy(context)} if context else {}),
                 "requirement_kind": requirement_kind, "canonical_key": semantic_key,

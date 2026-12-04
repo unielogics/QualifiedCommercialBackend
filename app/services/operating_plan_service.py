@@ -303,17 +303,21 @@ async def review(db, profile, actor, *, family_id, expected_revision, action_ids
             "context_stamp": math.context_stamp(cockpit), "replayed": False}
 
 
-async def published_context(db, profile, cockpit):
+async def published_context(db, profile, cockpit, *, presence=None):
     """Read only: reading the cockpit must not create a plan or promote a proposal."""
     from app.services.financial_workspace import existing_family
 
     family = await existing_family(db, profile.id, "operating_plan")
     version = await db.get(FinancialFormVersion, family.current_version_id) if family and family.current_version_id else None
+    if presence is None:
+        draft = await db.get(FinancialFormDraft, family.id) if family else None
+        presence = form_presence(family, version, draft)
     if version is None or not version.body:
         from app.schemas.earnings_improvement import empty_body
 
         evaluation = math.evaluate(empty_body(), cockpit)
         return {"available": False, "state": "not_started", "requirement_key": "operating_expenses_and_earnings_plan",
+            "form_presence": presence,
             "evaluation": evaluation, "package": shareable_package(evaluation, cockpit.get("operating_evidence"))}
     body = version.body
     if version.status == "client_submitted":
@@ -321,6 +325,14 @@ async def published_context(db, profile, cockpit):
         body = protect_reviews(body, empty_body())
     evaluation = math.evaluate(body, cockpit)
     return {"available": True, "state": "client_submitted" if version.status == "client_submitted" else "published",
+        "form_presence": presence,
         "family_id": str(family.id), "version_id": str(version.id), "version_number": version.version_number,
         "saved_at": version.created_at.isoformat(), "pdf_file_id": str(version.pdf_file_id) if version.pdf_file_id else None,
         "evaluation": evaluation, "package": shareable_package(evaluation, cockpit.get("operating_evidence"))}
+
+
+def form_presence(family, version, draft):
+    """Saved-form presence never promotes an unpublished operating adjustment."""
+    from app.services.financial_form_presence import project
+
+    return project(family, version, draft, kind="operating_plan")
