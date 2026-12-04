@@ -968,6 +968,8 @@ async def provision_profile_for_intake(
         return existing
 
     await _seed_primary_owner(db, profile, intake=intake)
+    from app.services.fee_pricing_policy import seed_default_origination
+    seed_default_origination(profile)
     await ensure_supporting_document_group(db, profile)
     await db.flush()
     return profile
@@ -1188,6 +1190,9 @@ async def resolve_profile(
             profile.naics_label = source.naics_label
         db.add(profile)
         await db.flush()
+
+        from app.services.fee_pricing_policy import seed_default_origination
+        seed_default_origination(profile)
 
     await ensure_evidence_bucket(db, profile, user, source=source)
 

@@ -706,6 +706,9 @@ def _budget_payload(payload, before=None):
         saved = previous.get(str(model.id)) or {}
         if "applicability" not in model.model_fields_set and "applicability" in saved:
             row["applicability"] = saved["applicability"]
+        from app.services.fee_pricing_policy import is_automatic_default
+        if is_automatic_default(saved) and row != saved:
+            row.update(origin="manual", source_ref=None)
     return value
 
 
@@ -963,6 +966,8 @@ async def sync_fee_pricing(db, profile, pricing, user, *, loan_amount=None, term
             after["rows"].append(current)
         else:
             current["method"], current["value"] = change.method, str(change.value) if change.value is not None else None
+            # An explicit staff choice is no longer an automatic program default.
+            current.update(origin="manual", source_ref=None)
             # A changed method no longer has the old scalar setting's meaning.
             if current.get("legacy_field") and ((category, change.method) not in {("origination", "percent"), ("consulting", "fixed")}):
                 current.pop("legacy_field", None)
@@ -979,7 +984,9 @@ async def sync_fee_pricing(db, profile, pricing, user, *, loan_amount=None, term
     loan_amount = pricing_loan_amount(profile, loan_amount, **({"term_sheet_amount": term_sheet_amount} if term_sheet_amount is not _UNSET else {}))
     solution = solve_principal(after, {"amount": loan_amount})
     if after.get("loan_amount_mode", "gross_loan") != "gross_loan" and solution["status"] == "calculated" and solution["requires_apply"]:
-        raise HTTPException(409, "These fees change the target-net loan principal. Save the budget and shared loan together.")
+        raise HTTPException(409, {"code": "fee_pricing_requires_atomic_principal",
+            "message": "These fees change the target-net loan principal. Open Closing costs and use Save budget and loan to apply the fee and principal together.",
+            "action": "open_deal_budget", "profile_id": str(profile.id), "expected_budget_revision": before.get("revision", 0)})
     await enforce_origination_cap(db, profile, after, loan_amount)
     after.update(schema_version=1, revision=before.get("revision", 0) + 1, costs_confirmed=False,
         updated_at=datetime.now(UTC).isoformat(), updated_by_user_id=str(user.id))

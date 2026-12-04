@@ -71,7 +71,7 @@ def test_multiple_rows_remain_itemized_disabled_and_other_payees_do_not_become_q
     result = fee_economics.projection(profile(rows))
     assert result["origination_amount"] == 6500 and result["total_amount"] == 6500
     assert result["origination_pricing"] is None and len(result["rows"]) == 3
-    assert result["consulting_pricing"] == {"row_id": None, "method": "fixed", "value": None, "editable": True}
+    assert result["consulting_pricing"] == {"row_id": None, "method": "fixed", "value": None, "editable": True, "origin": None, "source_ref": None}
 
 
 def test_unknown_pricing_and_applicability_are_not_zero_but_known_zero_is_retained():

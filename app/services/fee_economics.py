@@ -18,7 +18,8 @@ def pricing_control(rows, category):
         return None
     row = candidates[0] if candidates else None
     return {"row_id": str(row["id"]) if row else None, "method": row.get("method", "fixed") if row else "percent" if category == "origination" else "fixed",
-        "value": _float(row.get("value")) if row else None, "editable": pricing_editable(row) if row else True}
+        "value": _float(row.get("value")) if row else None, "editable": pricing_editable(row) if row else True,
+        "origin": row.get("origin") if row else None, "source_ref": row.get("source_ref") if row else None}
 
 
 def pricing_editable(row):
@@ -43,7 +44,7 @@ def pricing_loan_amount(profile, proposal_amount=None, *, term_sheet_amount=_UNS
     return number(amount)
 
 
-def projection(profile, *, proposal_amount=None, allow_proposal=True):
+def projection(profile, *, proposal_amount=None, requested_amount=None, allow_proposal=True):
     from app.services.deal_budget import cost_applies, number, snapshot
 
     budget = snapshot(profile)
@@ -54,8 +55,12 @@ def projection(profile, *, proposal_amount=None, allow_proposal=True):
     if proposal_amount is None:
         proposal_amount = getattr(profile, "underwriting_term_sheet_amount", None)
     proposed = number(proposal_amount) if allow_proposal else None
-    amount = accepted if accepted is not None else proposed
-    basis = "accepted_amount" if accepted is not None else "proposal_amount" if proposed is not None else "unavailable"
+    requested = number(requested_amount) if allow_proposal else None
+    if requested is None and allow_proposal:
+        from app.services.funding_requests import current_for_profile
+        requested = current_for_profile(profile)
+    amount = accepted if accepted is not None else proposed if proposed is not None else requested
+    basis = "accepted_amount" if accepted is not None else "proposal_amount" if proposed is not None else "requested_amount" if requested is not None else "unavailable"
     currency = budget.get("currency", "USD")
     rows, totals = [], {"origination": [], "consulting": []}
     for row in budget.get("rows") or []:
