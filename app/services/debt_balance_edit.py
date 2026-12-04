@@ -117,10 +117,9 @@ async def _state(db, profile, row_id):
             "balance": balance, "as_of": as_of, "reason": reason, "digest": digest}
 
 
-async def read(db, profile, row_id):
+def _read_state(profile, row_id, state):
     from app.services.financial_cockpit import accepted_schedule_currency
 
-    state = await _state(db, profile, row_id)
     today = firm_today()
     started = _day(state["raw"].get("originated_on"))
     earliest = max(today - debt_balance_dates.OLDEST, started) if started and started <= today else today - debt_balance_dates.OLDEST
@@ -140,6 +139,10 @@ async def read(db, profile, row_id):
         "draft_revision": state["draft"].revision if state["draft"] else None,
         "estimate": estimate, "estimated_payoff_low": estimated if bounded else None,
         "estimated_payoff_high": stated if bounded else None}
+
+
+async def read(db, profile, row_id):
+    return _read_state(profile, row_id, await _state(db, profile, row_id))
 
 
 async def _result(db, profile, row_id, version, *, replayed=False):
@@ -211,7 +214,8 @@ async def save(db, profile, row_id, payload, actor):
         body[RECEIPT] = receipt
         await workspace.stage_draft(db, profile, family, draft, body, actor=actor)
         result = await workspace.publish_version(db, profile, kind="debt_schedule", family_id=family.id,
-            expected_revision=draft.revision, base_version_id=draft.base_version_id, idempotency_key=request_key, actor=actor)
+            expected_revision=draft.revision, base_version_id=draft.base_version_id, idempotency_key=request_key, actor=actor,
+            include_workspace=False)
         version = await db.get(FinancialFormVersion, UUID(result["saved_version"]["id"]))
         projected = (await db.execute(select(DealerDebt).where(DealerDebt.profile_id == profile.id, DealerDebt.id == row_id))).scalar_one()
         # Projection helpers may date a matching amount from its old source.

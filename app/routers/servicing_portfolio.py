@@ -103,9 +103,10 @@ async def list_contract_files(
     search: Annotated[str, Query(max_length=180)] = "",
     offset: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    sort: Literal["newest", "oldest"] = "newest",
 ) -> dict:
     loan, profile = await portfolio.load_servicing_file(db, loan_id, user)
-    return await documents.contract_files(db, loan, profile, search, offset, limit)
+    return await documents.contract_files(db, loan, profile, search, offset, limit, sort)
 
 
 @router.post("/{loan_id}/filed-contracts")

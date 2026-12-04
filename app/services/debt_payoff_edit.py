@@ -46,7 +46,7 @@ async def _state(db, profile, row_id):
 
 async def read(db, profile, row_id):
     state = await _state(db, profile, row_id)
-    base = await balance.read(db, profile, row_id)
+    base = balance._read_state(profile, row_id, state)
     raw, review, selected = state["raw"], state["review"], state["selected"]
     source_files = [file for file in await workspace.source_files_for_profile(db, profile)
         if file.bucket_id == profile.primary_bucket_id and (file.content_type or "").lower() == "application/pdf"
@@ -174,7 +174,8 @@ async def save(db, profile, row_id, payload, actor):
         with actions.reviewed_payoff_transition(db, profile.id, row_id, review):
             await workspace.stage_draft(db, profile, family, draft, body, actor=actor)
         result = await workspace.publish_version(db, profile, kind="debt_schedule", family_id=family.id,
-            expected_revision=draft.revision, base_version_id=draft.base_version_id, idempotency_key=request_key, actor=actor)
+            expected_revision=draft.revision, base_version_id=draft.base_version_id, idempotency_key=request_key, actor=actor,
+            include_workspace=False)
         version = await db.get(FinancialFormVersion, UUID(result["saved_version"]["id"]))
         projected = (await db.execute(select(DealerDebt).where(DealerDebt.profile_id == profile.id, DealerDebt.id == row_id))).scalar_one()
         projected.evidence = {**(projected.evidence or {}), actions.PAYOFF_REVIEW_KEY: review}
