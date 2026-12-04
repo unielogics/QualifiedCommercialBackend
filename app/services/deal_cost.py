@@ -65,6 +65,13 @@ def internal_economics(
         origination_basis = "proposed_amount"
     fees = [f for f in (origination, consulting) if f is not None]
     total_fees = _r2(sum(fees)) if fees else 0.0
+    fee_economics = inputs.get("fee_economics")
+    accepted_fees = inputs.get("accepted_fee_economics")
+    canonical = isinstance(fee_economics, dict) and fee_economics.get("source") == "deal_budget"
+    if canonical:
+        origination, consulting = fee_economics.get("origination_amount"), fee_economics.get("consulting_amount")
+        total_fees = fee_economics.get("total_amount")
+        origination_basis = fee_economics.get("amount_basis")
     schedule = (proposed or {}).get("schedule") or {}
     rows = (proposed or {}).get("schedule_rows") or []
     out: dict[str, Any] = {
@@ -76,19 +83,20 @@ def internal_economics(
         "origination_basis": origination_basis if origination is not None else None,
         "consulting_fee": consulting,
         "total_fees": total_fees,
-        "qc_earnings": optional_float(earnings.total),
-        "net_to_client": _r2(loan_amount - total_fees) if loan_amount else None,
-        "fees_pct_of_loan": _r2(total_fees / loan_amount * 100.0) if loan_amount else None,
+        "qc_earnings": accepted_fees.get("total_amount") if canonical and isinstance(accepted_fees, dict) else optional_float(earnings.total),
+        "fee_economics": fee_economics,
+        "net_to_client": _r2(loan_amount - total_fees) if loan_amount and total_fees is not None else None,
+        "fees_pct_of_loan": _r2(total_fees / loan_amount * 100.0) if loan_amount and total_fees is not None else None,
         "total_interest": schedule.get("total_interest"),
         "client_total_cost": _r2(total_fees + float(schedule.get("total_interest") or 0.0))
-        if schedule
+        if schedule and total_fees is not None
         else total_fees,
         "stated_rate_pct": (proposed or {}).get("rate_pct"),
         "structure_rate_pct": None,
         "effective_rate_pct": None,
         "words": "",
     }
-    if rows and loan_amount:
+    if rows and loan_amount and total_fees is not None:
         from app.services.loan_schedule import schedule_cash_flows
 
         payments = schedule_cash_flows({**schedule, "rows": rows})
@@ -103,17 +111,19 @@ def internal_economics(
     if total_fees and loan_amount:
         pieces = []
         if origination:
-            pieces.append(f"{origination:,.0f} origination ({points:g} points)")
+            pieces.append(f"{origination:,.0f} origination" + (f" ({points:g} points)" if points is not None and not canonical else ""))
         if consulting:
             pieces.append(f"{consulting:,.0f} consulting")
         words.append(
             f"Fees {total_fees:,.0f} ({', '.join(pieces)}), {out['fees_pct_of_loan']:g}% of the loan: "
             f"the client nets {out['net_to_client']:,.0f}."
         )
-    elif loan_amount:
+    elif loan_amount and total_fees is not None:
         words.append(
             "No origination points or consulting fee recorded yet: the client nets the full loan."
         )
+    elif canonical:
+        words.append("Closing fee pricing is incomplete; proceeds and effective cost remain unavailable.")
     if out["effective_rate_pct"] is not None:
         stated = out["stated_rate_pct"]
         structure_rate = out["structure_rate_pct"]

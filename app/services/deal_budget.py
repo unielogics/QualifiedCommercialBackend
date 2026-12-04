@@ -19,6 +19,7 @@ from app.schemas.deal_budget import DealBudgetApply, DealBudgetPatch, DealBudget
 EDIT_ROLES = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
 ZERO = Decimal(0)
 CENT = Decimal(".01")
+_UNSET = object()
 
 
 def number(value):
@@ -922,3 +923,68 @@ async def sync_legacy_write(db, profile, changes, user):
     profile.deal_budget = after
     from app.services.application_profiles import log_profile_action
     await log_profile_action(db, profile, user, "deal_budget.legacy_fee_sync", "Updated deal costs from recorded fee settings", metadata={"before": before, "after": after})
+
+
+async def sync_fee_pricing(db, profile, pricing, user, *, loan_amount=None, term_sheet_amount=_UNSET):
+    """Edit one exact closing-fee row per category under the budget revision lock."""
+    from uuid import uuid4
+
+    from app.schemas.fee_economics import FeePricingPatch
+    from app.services.application_terms import lock_profile_terms
+    from app.services.fee_economics import eligible_row, pricing_editable
+
+    require_staff(user)
+    pricing = FeePricingPatch.model_validate(pricing)
+    with getattr(db, "no_autoflush", nullcontext()):
+        await lock_profile_terms(db, profile.id)
+    if isinstance(db, AsyncSession):
+        await db.refresh(profile, attribute_names=["deal_budget", "financial_plan", "underwriting_term_sheet_amount"])
+    before = snapshot(profile)
+    if before.get("revision", 0) != pricing.expected_budget_revision:
+        raise HTTPException(409, "Deal costs changed; reload before saving fees")
+    if before.get("currency", "USD") != "USD":
+        raise HTTPException(422, "Loan cost budgets use USD; no currency conversion is performed")
+    after = deepcopy(before)
+    for category in ("origination", "consulting"):
+        change = getattr(pricing, category)
+        if change is None:
+            continue
+        rows = [row for row in after["rows"] if eligible_row(row, category) and row.get("enabled", True)]
+        if len(rows) > 1:
+            raise HTTPException(409, "These fees are itemized. Edit their separate closing-cost rows instead of replacing the aggregate.")
+        current = rows[0] if rows else None
+        if current is not None and not pricing_editable(current):
+            raise HTTPException(409, "This fee has a conditional application or another pricing basis. Edit its full closing-cost row.")
+        if change.row_id is not None and (current is None or str(current["id"]) != str(change.row_id)):
+            raise HTTPException(409, "The selected fee row changed; reload before saving")
+        if current is None:
+            current = DealCostRow(id=uuid4(), label="QC origination fee" if category == "origination" else "Consulting fee",
+                category=category, method=change.method, value=change.value, settlement="withheld").model_dump(mode="json")
+            after["rows"].append(current)
+        else:
+            current["method"], current["value"] = change.method, str(change.value) if change.value is not None else None
+            # A changed method no longer has the old scalar setting's meaning.
+            if current.get("legacy_field") and ((category, change.method) not in {("origination", "percent"), ("consulting", "fixed")}):
+                current.pop("legacy_field", None)
+                current.pop("source_ref", None)
+                current["origin"] = "manual"
+            validated = DealCostRow.model_validate(current).model_dump(mode="json")
+            current.clear()
+            current.update(validated)
+    if after == before:
+        return
+    from app.services.fee_economics import pricing_loan_amount
+    # Re-read saved pricing sources under the lock. A combined incoming
+    # accepted amount is only the fallback when no saved gross exists.
+    loan_amount = pricing_loan_amount(profile, loan_amount, **({"term_sheet_amount": term_sheet_amount} if term_sheet_amount is not _UNSET else {}))
+    solution = solve_principal(after, {"amount": loan_amount})
+    if after.get("loan_amount_mode", "gross_loan") != "gross_loan" and solution["status"] == "calculated" and solution["requires_apply"]:
+        raise HTTPException(409, "These fees change the target-net loan principal. Save the budget and shared loan together.")
+    await enforce_origination_cap(db, profile, after, loan_amount)
+    after.update(schema_version=1, revision=before.get("revision", 0) + 1, costs_confirmed=False,
+        updated_at=datetime.now(UTC).isoformat(), updated_by_user_id=str(user.id))
+    profile.deal_budget = after
+    project_legacy(profile, after)
+    from app.services.application_profiles import log_profile_action
+    await log_profile_action(db, profile, user, "deal_budget.fee_pricing_updated", "Updated canonical closing-fee pricing",
+        metadata={"before": before, "after": after})

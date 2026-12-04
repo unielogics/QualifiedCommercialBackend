@@ -50,6 +50,7 @@ from app.services.bucket_evidence import (
 )
 from app.services.capital_readiness import classify_dscr
 from app.services.debt_terms import normalize_terms
+from app.services.fee_economics import projection as fee_projection
 from app.services.loan_dates import loan_dates
 from app.services.loan_progress import loan_progress_fields
 from app.services.local_time import firm_today
@@ -3228,6 +3229,8 @@ async def load_cockpit(db: AsyncSession, profile: ApplicationProfile) -> dict[st
         schedule_state=schedule_state,
         recorded_terms=recorded_terms,
         economics={
+            "fee_economics": fee_projection(profile),
+            "accepted_fee_economics": fee_projection(profile, allow_proposal=False),
             "accepted_amount": getattr(profile, "underwriting_accepted_amount", None),
             "origination_points": getattr(profile, "forecast_fee_points", None),
             "consulting_fee": getattr(profile, "forecast_consulting_fee", None),

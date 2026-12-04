@@ -79,7 +79,7 @@ from app.services.bucket_evidence import (
     statement_months_from_analysis,
     statement_period_month,
 )
-from app.services.deal_economics import calculate_deal_earnings, optional_float
+from app.services.deal_economics import optional_float
 from app.services.dealer_partner_access import (
     REFERRAL_INTAKE_ROLES,
     dealer_partner_intake_is_owned,
@@ -90,6 +90,8 @@ from app.services.extracted_facts import (
     fact_review_group_key,
     pending_review_group_keys,
 )
+from app.services.fee_economics import accepted_earnings
+from app.services.fee_economics import projection as fee_projection
 from app.services.public_identifiers import public_requirement_key
 from app.services.underwriting_intelligence import calculate_dscr
 from app.services.user_access import is_audit_client
@@ -620,12 +622,8 @@ def _apply_extracted_taxonomy(profile, activity, subindustry, industry) -> bool:
     return True
 
 
-def profile_read(profile: ApplicationProfile) -> ApplicationProfileRead:
-    earnings = calculate_deal_earnings(
-        accepted_amount=profile.underwriting_accepted_amount,
-        origination_points=profile.forecast_fee_points,
-        consulting_fee=profile.forecast_consulting_fee,
-    )
+def profile_read(profile: ApplicationProfile, *, include_economics: bool = False) -> ApplicationProfileRead:
+    earnings = accepted_earnings(profile)
     return ApplicationProfileRead(
         id=profile.id,
         client_id=profile.client_id,
@@ -683,11 +681,13 @@ def profile_read(profile: ApplicationProfile) -> ApplicationProfileRead:
         underwriting_notes=profile.underwriting_notes,
         underwriting_updated_by_user_id=profile.underwriting_updated_by_user_id,
         underwriting_updated_at=profile.underwriting_updated_at,
-        forecast_fee_points=profile.forecast_fee_points,
-        origination_fee_points=profile.forecast_fee_points,
-        forecast_consulting_fee=profile.forecast_consulting_fee,
-        forecast_origination_earnings=optional_float(earnings.origination_earnings),
-        forecast_earnings=optional_float(earnings.total),
+        forecast_fee_points=profile.forecast_fee_points if include_economics else None,
+        origination_fee_points=profile.forecast_fee_points if include_economics else None,
+        forecast_consulting_fee=profile.forecast_consulting_fee if include_economics else None,
+        forecast_origination_earnings=optional_float(earnings.origination_earnings) if include_economics else None,
+        forecast_consulting_earnings=optional_float(earnings.consulting_fee) if include_economics else None,
+        forecast_earnings=optional_float(earnings.total) if include_economics else None,
+        fee_economics=fee_projection(profile) if include_economics else None,
         estimated_close_date=profile.estimated_close_date,
         program_selection_mode=profile.program_selection_mode,
         program_selection_locked_at=profile.program_selection_locked_at,

@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import AliasChoices, BaseModel, Field, computed_field, model_validator
 
 from app.schemas.common import ORMModel
+from app.schemas.fee_economics import FeeEconomics
 
 AllocationMode = Literal["client_ach", "bank_direct", "split", "waived"]
 OwnerType = Literal["business", "consumer"]
@@ -516,6 +517,8 @@ class PrivatePlanRead(ORMModel):
 
 
 class DealEconomicsSnapshot(BaseModel):
+    fee_economics: FeeEconomics | None = None
+    source_stamp: str | None = None
     approved_amount: Decimal | None = None
     accepted_amount: Decimal | None = None
     funded_amount: Decimal | None = None

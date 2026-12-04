@@ -255,7 +255,7 @@ from app.services import (
 from app.services.activity_log import log_activity, mark_loan_dirty
 from app.services.application_plaid_sync import sync_item_background
 from app.services.application_profiles import canonical_funding_category
-from app.services.deal_economics import calculate_deal_earnings, optional_float
+from app.services.deal_economics import optional_float
 from app.services.extracted_facts import (
     accepted_review_group_keys,
     canonical_field_key,
@@ -263,6 +263,8 @@ from app.services.extracted_facts import (
     facts_resolved_by_review,
     pending_review_group_keys,
 )
+from app.services.fee_economics import accepted_earnings
+from app.services.fee_economics import projection as fee_projection
 from app.services.financial_workspace_legacy import managed_snapshot, stage_legacy_body
 from app.services.user_access import is_audit_client, is_funding_client
 
@@ -746,11 +748,7 @@ def _underwriting_read(
     financing_projection: dict | None = None,
 ) -> ApplicationUnderwritingRead:
     fee_cap_review = fee_cap_review or {}
-    earnings = calculate_deal_earnings(
-        accepted_amount=profile.underwriting_accepted_amount,
-        origination_points=profile.forecast_fee_points,
-        consulting_fee=profile.forecast_consulting_fee,
-    )
+    earnings = accepted_earnings(profile)
     return ApplicationUnderwritingRead(
         profile_id=profile.id,
         source_kind=source_kind,  # type: ignore[arg-type]
@@ -771,7 +769,9 @@ def _underwriting_read(
         origination_fee_points=profile.forecast_fee_points,
         forecast_consulting_fee=profile.forecast_consulting_fee,
         forecast_origination_earnings=optional_float(earnings.origination_earnings),
+        forecast_consulting_earnings=optional_float(earnings.consulting_fee),
         forecast_earnings=optional_float(earnings.total),
+        fee_economics=fee_projection(profile),
         estimated_close_date=profile.estimated_close_date,
         accepted_at=getattr(profile, "underwriting_accepted_at", None),
         accepted_terms_ref=getattr(profile, "accepted_terms_ref", None),
@@ -891,14 +891,14 @@ async def resolve_application_profile(
 
     profile = await retry_transient_conflicts(db, work, label="application-profiles/resolve")
     await db.refresh(profile)
-    return profiles.profile_read(profile)
+    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}", response_model=ApplicationProfileRead)
 async def get_application_profile(
     profile_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)
 ) -> ApplicationProfileRead:
-    return profiles.profile_read(await profiles.load_profile(db, profile_id, user))
+    return profiles.profile_read(await profiles.load_profile(db, profile_id, user), include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}/use-of-funds", response_model=UseOfFundsRead)
@@ -1115,6 +1115,11 @@ async def apply_underwriting_changes(
     """Write underwriting fields, sync the loan stage and audit. Flushes; the caller commits.
     Shared by the PATCH above and the Production Package term sheet (write-through)."""
     now = datetime.now(UTC)
+    fee_pricing = changes.pop("fee_pricing", None)
+    if fee_pricing is not None:
+        from app.services.deal_budget import sync_fee_pricing
+        await sync_fee_pricing(db, profile, fee_pricing, user, loan_amount=changes.get("accepted_amount"),
+            **({"term_sheet_amount": changes["term_sheet_amount"]} if "term_sheet_amount" in changes else {}))
     before_status = profile.underwriting_status
     before_notes = profile.underwriting_notes
     if "origination_fee_points" in changes:
@@ -1192,6 +1197,10 @@ async def apply_underwriting_changes(
         profile.forecast_consulting_fee = changes["forecast_consulting_fee"]
     if "estimated_close_date" in changes:
         profile.estimated_close_date = changes["estimated_close_date"]
+    if getattr(profile, "deal_budget", None) and {"term_sheet_amount", "accepted_amount"}.intersection(changes):
+        from app.services.deal_budget import enforce_origination_cap, snapshot
+        from app.services.fee_economics import pricing_loan_amount
+        await enforce_origination_cap(db, profile, snapshot(profile), pricing_loan_amount(profile))
     profile.underwriting_updated_by_user_id = user.id
     profile.underwriting_updated_at = now
     if status_value in {"closed_won", "closed_lost", "denied"}:
@@ -2252,14 +2261,26 @@ async def get_application_invitation_status(
     profile = await profiles.load_profile(db, profile_id, user)
     if user.role in {Role.CLIENT, Role.DEALER, Role.VENDOR, Role.LENDER}:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only scoped staff may manage invitations")
-    link = await _profile_room_link(db, profile)
+    # Availability is an ordinary read state, not an instruction to provision
+    # or restore a room. Keep the strict resolver for explicit write actions.
+    link = await client_room.active_link(db, profile.primary_bucket_id) if profile.primary_bucket_id else None
     intake = await db.get(PublicUnderwritingIntake, profile.intake_id) if profile.intake_id else None
-    email = profiles.normalized_email(intake.email if intake else link.recipient_email)
-    signed_in = await client_has_signed_in(db, profile, link)
+    email = profiles.normalized_email(intake.email if intake else link.recipient_email if link else None)
+    signed_in = await client_has_signed_in(db, profile, link) if link else False
+    room_available = link is not None and client_room.link_is_usable(link)
+    unavailable_reason = None
+    if not profile.primary_bucket_id:
+        unavailable_reason = "This file has no application room."
+    elif link is None:
+        unavailable_reason = "This file has no active application room."
+    elif not room_available:
+        unavailable_reason = "This file's application room is expired or unavailable."
     return RoomInvitationStatus(
-        can_resend=bool(email and client_room.link_is_usable(link) and not signed_in),
+        can_resend=bool(email and room_available and not signed_in),
         client_has_signed_in=signed_in,
         recipient_email=email,
+        room_available=room_available,
+        unavailable_reason=unavailable_reason,
     )
 
 
@@ -2278,6 +2299,8 @@ async def send_application_room_reminder(
     if payload.purpose == "invitation":
         from app.services.invitation_access import client_has_signed_in
 
+        if not client_room.link_is_usable(link):
+            raise HTTPException(status.HTTP_409_CONFLICT, "This file has no usable application room")
         # Serialize resend requests for this file, and recheck authentication
         # on the server even if a stale browser still shows the menu item.
         await db.execute(select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update())
@@ -2521,7 +2544,7 @@ async def finalize_application_draft(
     await profiles.log_profile_action(db, profile, user, "draft.finalize", "Finalized the extracted application draft")
     await db.commit()
     await db.refresh(profile)
-    return profiles.profile_read(profile)
+    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.post(
@@ -2645,7 +2668,7 @@ async def mark_application_draft(
     await profiles.log_profile_action(db, profile, user, "draft.start", "Started a resumable evidence-first application draft")
     await db.commit()
     await db.refresh(profile)
-    return profiles.profile_read(profile)
+    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}/intelligence", response_model=ApplicationIntelligenceRead)
@@ -6379,7 +6402,7 @@ async def confirm_application_classification(
     await profiles.log_profile_action(db, profile, user, "classification.confirm", "Changed file classification and queued requirement review", metadata={"before": before, "after": _classification_dict(profile), "revision": profile.classification_revision})
     await db.commit()
     await db.refresh(profile)
-    return profiles.profile_read(profile)
+    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}/audit", response_model=list[UnifiedAuditEvent])

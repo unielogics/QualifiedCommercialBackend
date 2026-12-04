@@ -213,6 +213,16 @@ def _money(cents: int) -> str:
     return f"${cents / 100:,.2f}"
 
 
+def _origination_pricing_display(economics):
+    rows = economics.fee_economics.rows if economics.fee_economics else []
+    selected = [row for row in rows if row.category == "origination" and row.enabled and row.applies is not False]
+    if not selected:
+        return f"{economics.origination_points or 0}%"
+    return " + ".join("Pricing unconfirmed" if row.value is None else
+        f"{row.value:g}% of {row.basis.replace('_', ' ')}" if row.method == "percent" else
+        f"{_money(round(row.value * 100))} flat" for row in selected)
+
+
 def _agreement_text(snapshot: dict[str, Any]) -> str:
     lines = snapshot["fee_lines"]
     line_text = "\n".join(
@@ -222,6 +232,10 @@ def _agreement_text(snapshot: dict[str, Any]) -> str:
         for row in lines
     )
     qc = snapshot["qc_countersignature"]
+    # Reproduce existing signed text byte-for-byte. New source-bound snapshots
+    # can describe flat or percentage fees without relabelling old agreements.
+    origination_label = "Origination fee pricing" if snapshot.get("fee_economics") else "Origination fee percentage"
+    consulting_label = "Consulting fee" if snapshot.get("fee_economics") else "Fixed consulting fee"
     return f"""
 QUALIFIED COMMERCIAL LLC — DEAL-SPECIFIC SUCCESS FEE AGREEMENT
 
@@ -232,8 +246,8 @@ Application file: {snapshot['profile_id']}
 
 1. Exact deal economics
 Accepted financing amount: {snapshot['accepted_amount_display']}
-Origination fee percentage: {snapshot['origination_points_display']}
-Fixed consulting fee: {_money(snapshot['consulting_fee_cents'])}
+{origination_label}: {snapshot['origination_points_display']}
+{consulting_label}: {_money(snapshot['consulting_fee_cents'])}
 
 2. Earned success-fee components
 {line_text}
@@ -395,7 +409,7 @@ async def _agreement_snapshot(
 
     if include_origination_fee:
         await pay.funding_programs.enforce_qc_fee_cap_for_profile(
-            db, profile, profile.forecast_fee_points
+            db, profile, None
         )
 
     allocation = await pay.latest_allocation(db, profile.id, for_update=True)
@@ -410,6 +424,10 @@ async def _agreement_snapshot(
             "Fee allocation changed; reload before preparing the agreement",
         )
     economics = pay.economics_snapshot(profile)
+    if not pay.allocation_source_matches(allocation, economics):
+        raise HTTPException(409, "Closing-fee pricing changed; save a current fee allocation before preparing an agreement")
+    from app.services.fee_economics import require_selected_pricing
+    require_selected_pricing(economics, origination=include_origination_fee, consulting=include_consulting_fee)
     full_origination = economics.origination_fee_cents
     full_consulting = pay._cents(economics.consulting_fee)
     selected, origination_ach, consulting_ach = pay._select_obligation_allocation(
@@ -491,7 +509,9 @@ async def _agreement_snapshot(
             else "Not recorded"
         ),
         "origination_points": str(economics.origination_points or "0"),
-        "origination_points_display": f"{economics.origination_points or 0}%",
+        "origination_points_display": _origination_pricing_display(economics),
+        "fee_economics": economics.fee_economics.model_dump(mode="json") if economics.fee_economics else None,
+        "fee_source_stamp": economics.source_stamp,
         "origination_fee_cents": full_origination if include_origination_fee else 0,
         "consulting_fee_cents": full_consulting if include_consulting_fee else 0,
         "gross_fee_cents": (
@@ -649,6 +669,12 @@ async def prepared_agreement_is_current(
         if cap_review["review_required"]:
             return False
     current = pay.economics_snapshot(profile)
+    if snapshot.get("fee_source_stamp") and snapshot["fee_source_stamp"] != current.source_stamp:
+        return False
+    if snapshot.get("include_origination_fee") and current.origination_fee_cents != int(snapshot.get("origination_fee_cents") or 0):
+        return False
+    if snapshot.get("include_consulting_fee") and pay._cents(current.consulting_fee) != int(snapshot.get("consulting_fee_cents") or 0):
+        return False
     if str(current.accepted_amount or "0") != str(snapshot.get("accepted_amount") or "0"):
         return False
     if str(current.origination_points or "0") != str(snapshot.get("origination_points") or "0"):
