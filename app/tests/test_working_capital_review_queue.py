@@ -134,6 +134,9 @@ async def test_pending_file_is_received_reviewable_and_rescreened_on_first_publi
 
     db.flush.side_effect = assign_profile_id
     receipt = await desk.receive(sample(), request(), db)
+    profile = next(call.args[0] for call in db.add.call_args_list if isinstance(call.args[0], ApplicationProfile))
+    assert profile.forecast_fee_points == 4 and profile.deal_budget["rows"][0]["method"] == "percent"
+    assert profile.deal_budget["rows"][0]["source_ref"] == "qc_fee_default:v1:general"
     row = next(call.args[0] for call in db.add.call_args_list if isinstance(call.args[0], WorkingCapitalReview))
     assert receipt["reference"] == row.id and receipt["screen"] == "review"
     assert row.profile_id == profile_id and row.initial_screening["criteria_version"] is None

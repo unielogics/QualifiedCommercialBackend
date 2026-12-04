@@ -254,6 +254,8 @@ async def receive(payload: ReviewRequest, request: Request, db: Db):
     )
     db.add(profile)
     await db.flush()
+    from app.services.fee_pricing_policy import seed_default_origination
+    seed_default_origination(profile)
     screening = quidity_published_screen.screen_from_policy(published, applicant)
     row = WorkingCapitalReview(
         id=review_id,

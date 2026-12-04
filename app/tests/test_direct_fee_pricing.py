@@ -7,16 +7,18 @@ from uuid import uuid4
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
+from sqlalchemy import select
 
 from app.db import get_db
 from app.dealer_os.models import DealerBusiness
 from app.deps import get_current_user
 from app.enums import Role
-from app.models.application_profile import ApplicationProgramSelection
+from app.models.application_profile import ApplicationProfile, ApplicationProgramSelection
 from app.models.application_terms import ApplicationTermSheet
 from app.models.bucket import Bucket
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.routers import application_profiles as routes
+from app.routers import arf as arf_routes
 from app.schemas.application_profile import ApplicationProgramsPatch
 from app.schemas.deal_budget import DealBudgetPatch
 from app.schemas.funding_program import PublicFundingProgramCatalogItem
@@ -271,3 +273,23 @@ async def test_target_net_fee_change_requires_explicit_atomic_budget_and_princip
     assert error.value.detail["action"] == "open_deal_budget"
     assert error.value.detail["code"] == "fee_pricing_requires_atomic_principal"
     assert env.profile.deal_budget == before and env.profile.financial_plan["new_loan_amount"] == 100000
+
+
+async def test_public_referral_creation_seeds_only_working_qc_pricing_and_retry_preserves_staff_choice(env, monkeypatch):
+    marketing = AsyncMock()
+    monkeypatch.setattr(arf_routes.email_marketing, "enroll", marketing)
+    payload = arf_routes.ReferralCreate(idempotency_key=uuid4(), full_name="Synthetic referral", email="synthetic-referral@example.com", consent=True)
+    response = await arf_routes.save_contact_referral(payload, env.db)
+    assert response["status"] == "received"
+    referral = (await env.db.execute(select(arf_routes.ARFReferral).where(
+        arf_routes.ARFReferral.idempotency_key == str(payload.idempotency_key)))).scalar_one()
+    profile = await env.db.get(ApplicationProfile, referral.profile_id)
+    assert profile.forecast_fee_points == 4 and profile.underwriting_accepted_amount is None
+    assert profile.deal_budget["rows"][0]["method"] == "percent"
+    assert profile.deal_budget["rows"][0]["source_ref"] == "qc_fee_default:v1:general"
+    profile.deal_budget = {**profile.deal_budget, "rows": [cost(method="fixed", value=5000)]}
+    await env.db.commit()
+    before = deepcopy(profile.deal_budget)
+    await arf_routes.save_contact_referral(payload, env.db)
+    assert profile.deal_budget == before
+    marketing.assert_awaited_once()
