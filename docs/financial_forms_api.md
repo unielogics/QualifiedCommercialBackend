@@ -341,3 +341,23 @@ explicit document-selection actions retain their scoped validation workflow.
 Repeated identical UUID requests replay their receipt; stale or changed
 requests return 409. Financial illustrations show only quote amount, basis
 and dates; internal notes and actor audit remain private.
+
+### Explicit online-form collection
+
+`POST /application-profiles/{profile_id}/file-requests` accepts an optional
+`collection_mode` on each item. `"form"` creates a `complete_form` borrower
+task with the registry's `form_kind`; `"document"` requests an upload. Omit
+the field to preserve existing behavior and existing retry fingerprints.
+
+Explicit forms require `quantity: 1` and `unit: "files"`. Supported types are
+`profit_and_loss` (or `p_and_l`), `balance_sheet`, `debt_schedule`,
+`real_estate_schedule`, and `operating_plan`. Unsupported combinations return
+422 instead of silently requesting a PDF. PFS form mode is rejected: use the
+existing owner-specific personal financial statement request/share action.
+Ordinary PFS upload requests remain supported.
+
+The existing room/PIN-scoped collection-task form-link route opens the
+corresponding online form and rechecks the task's profile, approval and open
+borrower state. Requests retain the normal audit, retry, cancellation and
+notification workflow; `notify: false` creates the request without delivery.
+No draft or candidate adjustment becomes accepted financial data by request.

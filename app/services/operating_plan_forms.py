@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from sqlalchemy import select
 
 from app.models.bucket import BucketRequestedDocument
@@ -18,14 +20,36 @@ async def requested_slot(db, profile):
         return None
     slots = (await db.execute(select(BucketRequestedDocument).where(
         BucketRequestedDocument.bucket_id == profile.primary_bucket_id,
+        BucketRequestedDocument.status.notin_(["closed", "not_applicable"]),
+    ).order_by(
+        BucketRequestedDocument.created_at, BucketRequestedDocument.id,
     ))).scalars().all()
+    matches = []
     for slot in slots:
-        source = slot.requirement_source or {}
-        config = source.get("collection_config") or {}
+        if slot.status in {"closed", "not_applicable"} or getattr(slot, "requires_signature", False):
+            continue
+        source = slot.requirement_source if isinstance(slot.requirement_source, dict) else {}
+        config = source.get("collection_config") if isinstance(source.get("collection_config"), dict) else {}
+        if source.get("cancelled_at") or source.get("inactive_definition") or source.get("redirect_requirement_key"):
+            continue
+        if any(value not in {None, "", KIND} for value in (config.get("form_kind"), source.get("form_kind"))):
+            continue
         if (slot.requirement_key == REQUIREMENT_KEY or config.get("form_kind") == KIND
                 or source.get("form_kind") == KIND):
-            return slot
-    return None
+            priority = 0 if slot.requirement_key == REQUIREMENT_KEY else 1
+        elif not slot.requirement_key and not config and not source.get("file_request_id") and str(slot.category or "").casefold() == "financials":
+            from app.services.bucket_evidence import filename_evidence_classification
+
+            if filename_evidence_classification(slot.name or "") != KIND:
+                continue
+            priority = 2
+        else:
+            continue
+        at = slot.created_at
+        if at is not None and at.tzinfo is None:
+            at = at.replace(tzinfo=UTC)
+        matches.append((priority, at or datetime.max.replace(tzinfo=UTC), str(slot.id), slot))
+    return min(matches, key=lambda item: item[:3])[-1] if matches else None
 
 
 async def ensure_workspace(db, profile, *, actor=None):
