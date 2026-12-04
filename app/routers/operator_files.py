@@ -1347,7 +1347,14 @@ async def _decorate_pipeline_state(
             row.forecast_earnings = forecast_earnings
             if profile:
                 row.forecast_earnings = optional_float(earnings.total) if earnings else None
-                row.fee_economics = fee_projection(profile, proposal_amount=row.forecast_amount)
+                row.fee_economics = fee_projection(profile, requested_amount=row.requested_amount)
+            else:
+                from app.services.fee_pricing_policy import unmaterialized_projection
+                row.fee_economics = unmaterialized_projection(row.source_id, row.requested_amount)
+                row.forecast_fee_points = row.fee_economics["origination_pricing"]["value"]
+                row.origination_fee_points = row.forecast_fee_points
+                # A requested payout preview is never an accepted-earnings forecast.
+                row.forecast_earnings = None
         else:
             row.forecast_amount_basis = None
             row.forecast_amount = None

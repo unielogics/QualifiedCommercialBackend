@@ -20,6 +20,7 @@ from app.models.funding_program import (
 )
 from app.models.user import User
 from app.schemas.funding_program import (
+    INTERNAL_FUNDING_PROGRAM_KEYS,
     FundingProgramCatalogItem,
     FundingProgramCommercialTermsCreate,
     FundingProgramCommercialTermsRead,
@@ -355,7 +356,18 @@ async def published_qc_fee_cap_for_profile(
         .scalars()
         .all()
     )
-    if is_mca:
+    if not selected_keys:
+        from app.models.application_terms import ApplicationTermSheet
+        # The current version's exact product is stronger provenance than a
+        # broad intake category; no amount/tenor inference is used.
+        current_key = (await db.execute(select(ApplicationTermSheet.program_key).where(
+            ApplicationTermSheet.profile_id == profile.id, ApplicationTermSheet.is_current.is_(True),
+        ))).scalar_one_or_none()
+        if current_key:
+            selected_keys.add(current_key)
+    # Explicitly selected programs define this financing. Its intake category
+    # must not silently add another product's limits after staff changes program.
+    if is_mca and not selected_keys:
         selected_keys.add("mca_refinance")
     if not selected_keys:
         return None
@@ -492,7 +504,7 @@ def _validate_mca_commercial_limits(program_key: str, values: Any) -> None:
 async def public_catalog(db: AsyncSession) -> list[PublicFundingProgramCatalogItem]:
     # Counterparty-specific identities belong only in the authenticated desk.
     # Public business-capital copy has a separate, source-free projection.
-    rows = [row for row in await catalog_rows(db) if not row.program_key.startswith("arf_")]
+    rows = [row for row in await catalog_rows(db) if not row.program_key.startswith("arf_") and row.program_key not in INTERNAL_FUNDING_PROGRAM_KEYS]
     scopes = await scopes_by_program(db, [row.id for row in rows])
     terms = await commercial_terms_by_program(db, [row.id for row in rows], include_drafts=False)
     return [

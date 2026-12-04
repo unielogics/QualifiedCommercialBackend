@@ -1711,13 +1711,32 @@ async def _auto_select(
 _UNAVAILABLE_CRITERIA_REASON = "Criteria were unavailable when selected; remove and reselect this program to adopt corrected published criteria before qualification."
 
 
+def selection_signature(profile, selections):
+    value = {"mode": profile.program_selection_mode, "selections": sorted(
+        [(str(item.id), item.program_key, str(item.playbook_id) if item.playbook_id else None,
+          item.playbook_version) for item in selections], key=lambda item: item[0])}
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 async def set_programs(
     db: AsyncSession,
     profile: ApplicationProfile,
     payload: ApplicationProgramsPatch,
     user: User,
-) -> None:
+) -> dict | None:
+    # Match readiness's bucket-before-profile lock order. The identity map must
+    # also be refreshed after waiting before checking a displayed revision.
+    if isinstance(db, AsyncSession):
+        with db.no_autoflush:
+            if profile.primary_bucket_id is not None:
+                await db.execute(select(Bucket.id).where(Bucket.id == profile.primary_bucket_id).with_for_update())
+            await db.execute(select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update())
+        await db.refresh(profile, attribute_names=["program_selection_mode", "program_selection_locked_at", "program_selection_locked_by_user_id", "deal_budget", "forecast_fee_points", "forecast_consulting_fee"])
+    from app.services.deal_budget import snapshot as budget_snapshot
+    before_fee_budget = budget_snapshot(profile)
     active = await active_selections(db, profile.id)
+    if payload.expected_selection_signature is not None and payload.expected_selection_signature != selection_signature(profile, active):
+        raise HTTPException(409, "Selected programs changed; reload before saving")
     timestamp = now()
     if payload.return_to_ai:
         for selection in active:
@@ -1727,8 +1746,12 @@ async def set_programs(
         profile.program_selection_locked_at = None
         profile.program_selection_locked_by_user_id = None
         await db.flush()
-        await _auto_select(db, profile, await published_candidates(db, profile))
-        return
+        selected = await _auto_select(db, profile, await published_candidates(db, profile))
+        from app.services.fee_pricing_policy import default_context, seed_default_origination
+        keys = [item.program_key for item in selected]
+        context = await default_context(db, profile, program_keys=keys) if isinstance(db, AsyncSession) else (None, None)
+        changed = seed_default_origination(profile, keys, actor_user_id=user.id, default_percent=context[0], default_program_key=context[1])
+        return {"before": before_fee_budget, "after": budget_snapshot(profile)} if changed else None
 
     wanted = list(dict.fromkeys(key.strip() for key in payload.program_keys if key.strip()))
     if any(key.startswith("arf_") for key in wanted):
@@ -1789,6 +1812,10 @@ async def set_programs(
     profile.program_selection_locked_at = timestamp
     profile.program_selection_locked_by_user_id = user.id
     await db.flush()
+    from app.services.fee_pricing_policy import default_context, seed_default_origination
+    context = await default_context(db, profile, program_keys=wanted) if isinstance(db, AsyncSession) else (None, None)
+    changed = seed_default_origination(profile, wanted, actor_user_id=user.id, default_percent=context[0], default_program_key=context[1])
+    return {"before": before_fee_budget, "after": budget_snapshot(profile)} if changed else None
 
 
 def _selection_criteria_blockers(selection, candidate):
@@ -4420,6 +4447,7 @@ async def get_program_readiness(
         profile_id=profile.id,
         lending_applicable=lending_applicable,
         selection_mode=profile.program_selection_mode,
+        selection_signature=selection_signature(profile, stored_selections),
         selections=[
             ApplicationProgramSelectionRead(
                 id=item.id,

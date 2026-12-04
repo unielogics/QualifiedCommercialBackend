@@ -318,6 +318,7 @@ class ApplicationProgramReadiness(BaseModel):
     profile_id: UUID
     lending_applicable: bool = True
     selection_mode: Literal["auto", "manual"] = "auto"
+    selection_signature: str | None = None
     selections: list[ApplicationProgramSelectionRead] = Field(default_factory=list)
     evidence_policies: list[EvidencePolicySelectionRead] = Field(default_factory=list)
     candidates: list[ProgramFitCandidate] = Field(default_factory=list)
@@ -349,6 +350,7 @@ class ApplicationProgramsPatch(BaseModel):
     return_to_ai: bool = False
     confirmed: Literal[True]
     reason: str | None = Field(default=None, max_length=1000)
+    expected_selection_signature: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def _validate_program_action(self) -> ApplicationProgramsPatch:

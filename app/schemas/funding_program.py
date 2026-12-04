@@ -10,6 +10,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from app.schemas.requirement_review import DocumentReviewChecks
 
 PRIVATE_WORKING_CAPITAL_KEY = "quidity_working_capital"
+INTERNAL_FUNDING_PROGRAM_KEYS = frozenset({"private_funding"})
+PRIVATE_COMMERCIAL_PROGRAM_KEYS = INTERNAL_FUNDING_PROGRAM_KEYS | {PRIVATE_WORKING_CAPITAL_KEY}
 
 
 class FundingProgramScopeRead(BaseModel):
@@ -154,7 +156,7 @@ class PublicFundingProgramCatalogItem(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def withhold_private_terms(cls, values):
-        if isinstance(values, dict) and values.get("program_key") == PRIVATE_WORKING_CAPITAL_KEY:
+        if isinstance(values, dict) and values.get("program_key") in PRIVATE_COMMERCIAL_PROGRAM_KEYS:
             return {**values, "commercial_terms": None}
         return values
 

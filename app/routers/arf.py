@@ -167,6 +167,8 @@ async def save_contact_referral(
     )
     db.add(profile)
     await db.flush()
+    from app.services.fee_pricing_policy import seed_default_origination
+    seed_default_origination(profile)
     attribution = {key: value for key, value in {
         "source": payload.source, "campaign": payload.campaign, "partner": payload.partner,
         "processing_activity": merchant_context,

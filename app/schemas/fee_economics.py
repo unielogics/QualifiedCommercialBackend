@@ -46,6 +46,8 @@ class FeePricingControl(BaseModel):
     method: Literal["fixed", "percent"]
     value: float | None
     editable: bool
+    origin: str | None = None
+    source_ref: str | None = None
 
 
 class FeeEconomicsRow(BaseModel):
@@ -67,7 +69,7 @@ class FeeEconomics(BaseModel):
     source: Literal["deal_budget", "legacy"]
     budget_revision: int
     currency: str | None
-    amount_basis: Literal["accepted_amount", "proposal_amount", "unavailable"]
+    amount_basis: Literal["accepted_amount", "proposal_amount", "requested_amount", "unavailable"]
     basis_amount: float | None
     pricing_loan_amount: float | None = None
     origination_amount: float | None
@@ -78,3 +80,10 @@ class FeeEconomics(BaseModel):
     rows: list[FeeEconomicsRow]
     origination_pricing: FeePricingControl | None
     consulting_pricing: FeePricingControl | None
+
+
+class FeePricingRead(BaseModel):
+    fee_economics: FeeEconomics
+    default_origination_percent: float
+    default_program_key: str | None
+    qc_fee_cap_percent: float | None
