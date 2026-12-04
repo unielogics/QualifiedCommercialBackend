@@ -13,6 +13,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from app.schemas.fee_economics import FeeEconomics, FeePricingPatch
+
 UnifiedVertical = Literal["real_estate", "main_street", "dealer", "mca"]
 UnifiedOrigin = Literal["console", "agent", "rep", "dealer", "ai_intake"]
 UnifiedSourceKind = Literal["deal", "loan", "intake", "bucket", "dealer"]
@@ -150,9 +152,11 @@ class UnifiedFileRow(BaseModel):
     origination_fee_points: float | None = None
     forecast_consulting_fee: float | None = None
     forecast_origination_earnings: float | None = None
+    forecast_consulting_earnings: float | None = None
     forecast_amount: float | None = None
     forecast_amount_basis: Literal["requested", "approved", "funded"] | None = None
     forecast_earnings: float | None = None
+    fee_economics: FeeEconomics | None = None
     estimated_close_date: date | None = None
     approved_dscr: float | None = None
     funding_opportunity: dict | None = None
@@ -315,6 +319,7 @@ class PipelineMoveResult(BaseModel):
 
 
 class UnifiedFileEconomicsPatch(BaseModel):
+    fee_pricing: FeePricingPatch | None = None
     accepted_amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     forecast_fee_points: float | None = Field(
         default=None, ge=0, le=100, allow_inf_nan=False
@@ -330,6 +335,8 @@ class UnifiedFileEconomicsPatch(BaseModel):
 
     @model_validator(mode="after")
     def matching_origination_point_aliases(self) -> UnifiedFileEconomicsPatch:
+        if self.fee_pricing is not None and self.model_fields_set & {"forecast_fee_points", "origination_fee_points", "forecast_consulting_fee"}:
+            raise ValueError("Use fee_pricing or legacy fee settings, not both")
         if (
             "forecast_fee_points" in self.model_fields_set
             and "origination_fee_points" in self.model_fields_set
@@ -354,9 +361,11 @@ class UnifiedFileEconomicsRead(BaseModel):
     origination_fee_points: float | None = None
     forecast_consulting_fee: float | None = None
     forecast_origination_earnings: float | None = None
+    forecast_consulting_earnings: float | None = None
     forecast_amount: float | None = None
     forecast_amount_basis: Literal["requested", "approved", "funded"] | None = None
     forecast_earnings: float | None = None
+    fee_economics: FeeEconomics | None = None
     estimated_close_date: date | None = None
     qc_fee_cap_percent: float | None = None
     qc_fee_review_required: bool = False

@@ -80,7 +80,8 @@ from app.schemas.payments import (
 )
 from app.services import funding_programs, notifications
 from app.services import production_term_structure as term_structure
-from app.services.deal_economics import calculate_deal_earnings
+from app.services.fee_economics import accepted_earnings, require_selected_pricing
+from app.services.fee_economics import projection as fee_projection
 
 MANAGE_ROLES = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
 READ_ROLES = MANAGE_ROLES | {Role.BROKER, Role.FIELD_REP}
@@ -551,7 +552,16 @@ async def latest_allocation(
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
-def allocation_response(row: FeeAllocationVersion, *, current_gross_cents: int) -> FeeAllocationResponse:
+def _allocation_source_hash(allocation, source_stamp):
+    return _canonical_hash({"allocation": allocation, "fee_source_stamp": source_stamp})
+
+
+def allocation_source_matches(row, economics):
+    return row.gross_fee_cents == economics.gross_fee_cents and row.allocation_sha256 in {
+        _canonical_hash(row.allocation or {}), _allocation_source_hash(row.allocation or {}, economics.source_stamp)}
+
+
+def allocation_response(row: FeeAllocationVersion, *, current_gross_cents: int, current_source_stamp: str | None = None) -> FeeAllocationResponse:
     values = row.allocation or {}
     assigned = sum(int(values.get(key, 0) or 0) for key in (
         "client_ach_cents", "bank_direct_cents", "external_cents", "deferred_cents", "waived_cents"
@@ -580,7 +590,8 @@ def allocation_response(row: FeeAllocationVersion, *, current_gross_cents: int) 
         waived_amount=int(values.get("waived_cents", 0) or 0) / 100,
         unallocated_amount=(row.gross_fee_cents - assigned) / 100,
         is_balanced=assigned == row.gross_fee_cents,
-        is_current=row.gross_fee_cents == current_gross_cents,
+        is_current=row.gross_fee_cents == current_gross_cents and (current_source_stamp is None
+            or row.allocation_sha256 in {_canonical_hash(values), _allocation_source_hash(values, current_source_stamp)}),
         updated_at=row.updated_at,
     )
 
@@ -594,6 +605,7 @@ async def save_fee_allocation(
 ) -> FeeAllocationVersion:
     await _lock_profile(db, profile.id)
     economics = economics_snapshot(profile)
+    require_selected_pricing(economics, origination=True, consulting=True)
     allocation = _patch_allocation_dict(payload)
     if sum(allocation.values()) != economics.gross_fee_cents:
         raise HTTPException(
@@ -613,6 +625,8 @@ async def save_fee_allocation(
         and latest.collection_mode == payload.collection_mode
         and latest.origination_client_ach_cents == origination_client_ach_cents
         and latest.consulting_client_ach_cents == consulting_client_ach_cents
+        and latest.gross_fee_cents == economics.gross_fee_cents
+        and latest.allocation_sha256 == _allocation_source_hash(allocation, economics.source_stamp)
     ):
         return latest
     if payload.expected_record_version and (
@@ -671,7 +685,7 @@ async def save_fee_allocation(
         origination_client_ach_cents=origination_client_ach_cents,
         consulting_client_ach_cents=consulting_client_ach_cents,
         allocation=allocation,
-        allocation_sha256=_canonical_hash(allocation),
+        allocation_sha256=_allocation_source_hash(allocation, economics.source_stamp),
         reason=payload.reason,
         created_by_user_id=actor.id,
     )
@@ -1174,12 +1188,11 @@ async def fee_lines_have_current_governing_agreements(
 
 
 def economics_snapshot(profile: ApplicationProfile) -> DealEconomicsSnapshot:
-    earnings = calculate_deal_earnings(
-        accepted_amount=profile.underwriting_accepted_amount,
-        origination_points=profile.forecast_fee_points,
-        consulting_fee=profile.forecast_consulting_fee,
-    )
+    earnings = accepted_earnings(profile)
+    fees = fee_projection(profile, allow_proposal=False)
     return DealEconomicsSnapshot(
+        fee_economics=fees,
+        source_stamp=_canonical_hash(fees),
         approved_amount=profile.underwriting_approved_amount,
         accepted_amount=earnings.accepted_amount,
         funded_amount=profile.underwriting_funded_amount,
@@ -1200,7 +1213,7 @@ async def create_fee_obligation(
 ) -> FeeObligation:
     await _lock_profile(db, profile.id)
     fee_cap_review = await funding_programs.enforce_qc_fee_cap_for_profile(
-        db, profile, profile.forecast_fee_points
+        db, profile, None
     )
     existing = await current_obligation(db, profile.id, for_update=True)
     if existing and existing.status in {"processing", "partially_collected", "collected"}:
@@ -1215,6 +1228,7 @@ async def create_fee_obligation(
         }
     )
     full_origination_cents = economics.origination_fee_cents
+    require_selected_pricing(economics, origination=payload.include_origination_fee, consulting=payload.include_consulting_fee)
     full_consulting_cents = _cents(economics.consulting_fee)
     origination_cents = full_origination_cents if payload.include_origination_fee else 0
     consulting_cents = full_consulting_cents if payload.include_consulting_fee else 0
@@ -1266,6 +1280,8 @@ async def create_fee_obligation(
             consulting_client_ach_cents=direct_consulting_ach,
         )
     elif latest_plan:
+        if not allocation_source_matches(latest_plan, economics):
+            raise HTTPException(409, "Closing-fee pricing changed; save a current fee allocation before preparing an obligation")
         allocation = {key: int(value or 0) for key, value in latest_plan.allocation.items()}
         collection_mode = latest_plan.collection_mode
         origination_client_ach_cents, consulting_client_ach_cents = _component_client_ach_split(
@@ -1469,7 +1485,7 @@ async def create_fee_obligation(
         origination_client_ach_cents=origination_client_ach_cents,
         consulting_client_ach_cents=consulting_client_ach_cents,
         allocation=allocation,
-        allocation_sha256=_canonical_hash(allocation),
+        allocation_sha256=_allocation_source_hash(allocation, economics.source_stamp),
         reason=payload.reason,
         created_by_user_id=actor.id,
     )
@@ -1880,13 +1896,16 @@ async def fee_obligation_snapshot_blockers(
                 "QC origination/success fee exceeds the published program cap; review and replace the fee obligation"
             )
         current = economics_snapshot(profile)
+        previous_source_stamp = (getattr(obligation, "economics_snapshot", None) or {}).get("source_stamp")
+        if previous_source_stamp and previous_source_stamp != current.source_stamp:
+            blockers.append("Closing-fee pricing changed; prepare a new fee obligation")
         if obligation.origination_fee_cents and (
             _cents(obligation.accepted_amount) != _cents(current.accepted_amount)
             or Decimal(str(obligation.origination_points or 0)).quantize(Decimal("0.0001"))
             != Decimal(str(current.origination_points or 0)).quantize(Decimal("0.0001"))
             or obligation.origination_fee_cents != current.origination_fee_cents
         ):
-            blockers.append("Accepted amount or origination percentage changed; prepare a new fee obligation")
+            blockers.append("Accepted amount or origination fee changed; prepare a new fee obligation")
         if obligation.consulting_fee_cents != (
             _cents(current.consulting_fee) if obligation.consulting_fee_cents else 0
         ):
@@ -4820,7 +4839,7 @@ async def build_summary(
         origination_fee=economics.origination_fee_cents / 100,
         consulting_fee=float(economics.consulting_fee or 0),
         gross_expected_fee=economics.gross_fee_cents / 100,
-        allocation=allocation_response(allocation_row, current_gross_cents=economics.gross_fee_cents) if allocation_row else None,
+        allocation=allocation_response(allocation_row, current_gross_cents=economics.gross_fee_cents, current_source_stamp=economics.source_stamp) if allocation_row else None,
         obligation=obligation_response,
         funding_confirmation=ActualFundingConfirmationResponse(
             id=confirmation.id,

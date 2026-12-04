@@ -412,7 +412,7 @@ async def put_fee_allocation(
     await db.commit()
     await db.refresh(row)
     economics = pay.economics_snapshot(profile)
-    return pay.allocation_response(row, current_gross_cents=economics.gross_fee_cents)
+    return pay.allocation_response(row, current_gross_cents=economics.gross_fee_cents, current_source_stamp=economics.source_stamp)
 
 
 @router.post(

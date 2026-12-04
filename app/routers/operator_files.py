@@ -98,6 +98,8 @@ from app.services.dealer_partner_access import (
     REFERRAL_PARTNER_ROLES,
     require_dealer_partner_standing,
 )
+from app.services.fee_economics import accepted_earnings
+from app.services.fee_economics import projection as fee_projection
 from app.services.operator_file_links import (
     active_links_for_sources,
     queue_link_change_review,
@@ -1322,14 +1324,11 @@ async def _decorate_pipeline_state(
             if can_view_economics and profile
             else None
         )
-        earnings = calculate_deal_earnings(
-            accepted_amount=row.accepted_amount,
-            origination_points=row.forecast_fee_points,
-            consulting_fee=row.forecast_consulting_fee,
-        )
+        earnings = accepted_earnings(profile) if can_view_economics and profile else None
         row.forecast_origination_earnings = optional_float(
-            earnings.origination_earnings
+            earnings.origination_earnings if earnings else None
         )
+        row.forecast_consulting_earnings = optional_float(earnings.consulting_fee) if earnings else None
         row.estimated_close_date = (
             profile.estimated_close_date if can_view_economics and profile else None
         )
@@ -1346,6 +1345,9 @@ async def _decorate_pipeline_state(
             row.forecast_amount_basis = basis  # type: ignore[assignment]
             row.forecast_amount = forecast_amount
             row.forecast_earnings = forecast_earnings
+            if profile:
+                row.forecast_earnings = optional_float(earnings.total) if earnings else None
+                row.fee_economics = fee_projection(profile, proposal_amount=row.forecast_amount)
         else:
             row.forecast_amount_basis = None
             row.forecast_amount = None
@@ -1551,9 +1553,11 @@ def _economics_read(
         origination_fee_points=row.forecast_fee_points,
         forecast_consulting_fee=row.forecast_consulting_fee,
         forecast_origination_earnings=row.forecast_origination_earnings,
+        forecast_consulting_earnings=getattr(row, "forecast_consulting_earnings", None),
         forecast_amount=row.forecast_amount,
         forecast_amount_basis=row.forecast_amount_basis,
         forecast_earnings=row.forecast_earnings,
+        fee_economics=getattr(row, "fee_economics", None),
         estimated_close_date=row.estimated_close_date,
         qc_fee_cap_percent=fee_cap_review.get("qc_fee_cap_percent"),  # type: ignore[arg-type]
         qc_fee_review_required=bool(fee_cap_review.get("review_required")),
@@ -1583,6 +1587,10 @@ async def update_operator_file_economics(
     from app.services.coverage_closing import guard_legacy_edit
 
     await guard_legacy_edit(db, profile, changes)
+    fee_pricing = changes.pop("fee_pricing", None)
+    if fee_pricing is not None:
+        from app.services.deal_budget import sync_fee_pricing
+        await sync_fee_pricing(db, profile, fee_pricing, user, loan_amount=changes.get("accepted_amount"))
     if "origination_fee_points" in changes:
         alias_value = changes.pop("origination_fee_points")
         changes.setdefault("forecast_fee_points", alias_value)
@@ -1612,6 +1620,10 @@ async def update_operator_file_economics(
         profile.underwriting_funded_amount = (
             Decimal(str(value)) if value is not None else None
         )
+    if "accepted_amount" in changes and getattr(profile, "deal_budget", None):
+        from app.services.deal_budget import enforce_origination_cap, snapshot
+        from app.services.fee_economics import pricing_loan_amount
+        await enforce_origination_cap(db, profile, snapshot(profile), pricing_loan_amount(profile))
     if changes:
         profile.underwriting_updated_by_user_id = user.id
         profile.underwriting_updated_at = datetime.now(UTC)

@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.schemas.capital_readiness import CapitalReadinessRead
+from app.schemas.fee_economics import FeeEconomics, FeePricingPatch
 from app.schemas.requirement_review import DocumentReviewCheck
 
 ApplicationSourceKind = Literal["deal", "loan", "intake", "dealer"]
@@ -111,7 +112,9 @@ class ApplicationProfileRead(BaseModel):
     origination_fee_points: float | None = None
     forecast_consulting_fee: float | None = None
     forecast_origination_earnings: float | None = None
+    forecast_consulting_earnings: float | None = None
     forecast_earnings: float | None = None
+    fee_economics: FeeEconomics | None = None
     estimated_close_date: date | None = None
     program_selection_mode: Literal["auto", "manual"] = "auto"
     program_selection_locked_at: datetime | None = None
@@ -463,7 +466,9 @@ class ApplicationUnderwritingRead(BaseModel):
     origination_fee_points: float | None = None
     forecast_consulting_fee: float | None = None
     forecast_origination_earnings: float | None = None
+    forecast_consulting_earnings: float | None = None
     forecast_earnings: float | None = None
+    fee_economics: FeeEconomics | None = None
     estimated_close_date: date | None = None
     #: When the acceptance was recorded and which terms it answered.
     accepted_at: datetime | None = None
@@ -491,6 +496,7 @@ class MarketplacePublicationRead(BaseModel):
 
 
 class ApplicationUnderwritingPatch(BaseModel):
+    fee_pricing: FeePricingPatch | None = None
     underwriting_status: UnderwritingLifecycleStatus | None = None
     approved_amount: float | None = Field(default=None, ge=0)
     accepted_amount: float | None = Field(default=None, ge=0, allow_inf_nan=False)
@@ -517,6 +523,8 @@ class ApplicationUnderwritingPatch(BaseModel):
 
     @model_validator(mode="after")
     def matching_origination_point_aliases(self) -> ApplicationUnderwritingPatch:
+        if self.fee_pricing is not None and self.model_fields_set & {"forecast_fee_points", "origination_fee_points", "forecast_consulting_fee"}:
+            raise ValueError("Use fee_pricing or legacy fee settings, not both")
         if (
             "forecast_fee_points" in self.model_fields_set
             and "origination_fee_points" in self.model_fields_set
@@ -1105,6 +1113,8 @@ class RoomInvitationStatus(BaseModel):
     can_resend: bool
     client_has_signed_in: bool
     recipient_email: str | None = None
+    room_available: bool = True
+    unavailable_reason: str | None = None
 
 
 class RoomReminderCreate(BaseModel):

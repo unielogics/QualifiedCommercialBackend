@@ -13,6 +13,7 @@ from app.enums import (
     CalendarEventStatus,
 )
 from app.schemas.common import ORMModel
+from app.schemas.fee_economics import FeeEconomics
 
 
 class CalendarEventCreate(BaseModel):
@@ -172,7 +173,9 @@ class CalendarWorkspaceEvent(BaseModel):
     origination_fee_points: float | None = None
     forecast_consulting_fee: float | None = None
     forecast_origination_earnings: float | None = None
+    forecast_consulting_earnings: float | None = None
     forecast_earnings: float | None = None
+    fee_economics: FeeEconomics | None = None
 
 
 class CalendarWorkspaceMetrics(BaseModel):

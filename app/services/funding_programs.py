@@ -323,15 +323,8 @@ async def commercial_terms_by_program(
 async def published_qc_fee_cap_for_profile(
     db: AsyncSession, profile: ApplicationProfile
 ) -> float | None:
-    """Return the strictest applicable published QC fee cap.
+    """Return only explicitly configured, applicable published program limits."""
 
-    MCA is a funding intent, not a business type. The explicit funding category
-    and selected canonical programs therefore both participate. A 3% fallback
-    is deliberate fail-closed protection while legacy MCA files are backfilled
-    to the versioned commercial-terms ledger.
-    """
-
-    mca_keys = {"mca_refinance", "revenue_based_financing"}
     mca_category_aliases = {
         "mca",
         "mca_refi",
@@ -349,14 +342,13 @@ async def published_qc_fee_cap_for_profile(
     vertical_key = (getattr(profile, "vertical", None) or "").strip().casefold()
     is_mca = funding_key in mca_category_aliases or vertical_key in mca_vertical_aliases
     if not hasattr(db, "execute"):
-        return 3.0 if is_mca else None
+        return None
     selected_keys = set(
         (
             await db.execute(
                 select(ApplicationProgramSelection.program_key).where(
                     ApplicationProgramSelection.profile_id == profile.id,
                     ApplicationProgramSelection.removed_at.is_(None),
-                    ApplicationProgramSelection.program_key.in_(mca_keys),
                 )
             )
         )
@@ -385,10 +377,7 @@ async def published_qc_fee_cap_for_profile(
         .scalars()
         .all()
     )
-    # Published catalog data may contain a legacy value above the approved
-    # ceiling. It remains historical, while every new write still fails closed
-    # at 3%.
-    return min([3.0, *(float(value) for value in caps)])
+    return min(float(value) for value in caps) if caps else None
 
 
 async def qc_fee_cap_review_for_profile(
@@ -401,6 +390,14 @@ async def qc_fee_cap_review_for_profile(
 
     cap = await published_qc_fee_cap_for_profile(db, profile)
     points_value = profile.forecast_fee_points if proposed_points is None else proposed_points
+    unresolved = False
+    if proposed_points is None and getattr(profile, "deal_budget", None):
+        from app.services.deal_budget import origination_points, snapshot
+        from app.services.fee_economics import pricing_loan_amount
+        amount = pricing_loan_amount(profile)
+        points_value, unresolved = origination_points(snapshot(profile), amount)
+        if unresolved:
+            points_value = None
     points = float(points_value) if points_value is not None else None
     review_required = bool(cap is not None and points is not None and points > cap)
     return {
@@ -408,6 +405,7 @@ async def qc_fee_cap_review_for_profile(
         "qc_fee_cap_percent": cap,
         "current_qc_fee_percent": points,
         "review_required": review_required,
+        "requires_loan_or_pricing": unresolved,
         "reason": "legacy_qc_fee_above_published_cap" if review_required else None,
         "fee_label": "QC origination/success fee",
         "separate_from": ["borrower_apr", "factor_rate", "lender_fees", "consulting_fees"],
@@ -432,7 +430,7 @@ async def enforce_qc_fee_cap_for_profile(
                 "field": field,
                 "maximum": review["qc_fee_cap_percent"],
                 "current": review["current_qc_fee_percent"],
-                "program": "mca_or_mca_refinance",
+                "program": "configured_funding_program",
                 "review_required": True,
                 "fee_label": review["fee_label"],
             },
@@ -685,17 +683,6 @@ async def publish_commercial_terms(
             row.maximum_amount = MAX_AMOUNT
         if row.maximum_term_months is None:
             row.maximum_term_months = MAX_TERM_MONTHS
-    if program.program_key in {"mca_refinance", "revenue_based_financing"} and (
-        row.qc_fee_cap_percent is None or float(row.qc_fee_cap_percent) > 3.0
-    ):
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=_field_validation_detail(
-                "qc_fee_cap_percent",
-                message="MCA and MCA Refinance QC fees cannot exceed the approved 3% cap",
-                input_value=float(row.qc_fee_cap_percent) if row.qc_fee_cap_percent is not None else None,
-            ),
-        )
     current = list(
         (
             await db.execute(
