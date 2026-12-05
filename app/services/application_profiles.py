@@ -622,7 +622,13 @@ def _apply_extracted_taxonomy(profile, activity, subindustry, industry) -> bool:
     return True
 
 
-def profile_read(profile: ApplicationProfile, *, include_economics: bool = False) -> ApplicationProfileRead:
+async def profile_read_current(db, profile, *, include_economics=False):
+    from app.services.file_economics_projection import for_profile
+    display = await for_profile(db, profile) if include_economics else None
+    return profile_read(profile, include_economics=include_economics, display=display)
+
+
+def profile_read(profile: ApplicationProfile, *, include_economics: bool = False, display: dict | None = None) -> ApplicationProfileRead:
     earnings = accepted_earnings(profile)
     return ApplicationProfileRead(
         id=profile.id,
@@ -688,6 +694,8 @@ def profile_read(profile: ApplicationProfile, *, include_economics: bool = False
         forecast_consulting_earnings=optional_float(earnings.consulting_fee) if include_economics else None,
         forecast_earnings=optional_float(earnings.total) if include_economics else None,
         fee_economics=fee_projection(profile) if include_economics else None,
+        projected_fee_economics=(display or {}).get("projected_fee_economics") if include_economics else None,
+        closing_milestone=(display or {}).get("closing_milestone") if include_economics else None,
         estimated_close_date=profile.estimated_close_date,
         program_selection_mode=profile.program_selection_mode,
         program_selection_locked_at=profile.program_selection_locked_at,

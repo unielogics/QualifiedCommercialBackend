@@ -1,4 +1,5 @@
 """Private, source-bound closing fee projections and narrow pricing edits."""
+from datetime import date as CalendarDate
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -82,8 +83,32 @@ class FeeEconomics(BaseModel):
     consulting_pricing: FeePricingControl | None
 
 
+class FinancingReference(BaseModel):
+    term_kind: Literal["application_term_sheet", "production_term_sheet"] | None = None
+    term_sheet_id: UUID | None = None
+    term_sheet_version: int | None = None
+    facility_id: UUID | None = None
+
+
+class ProjectedFeeEconomics(FeeEconomics):
+    amount_basis: Literal["actual_funded_amount", "proposal_amount", "approved_amount", "requested_amount", "recorded_funded_amount", "accepted_amount", "unavailable"]
+    amount_source: Literal["funding_confirmation", "working_plan", "client_terms", "production_terms", "approved_amount", "current_funding_request", "intake_request", "dealer_request", "loan_amount", "recorded_funded_amount", "accepted_amount", "unavailable"]
+    financing_ref: FinancingReference | None = None
+
+
+class ClosingMilestone(FinancingReference):
+    date: CalendarDate | None = None
+    source: Literal["actual_funding", "closed_facility", "scheduled_closing", "working_plan", "client_terms", "production_terms", "loan_close_date", "staff_estimate", "unrecorded"] = "unrecorded"
+    label: str = "Closing date not recorded"
+    is_actual: bool = False
+    status: Literal["unrecorded", "planned", "scheduled", "closed", "funded"] = "unrecorded"
+    edit_action: Literal["none", "manage_closing", "edit_terms", "edit_plan", "edit_loan", "edit_estimate", "view_servicing"] = "edit_plan"
+
+
 class FeePricingRead(BaseModel):
     fee_economics: FeeEconomics
+    projected_fee_economics: ProjectedFeeEconomics | None = None
+    closing_milestone: ClosingMilestone | None = None
     default_origination_percent: float
     default_program_key: str | None
     qc_fee_cap_percent: float | None

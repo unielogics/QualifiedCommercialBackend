@@ -136,6 +136,7 @@ from app.schemas.bucket import (
 )
 from app.schemas.capital_readiness import CapitalReadinessRead
 from app.schemas.common import ORMModel
+from app.schemas.fee_economics import ClosingMilestone, ProjectedFeeEconomics
 from app.schemas.phone import OptionalPhone, RequiredPhone
 from app.schemas.retention import (  # noqa: F401  (handlers reach this through core)
     LegalHoldChange,
@@ -2050,6 +2051,9 @@ class DealerIntakeResponse(BaseModel):
 
 
 class DealerAILeadRow(BaseModel):
+    profile_id: UUID | None = None
+    projected_fee_economics: ProjectedFeeEconomics | None = None
+    closing_milestone: ClosingMilestone | None = None
     id: UUID
     funding_opportunity: dict[str, Any] | None = None
     mca_refinance_policy: dict[str, Any] | None = None

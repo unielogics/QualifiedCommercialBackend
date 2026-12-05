@@ -218,6 +218,13 @@ async def list_dealer_ai_leads(
     channel_unread = await core._channel_unread_by_intake(db, user=user, intakes=page)
     for item in items:
         item.funding_opportunity = opportunities.get(item.id)
+    from app.services.file_economics_projection import for_intakes
+    displays = await for_intakes(db, page)
+    for item in items:
+        display = displays.get(item.id) or {}
+        item.profile_id = display.get("profile_id")
+        item.projected_fee_economics = core.ProjectedFeeEconomics.model_validate(display["projected_fee_economics"]) if display.get("projected_fee_economics") else None
+        item.closing_milestone = core.ClosingMilestone.model_validate(display["closing_milestone"]) if display.get("closing_milestone") else None
         item.unseen_activity_count = counts.get(item.bucket_id, 0)
         item.channel_unread_count = channel_unread.get(item.id, 0)
     return core.DealerAILeadListResponse(

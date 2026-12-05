@@ -85,6 +85,7 @@ async def test_pipeline_current_request_wins_stale_dealer_amount_without_changin
         patch.object(operator_files, "_profile_map_for_rows", AsyncMock(return_value={("dealer", row.dealer_id): profile})),
         patch.object(operator_files, "_team_names_for_profiles", AsyncMock(return_value={})),
         patch("app.services.funding_opportunities.bulk_summaries", AsyncMock(return_value={})),
+        patch("app.services.file_economics_projection.bulk_contexts", AsyncMock(return_value={})),
     ):
         await operator_files._decorate_pipeline_state(
             [row], SimpleNamespace(role=Role.LOAN_EXEC), SimpleNamespace(execute=AsyncMock(side_effect=results)),

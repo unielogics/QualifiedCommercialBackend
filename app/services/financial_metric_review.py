@@ -422,7 +422,7 @@ def redact_for_external(cockpit, actor):
 
     budget = result.get("deal_budget") or {}
     safe_budget = public_budget({"current": budget, "basis": "staff_proposal", "calculation": budget.get("calculation")}) if budget else {}
-    private_budget_keys = {"deal_budget", "deal_budget_snapshot", "deal_budget_calculation", "current_deal_budget", "current_deal_budget_calculation", "financing_budget_calculation", "fee_economics", "accepted_fee_economics"}
+    private_budget_keys = {"deal_budget", "deal_budget_snapshot", "deal_budget_calculation", "current_deal_budget", "current_deal_budget_calculation", "financing_budget_calculation", "fee_economics", "accepted_fee_economics", "projected_fee_economics", "closing_milestone"}
     def remove_private_budget(value):
         if isinstance(value, dict):
             for key in list(value):

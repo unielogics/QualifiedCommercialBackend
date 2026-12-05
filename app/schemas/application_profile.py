@@ -7,7 +7,12 @@ from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.schemas.capital_readiness import CapitalReadinessRead
-from app.schemas.fee_economics import FeeEconomics, FeePricingPatch
+from app.schemas.fee_economics import (
+    ClosingMilestone,
+    FeeEconomics,
+    FeePricingPatch,
+    ProjectedFeeEconomics,
+)
 from app.schemas.requirement_review import DocumentReviewCheck
 
 ApplicationSourceKind = Literal["deal", "loan", "intake", "dealer"]
@@ -115,6 +120,8 @@ class ApplicationProfileRead(BaseModel):
     forecast_consulting_earnings: float | None = None
     forecast_earnings: float | None = None
     fee_economics: FeeEconomics | None = None
+    projected_fee_economics: ProjectedFeeEconomics | None = None
+    closing_milestone: ClosingMilestone | None = None
     estimated_close_date: date | None = None
     program_selection_mode: Literal["auto", "manual"] = "auto"
     program_selection_locked_at: datetime | None = None
@@ -471,6 +478,8 @@ class ApplicationUnderwritingRead(BaseModel):
     forecast_consulting_earnings: float | None = None
     forecast_earnings: float | None = None
     fee_economics: FeeEconomics | None = None
+    projected_fee_economics: ProjectedFeeEconomics | None = None
+    closing_milestone: ClosingMilestone | None = None
     estimated_close_date: date | None = None
     #: When the acceptance was recorded and which terms it answered.
     accepted_at: datetime | None = None

@@ -41,11 +41,14 @@ from app.deps import CurrentUser
 from app.enums import CalendarEventSource, CalendarEventStatus, Role
 from app.models.activity import Activity
 from app.models.application_profile import ApplicationProfile
+from app.models.application_terms import ApplicationTermSheet
 from app.models.booking_settings import BookingSettings
 from app.models.client import Client
+from app.models.coverage_closing import CoverageClosing
 from app.models.deal import Deal
 from app.models.event import CalendarEvent
 from app.models.loan import Loan
+from app.models.production_package import ProductionTermSheet
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.schemas.event import (
@@ -231,10 +234,22 @@ async def _estimated_closing_events(
     timezone = _safe_timezone(timezone_name)
     range_start = _local_calendar_date(from_, timezone)
     range_end = _exclusive_local_calendar_date(to_, timezone)
+    def within(column):
+        return (column >= range_start) & (column < range_end)
+    def json_within(column):
+        # ISO text candidates are validated by the pure resolver. Never cast
+        # user/legacy JSON strings to SQL DATE, which can fail the whole page.
+        return (column >= range_start.isoformat()) & (column < range_end.isoformat())
+    candidates = or_(within(ApplicationProfile.estimated_close_date),
+        json_within(ApplicationProfile.financial_plan["new_loan_expected_funding_date"].as_string()),
+        select(ApplicationTermSheet.id).where(ApplicationTermSheet.profile_id == ApplicationProfile.id,
+            ApplicationTermSheet.is_current.is_(True), json_within(ApplicationTermSheet.deal_budget_calculation["loan_dates"]["expected_funding_date"].as_string())).exists(),
+        select(ProductionTermSheet.id).where(ProductionTermSheet.profile_id == ApplicationProfile.id,
+            ProductionTermSheet.status == "current", within(ProductionTermSheet.expected_funding_date)).exists(),
+        select(CoverageClosing.id).where(CoverageClosing.profile_id == ApplicationProfile.id, within(CoverageClosing.closing_date)).exists(),
+        select(Loan.id).where(Loan.id == ApplicationProfile.loan_id, within(Loan.close_date)).exists())
     profile_stmt = select(ApplicationProfile).where(
-        ApplicationProfile.estimated_close_date.is_not(None),
-        ApplicationProfile.estimated_close_date >= range_start,
-        ApplicationProfile.estimated_close_date < range_end,
+        candidates,
         ApplicationProfile.underwriting_status.not_in(TERMINAL_PIPELINE_STATUSES),
     )
     profiles = list(
@@ -249,6 +264,9 @@ async def _estimated_closing_events(
     )
     if not profiles:
         return []
+    from app.services.file_economics_projection import bulk_contexts
+    from app.services.file_economics_projection import project as project_file_economics
+    display_contexts = await bulk_contexts(db, profiles)
 
     loan_ids = {profile.loan_id for profile in profiles if profile.loan_id}
     deal_ids = {profile.deal_id for profile in profiles if profile.deal_id}
@@ -309,6 +327,11 @@ async def _estimated_closing_events(
 
     events: list[CalendarWorkspaceEvent] = []
     for profile in profiles:
+        display = project_file_economics(profile, display_contexts[profile.id])
+        milestone = display["closing_milestone"]
+        milestone_date = date.fromisoformat(milestone["date"]) if milestone.get("date") else None
+        if milestone_date is None or milestone["is_actual"] or not range_start <= milestone_date < range_end:
+            continue
         loan = loans.get(profile.loan_id)
         deal = deals.get(profile.deal_id)
         intake = intakes.get(profile.intake_id)
@@ -367,7 +390,7 @@ async def _estimated_closing_events(
         )
         earnings = accepted_earnings(profile)
         starts_at = datetime.combine(
-            profile.estimated_close_date,
+            milestone_date,
             time.min,
             tzinfo=timezone,
         )
@@ -402,6 +425,8 @@ async def _estimated_closing_events(
                 forecast_consulting_earnings=optional_float(earnings.consulting_fee),
                 forecast_earnings=optional_float(earnings.total),
                 fee_economics=fee_projection(profile, proposal_amount=forecast_amount),
+                projected_fee_economics=display["projected_fee_economics"],
+                closing_milestone=milestone,
             )
         )
     return events

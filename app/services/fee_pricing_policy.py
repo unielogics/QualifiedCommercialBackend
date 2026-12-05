@@ -118,8 +118,10 @@ async def read(db, profile):
 
     rate, key = await default_context(db, profile)
     requested, *_ = await source_funding_data(db, profile)
+    from app.services.file_economics_projection import for_profile
+    display = await for_profile(db, profile)
     return FeePricingRead(fee_economics=projection(profile, requested_amount=requested), default_origination_percent=rate,
-        default_program_key=key, qc_fee_cap_percent=await published_qc_fee_cap_for_profile(db, profile))
+        default_program_key=key, qc_fee_cap_percent=await published_qc_fee_cap_for_profile(db, profile), **display)
 
 
 def unmaterialized_projection(identity, requested_amount, *, program_keys=()):
