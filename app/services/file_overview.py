@@ -69,7 +69,7 @@ def requested_currency(intake, profile, corrected):
     return "USD"
 
 
-async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
+async def load_cohort(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         probability_status=None, opportunity_filter="all"):
     # Resolve these shared predicates at call time, preserving the directory's
     # canonical lifecycle and search behavior without loading its UI row payload.
@@ -84,7 +84,7 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         review_options = [selectinload(Intake.latest_review).load_only(BucketAIReview.id, BucketAIReview.result, BucketAIReview.context_snapshot)]
     stmt = select(Intake, core._staff_file_funded_clause().label("funded")).join(Bucket, Intake.bucket_id == Bucket.id).where(
         Intake.created_at >= period.starts_at, Intake.created_at < period.ends_before).options(
-        load_only(*intake_columns), selectinload(Intake.bucket).load_only(*bucket_columns), *review_options)
+        load_only(*intake_columns), selectinload(Intake.bucket).load_only(*bucket_columns), *review_options).order_by(Intake.updated_at.desc(), Intake.id)
     if partner_user_id is not None:
         stmt = stmt.where(Intake.broker_id == partner_user_id)
     if variant_filter and variant_filter != "all":
@@ -95,6 +95,7 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
     rows = (await db.execute(stmt)).all()
     if probability_status and probability_status != "all":
         rows = [row for row in rows if str(core._lead_result(row[0]).get("probability_status") or "") == probability_status]
+    summaries = {}
     if opportunity_filter != "all":
         from app.services.funding_opportunity_projection import (
             matches_filter,
@@ -104,6 +105,21 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         rows = [row for row in rows if matches_filter(summaries.get(row[0].id), opportunity_filter)]
     intakes = [row[0] for row in rows]
     owners = await projections.intake_owners(db, intakes)
+    return rows, owners, summaries
+
+
+async def drilldown_cohort(db, *, overview_status, **scope):
+    """The exact status cohort used before the list's total and pagination."""
+    rows, owners, summaries = await load_cohort(db, **scope)
+    matched = [row for row, funded in rows
+        if lifecycle(row, profile=owners.get(row.id), funded=funded) == overview_status]
+    return matched, owners, summaries
+
+
+async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
+        probability_status=None, opportunity_filter="all"):
+    rows, owners, _summaries = await load_cohort(db, period=period, q=q, variant_filter=variant_filter,
+        partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
     counts = Counter()
     request_sum, fee_sum = Decimal(0), Decimal(0)
     requests, earnings = FileOverviewRequests(), FileOverviewEarnings()
