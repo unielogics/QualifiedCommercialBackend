@@ -895,14 +895,15 @@ async def resolve_application_profile(
 
     profile = await retry_transient_conflicts(db, work, label="application-profiles/resolve")
     await db.refresh(profile)
-    return await profiles.profile_read_current(db, profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    return await profiles.profile_read_for_actor(db, profile, user)
 
 
 @router.get("/{profile_id}", response_model=ApplicationProfileRead)
 async def get_application_profile(
     profile_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)
 ) -> ApplicationProfileRead:
-    return await profiles.profile_read_current(db, await profiles.load_profile(db, profile_id, user), include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    profile = await profiles.load_profile(db, profile_id, user, partner_scope=None)
+    return await profiles.profile_read_for_actor(db, profile, user)
 
 
 @router.get("/{profile_id}/use-of-funds", response_model=UseOfFundsRead)
@@ -2028,6 +2029,13 @@ async def _deliver_room_request(
     requested_document_id: UUID | None = None,
 ) -> list[ApplicationRoomDelivery]:
     intake = await db.get(PublicUnderwritingIntake, profile.intake_id) if profile.intake_id else None
+    if user.role in {Role.BROKER, Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
+        # A delegated preparer may remind this client, not forward a room
+        # credential to an arbitrary recipient supplied by the browser.
+        if send_email and (intake is None or profiles.normalized_email(email) != profiles.normalized_email(intake.email)):
+            raise HTTPException(422, "Partner room delivery must use the client's email on this file")
+        if send_sms and (intake is None or profiles.normalized_phone(phone) != profiles.normalized_phone(intake.phone)):
+            raise HTTPException(422, "Partner room delivery must use the client's phone on this file")
     client = await db.get(Client, profile.client_id) if profile.client_id else None
     business_name = _business_label(profile, intake, client)
     path = f"/buckets/request/{link.token}?{query}"
@@ -2149,7 +2157,7 @@ async def rotate_application_room_pin(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> RoomRequestResult:
-    profile = await profiles.load_profile(db, profile_id, user)
+    profile = await profiles.load_profile(db, profile_id, user, partner_scope=None)
     if user.role in {Role.CLIENT, Role.DEALER, Role.VENDOR, Role.LENDER}:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only scoped staff may rotate the room PIN")
     link = await _profile_room_link(db, profile)
@@ -2290,7 +2298,7 @@ async def get_application_invitation_status(
 ) -> RoomInvitationStatus:
     from app.services.invitation_access import client_has_signed_in
 
-    profile = await profiles.load_profile(db, profile_id, user)
+    profile = await profiles.load_profile(db, profile_id, user, partner_scope=None)
     if user.role in {Role.CLIENT, Role.DEALER, Role.VENDOR, Role.LENDER}:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only scoped staff may manage invitations")
     # Availability is an ordinary read state, not an instruction to provision
@@ -2324,7 +2332,7 @@ async def send_application_room_reminder(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> RoomRequestResult:
-    profile = await profiles.load_profile(db, profile_id, user)
+    profile = await profiles.load_profile(db, profile_id, user, partner_scope=None)
     if user.role in {Role.CLIENT, Role.DEALER, Role.VENDOR, Role.LENDER}:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only scoped staff may send room reminders")
     link = await _profile_room_link(db, profile)
@@ -2719,6 +2727,9 @@ async def get_financial_cockpit(
     tax years, tracked expenses, debt service, DSCR and the net-profit
     conclusion, each naming its source."""
     profile = await profiles.load_profile(db, profile_id, user)
+    from app.services.partner_client_authority import require_scope
+
+    await require_scope(db, profile, user, "view_financial_documents")
     from app.services.financial_metric_review import redact_for_external
 
     return FinancialCockpitRead(**redact_for_external(await financial_cockpit.load_cockpit(db, profile), user))
@@ -6172,6 +6183,9 @@ async def get_application_evidence(
 async def _evidence_version_upload_intake(db: AsyncSession, profile: ApplicationProfile, user: User):
     """Use the existing intake upload gates, including ownership and signing."""
     from app.routers import dealer_ai_intake as core
+    from app.services.partner_client_authority import require_scope
+
+    await require_scope(db, profile, user, "upload_financial_documents")
 
     if not profile.intake_id:
         if user.role == Role.SUPER_ADMIN:
@@ -6179,7 +6193,7 @@ async def _evidence_version_upload_intake(db: AsyncSession, profile: Application
         raise HTTPException(403, "This file's existing document upload workflow is required")
     if user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
         intake = await core._load_admin_dealer_lead(db, profile.intake_id)
-    elif user.role == Role.DEALER_PARTNER:
+    elif user.role in {Role.BROKER, Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
         await core._require_dealer_partner(user, db)
         intake = await core._load_broker_dealer_lead(db, user, profile.intake_id)
     elif user.role == Role.CLIENT:
@@ -6232,7 +6246,7 @@ async def application_evidence_upload_init(
         return await dealer_ai_intake._start_upload(db, intake, parsed, request,
             actor_name=user.name or "Underwriter", actor_email=user.email,
             actor=None if user.role == Role.CLIENT else user,
-            source_kind="client_room" if user.role == Role.CLIENT else "dealer_partner" if user.role == Role.DEALER_PARTNER else "internal_upload",
+            source_kind="client_room" if user.role == Role.CLIENT else "dealer_partner" if user.role in {Role.BROKER, Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER} else "internal_upload",
             source_detail="Application evidence document version")
     parsed = BucketFileUploadInit.model_validate({**payload.model_dump(), "uploader_name": user.name or "Underwriter", "uploader_email": user.email})
     return await buckets.admin_upload_init(profile.primary_bucket_id, parsed, request, user, db)
@@ -6445,7 +6459,7 @@ async def get_application_audit(
     limit: int = 250,
 ) -> list[UnifiedAuditEvent]:
     profile = await profiles.load_profile(db, profile_id, user)
-    return await profiles.audit_events(db, profile, min(max(limit, 1), 500))
+    return await profiles.audit_events(db, profile, min(max(limit, 1), 500), viewer=user)
 
 
 # ---------------------------------------------------------------------------
@@ -6464,6 +6478,21 @@ def _require_statement_staff(user: User) -> None:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Only scoped staff may work on a financial statement"
         )
+
+
+async def _require_partner_form_write(db, profile, user, *, submit=False):
+    from app.services.partner_client_authority import require_scope
+
+    await require_scope(db, profile, user, "prepare_financial_forms")
+    if submit:
+        await require_scope(db, profile, user, "submit_to_qc")
+
+
+async def _require_financial_sharing_staff(db, profile, user):
+    from app.services.partner_client_authority import applies
+
+    if await applies(db, profile, user):
+        raise HTTPException(403, "Use the client's secure room; external financial sharing requires underwriting review")
 
 
 async def _statement_or_404(
@@ -6714,6 +6743,7 @@ async def create_financial_statement(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user)
     statement = await financial_statements.save_statement(
         db,
         profile,
@@ -6753,12 +6783,15 @@ async def update_financial_statement(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user)
     statement = await _statement_or_404(db, profile, statement_id)
     managed = await managed_snapshot(db, profile, "pfs", statement_id=statement_id)
     if managed:
         await stage_legacy_body(db, profile, managed, payload.body or {}, actor=user)
         await db.commit()
         return await _statement_read(db, profile, statement)
+    if statement.status == "submitted":
+        await _require_partner_form_write(db, profile, user, submit=True)
     await financial_statements.save_statement(
         db,
         profile,
@@ -6806,6 +6839,7 @@ async def submit_financial_statement(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user, submit=True)
     statement = await _statement_or_404(db, profile, statement_id)
     managed = await managed_snapshot(db, profile, "pfs", statement_id=statement_id)
     if managed:
@@ -6863,6 +6897,7 @@ async def mint_financial_statement_link(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_financial_sharing_staff(db, profile, user)
     statement = await _statement_or_404(db, profile, statement_id)
     link, token = await financial_statements.mint_link(
         db,
@@ -7987,11 +8022,13 @@ async def mint_financial_form_link(
         # whose tokens derive from one base. Never reaches the category guard.
         profile = await profiles.load_profile(db, profile_id, user)
         _require_statement_staff(user)
+        await _require_financial_sharing_staff(db, profile, user)
         return await _mint_packet(db, profile, user)
     if kind not in _FORM_SLOT_CATEGORY:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown form")
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_financial_sharing_staff(db, profile, user)
 
     statement_id = None
     if kind == "operating_plan":
@@ -8208,11 +8245,15 @@ async def save_debt_schedule(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user, submit=payload.submit)
     managed = await managed_snapshot(db, profile, "debt_schedule")
     if managed:
         result = await stage_legacy_body(db, profile, managed, payload.body or {}, actor=user, submit=payload.submit)
         await db.commit()
         return {"row_count": sum(row.get("status", "active") == "active" for row in result["body"].get("debts", [])), "submitted": bool(payload.submit)}
+    # Unmanaged legacy rows are the live schedule and can refresh a filed PDF,
+    # even when the old client calls the operation a draft save.
+    await _require_partner_form_write(db, profile, user, submit=True)
     rows = financial_statements.debt_rows_from_body(payload.body)
     if rows is None:
         # Nothing was sent — an editor that never finished loading. Not a
@@ -8465,6 +8506,7 @@ async def save_business_statement(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown form")
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user, submit=payload.submit)
     managed = await managed_snapshot(db, profile, kind)
     if managed:
         await stage_legacy_body(db, profile, managed, payload.body or {}, actor=user, submit=payload.submit)
@@ -8472,8 +8514,11 @@ async def save_business_statement(
         await db.commit()
         return {"statement_id": statement.id if statement else None, "status": statement.status if statement else "draft", "submitted": bool(payload.submit)}
 
+    previous = await business_statements.latest_for_profile(db, profile.id, kind)
+    if previous is not None and previous.status == "submitted":
+        await _require_partner_form_write(db, profile, user, submit=True)
     statement = await business_statements.save(
-        db, profile, kind=kind, body=payload.body, status="draft", actor_user_id=user.id
+        db, profile, kind=kind, body=payload.body, status="draft", actor_user_id=user.id, statement=previous
     )
     if payload.submit:
         slot = await business_statements.ensure_slot(db, profile, kind, required=False)
@@ -8631,6 +8676,7 @@ async def revoke_financial_form_packet(
     available" on its next save."""
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_financial_sharing_staff(db, profile, user)
     children = list(
         (
             await db.execute(
@@ -8714,6 +8760,7 @@ async def write_worksheet_cells(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user, submit=True)
     result = await sheets.apply_cell_edits(
         db,
         profile,
@@ -8749,6 +8796,7 @@ async def write_worksheet_row(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user, submit=True)
     result = await sheets.apply_row_op(
         db,
         profile,
@@ -8790,6 +8838,7 @@ async def mint_worksheet_link(
     """
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_financial_sharing_staff(db, profile, user)
     worksheet = await db.get(FinancialWorksheet, worksheet_id)
     if worksheet is None or worksheet.profile_id != profile.id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Worksheet not found")
@@ -8867,6 +8916,7 @@ async def revoke_worksheet_link(
     open tab stops working on its next read or write."""
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_financial_sharing_staff(db, profile, user)
     link = (
         await db.execute(
             select(FinancialFormLink).where(
@@ -9076,6 +9126,7 @@ async def request_financial_form(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown form")
     profile = await profiles.load_profile(db, profile_id, user)
     _require_statement_staff(user)
+    await _require_partner_form_write(db, profile, user)
     if profile.primary_bucket_id is None:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "This file has no document room to request into"

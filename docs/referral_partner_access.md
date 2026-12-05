@@ -6,8 +6,8 @@ and file ownership remain valid. This change does not migrate production data.
 
 | Access role | New invitations | Program and record scope |
 | --- | --- | --- |
-| Referral Partner (`dealer_partner`) | Yes, default | Active catalog programs; own assigned intake files, clients derived from those files, rooms, and partner messages. |
-| Legacy professional (`professional_referral_partner`) | No separate option | Same referral experience, retaining existing approved company visibility for foreclosure matters. Other program files remain individually owned. |
+| Referral Partner (`dealer_partner`) | Yes, default | Active catalog programs; own assigned or explicitly shared files. Approved firm administrators manage their firm book. Financial access additionally requires current client authority. |
+| Legacy professional (`professional_referral_partner`) | Existing professional enrollment | Same scoped firm/referral experience, retaining approved company visibility for foreclosure matters. No cross-company file grant follows from the role. |
 | Real Estate Originator (`broker`) | Yes | Existing assigned client/loan pipeline and property analysis tools, plus common referral intake. |
 | Regional Manager | Yes | Existing assigned-agent portfolio; no Field Desk or global account administration. |
 | Underwriter | Yes | Existing firm-wide funding and underwriting; no team or global bucket administration. |
@@ -15,7 +15,20 @@ and file ownership remain valid. This change does not migrate production data.
 | Super Admin | Yes | Existing firm-wide administration. |
 | Client, Dealer Client, Lender, Vendor, Capital Partner | Dedicated onboarding | Their existing product/package/room boundaries; no generic firm-wide client or loan visibility. |
 
-## Fixed audit findings
+## CPA and tax-preparer workspace
+
+The CPA release adds firm-scoped Files, Clients and Earnings; prospective leads,
+assignment/handoff, follow-up and archive controls; bounded financial preparation;
+per-client authorization evidence and secure-room acknowledgement; and a separate
+signed-agreement partner payable ledger. See [CPA_PARTNER_WORKSPACE.md](CPA_PARTNER_WORKSPACE.md)
+for the permission boundaries, compensation setup and deployment ordering.
+
+Accounting practice approval uses the unified Referral Partner role. It does not
+replace an existing client account, create a shared synthetic firm for legacy
+originators, infer a client consent, or seed a CPA commission rate. Prior company
+and individual access agreements remain required.
+
+## Earlier cross-program access work
 
 - Removed dealer-variant predicates from partner intake list/detail, messaging,
   assignment, operator-file projection, and application-profile ownership checks.

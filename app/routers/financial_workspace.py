@@ -169,7 +169,11 @@ async def act_on_debt_candidate(profile_id: UUID, payload: DebtCandidateAction, 
 async def _profile(db, profile_id, user):
     if user.role in {Role.CLIENT, Role.DEALER, Role.VENDOR, Role.LENDER}:
         raise HTTPException(403, "Financial workspace requires a staff account")
-    return await profiles.load_profile(db, profile_id, user)
+    profile = await profiles.load_profile(db, profile_id, user)
+    from app.services.partner_client_authority import require_scope
+
+    await require_scope(db, profile, user, "prepare_financial_forms")
+    return profile
 
 
 @router.get("/evidence/{file_id}/image-preview")
@@ -213,6 +217,9 @@ async def create_family(profile_id: UUID, payload: FinancialFamilyCreate, user: 
 @router.post("/versions")
 async def save_version(profile_id: UUID, payload: FinancialVersionSave, user: CurrentUser, db: Db) -> dict:
     profile = await _profile(db, profile_id, user)
+    from app.services.partner_client_authority import require_scope
+
+    await require_scope(db, profile, user, "submit_to_qc")
     result = await workspace.publish_version(db, profile, **payload.model_dump(), actor=user)
     saved = result["saved_version"]
     await profiles.log_profile_action(db, profile, user, "financial_form.version_saved", f"Saved {workspace.LABELS[payload.kind]} v{saved['version_number']}", target_type="financial_version", target_id=UUID(saved["id"]), metadata={"kind": payload.kind, "family_id": result["family_id"]})
@@ -240,6 +247,10 @@ async def share_version_pdf(profile_id: UUID, version_id: UUID, user: CurrentUse
     from app.services.financial_version_shares import create_share
 
     profile = await _profile(db, profile_id, user)
+    from app.services.dealer_partner_access import REFERRAL_INTAKE_ROLES
+
+    if user.role in REFERRAL_INTAKE_ROLES:
+        raise HTTPException(403, "Use the client's secure room; external financial sharing requires underwriting review")
     result = await create_share(db, profile, version_id, ttl_days=payload.ttl_days if payload else 7)
     await profiles.log_profile_action(db, profile, user, "financial_form.version_shared", "Created a read-only link to a saved financial PDF",
                                      target_type="financial_version", target_id=version_id,

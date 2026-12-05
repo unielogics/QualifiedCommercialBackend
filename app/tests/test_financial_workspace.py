@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 from fastapi import HTTPException
 
+from app.enums import Role
 from app.models.bucket import BucketFile, BucketFileAnalysis
 from app.models.financial_form_version import (
     FinancialFormDraft,
@@ -219,10 +220,13 @@ async def test_pdf_storage_failure_leaves_pointer_projections_and_version_rows_u
 
 
 @pytest.mark.asyncio
-async def test_successful_publication_freezes_pdf_snapshot_and_analysis_together():
+@pytest.mark.parametrize("partner_prepared", [False, True])
+async def test_successful_publication_freezes_pdf_snapshot_and_analysis_together(partner_prepared):
     db = Memory()
     profile, family, draft = context()
     actor = SimpleNamespace(id=uuid4(), name="Desk", email="desk@example.com")
+    if partner_prepared:
+        actor.role = Role.DEALER_PARTNER
     slot = SimpleNamespace(id=uuid4(), status="requested")
     pdf = b"%PDF immutable"
     async def project(*args, **kwargs):
@@ -240,6 +244,13 @@ async def test_successful_publication_freezes_pdf_snapshot_and_analysis_together
     assert storage.call_count == 1
     side_effects.assert_awaited_once()
     version = db.versions[0]
+    assert saved_file.uploaded_by_user_id == actor.id
+    assert version.actor_user_id == actor.id
+    if partner_prepared:
+        assert version.key_facts["submission_provenance"] == {
+            "kind": "partner_prepared", "preparer_user_id": str(actor.id),
+            "preparer_role": "dealer_partner", "preparer_name": "Desk", "client_acknowledged": False,
+        }
     assert version.pdf_sha256 == hashlib.sha256(pdf).hexdigest()
     assert version.body_sha256 == ws.body_hash(draft.body)
     analysis = next(row for row in db.added if isinstance(row, BucketFileAnalysis))

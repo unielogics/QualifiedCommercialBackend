@@ -1121,6 +1121,7 @@ class BrokerLeadCreate(AdminLeadCreate):
     broker_user_id: None = None
     client_id: None = None
     force_new: Literal[False] = False
+    prospect_id: UUID | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -2006,6 +2007,8 @@ async def _secure_room_handoff(
 
 
 class DealerIntakeResponse(BaseModel):
+    partner_authority: dict[str, Any] | None = None
+    financial_access_available: bool = True
     application_source: dict[str, Any] | None = None
     # Internal file opening can return factual metadata before the expensive
     # current-financial/readiness projections. Never confuse pending with a
@@ -4883,7 +4886,20 @@ async def _recent_dealer_chat(db: AsyncSession, intake: PublicUnderwritingIntake
     ]
 
 
-async def _find_or_create_client(db: AsyncSession, payload: DealerIntakeStart) -> Client:
+def _client_candidate_query(email: str, actor=None):
+    """Email identifies a candidate, never authority to reuse a relationship."""
+    stmt = select(Client).where(Client.email == email)
+    if actor is not None and actor.role in REFERRAL_INTAKE_ROLES:
+        from app.scoping import scope_client_query
+        from app.services.partner_workspace import intake_scope
+
+        owned_clients = select(PublicUnderwritingIntake.client_id).where(intake_scope(actor))
+        assigned_clients = scope_client_query(actor, select(Client.id))
+        stmt = stmt.where(or_(Client.id.in_(owned_clients), Client.id.in_(assigned_clients)))
+    return stmt.order_by(Client.created_at.desc())
+
+
+async def _find_or_create_client(db: AsyncSession, payload: DealerIntakeStart, *, actor=None) -> Client:
     email = _normalize_email(str(payload.email)) if payload.email else None
     attribution = _public_intake_attribution(payload)
     is_business_equipment = _is_business_equipment_application(payload)
@@ -4894,7 +4910,7 @@ async def _find_or_create_client(db: AsyncSession, payload: DealerIntakeStart) -
     # dealer-intake client instead of hijacking an unrelated agent-book client;
     # otherwise fall back to the most recent.
     candidates = (
-        await db.execute(select(Client).where(Client.email == email).order_by(Client.created_at.desc()))
+        await db.execute(_client_candidate_query(email, actor))
     ).scalars().all() if email else []
     client = next((c for c in candidates if c.source_channel == source_channel), None) or (
         candidates[0] if candidates else None
@@ -4950,9 +4966,9 @@ async def _find_or_create_client(db: AsyncSession, payload: DealerIntakeStart) -
     return client
 
 
-async def _find_or_create_funding_client(db: AsyncSession, payload: FundingReviewStart) -> Client:
+async def _find_or_create_funding_client(db: AsyncSession, payload: FundingReviewStart, *, actor=None) -> Client:
     email = _normalize_email(str(payload.email)) if payload.email else None
-    client = (await db.execute(select(Client).where(Client.email == email).order_by(Client.created_at.desc()))).scalars().first() if email else None
+    client = (await db.execute(_client_candidate_query(email, actor))).scalars().first() if email else None
     owner = await primary_super_admin(db)
     attribution = _public_intake_attribution(payload)
     lead_payload = {
@@ -7761,6 +7777,22 @@ async def _response(
             .limit(1)
         )
     ).scalar_one_or_none()
+    authority_state = None
+    financial_access = True
+    if thread_user is not None and thread_user.role in REFERRAL_INTAKE_ROLES and not include_management:
+        from app.services import partner_client_authority
+
+        financial_access = False
+        if readiness_profile is not None:
+            authority_state = await partner_client_authority.state(db, readiness_profile, thread_user)
+            try:
+                await partner_client_authority.require_scope(db, readiness_profile, thread_user, "view_financial_documents")
+                financial_access = True
+            except HTTPException as exc:
+                if exc.status_code != 403:
+                    raise
+        if not financial_access:
+            derived_pending = True
     readiness_snapshot = (
         await capital_readiness_service.advisory_current_snapshot(db, readiness_profile)
         if readiness_profile is not None and not derived_pending
@@ -7819,14 +7851,15 @@ async def _response(
         (
             file
             for file in _active_files(intake.bucket)
-            if include_management
-            or admin_thread
-            or not provenance.is_internal_package_output(file)
+            if (include_management or not provenance.is_internal_package_output(file))
+            and financial_access
         ),
         key=lambda file: file.created_at,
         reverse=True,
     )
     summary = None if derived_pending else upload_link_visible_summary(review, intake.bucket)
+    if not financial_access:
+        messages = []
     if messages is None:
         # The admin cockpit reads the PRIVATE internal thread (audience='admin');
         # the public/uploader surfaces read the client-visible 'uploader' thread.
@@ -7887,7 +7920,7 @@ async def _response(
             (n for n in intake.bucket.notes if n.visibility == "admin" and not internal_note_ai.private_channel(n)),
             key=lambda n: n.created_at,
         )
-        if admin_thread
+        if admin_thread and financial_access
         else []
     )
     intake_read = DealerIntakeRead.model_validate(intake)
@@ -7928,7 +7961,9 @@ async def _response(
     )
     from app.services.intake_source import source_for_intake
 
-    return DealerIntakeResponse(
+    response = DealerIntakeResponse(
+        partner_authority=authority_state,
+        financial_access_available=financial_access,
         application_source=source_for_intake(intake) if include_management or admin_thread else None,
         application_profile_id=readiness_profile.id if readiness_profile is not None and (include_management or admin_thread) else None,
         derived_pending=derived_pending,
@@ -7991,6 +8026,23 @@ async def _response(
         room_delivery_detail=room_delivery_detail,
         room_deliveries=room_deliveries or [],
     )
+    if not financial_access:
+        response.intake.result_snapshot = None
+        response.intake.estimated_credit_score = None
+        response.intake.asset_rows = None
+        # Basic file navigation remains available so a returning preparer can
+        # record authority without being granted the financial inventory.
+        state = response.intake.intake_state or {}
+        response.intake.intake_state = {key: state[key] for key in (
+            "source", "application_completion", "requested_funding_program", "business_profile",
+        ) if key in state}
+        response.capital_readiness = None
+        response.ai_summary = response.latest_review = response.credit_check = None
+        response.signing_gate = response.mca_refinance_policy = None
+        response.widget = None
+        response.messages = response.notes = response.chat_actions = []
+        response.assistant_message = "Record current client authorization evidence to view or prepare this file's financial information."
+    return response
 
 
 async def _start_upload(
@@ -8861,6 +8913,7 @@ async def _store_drafted_form_pdf(
     key_facts: dict[str, Any],
     actor_name: str,
     actor_email: str,
+    actor=None,
 ) -> BucketFile:
     """Store an on-screen-drafted PFS/debt-schedule PDF exactly like a real
     upload: a normal BucketFile linked via requested_document_id (which alone
@@ -8888,6 +8941,10 @@ async def _store_drafted_form_pdf(
         actor_name=actor_name,
         actor_email=actor_email,
     )
+    if actor is not None:
+        result_file.uploaded_by_user_id = actor.id
+        result_file.source_kind = "drafted_form"
+        result_file.source_detail = f"Prepared on behalf of the client by {actor_name}"[:200]
 
     await _log(
         db,
@@ -8896,7 +8953,8 @@ async def _store_drafted_form_pdf(
         request=request,
         actor_name=actor_name,
         actor_email=actor_email,
-        actor_role="public_lead",
+        actor_role=str(actor.role) if actor is not None else "public_lead",
+        user=actor,
         target_type="requested_document",
         target_id=str(req.id),
         detail=file_label,
@@ -8914,6 +8972,7 @@ async def _submit_pfs_form(
     *,
     actor_name: str,
     actor_email: str,
+    actor=None,
 ) -> BucketFile:
     if not payload.acknowledgment:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "You must acknowledge the disclaimer to submit this form")
@@ -8933,7 +8992,7 @@ async def _submit_pfs_form(
     mapped = statements.from_legacy_submission(assets=list(payload.assets), liabilities=list(payload.liabilities),
                                                owner_full_name=payload.owner_full_name, statement_date=payload.statement_date)
     mapped["as_of"] = payload.statement_date
-    version_file = await _submit_managed_intake_financial(db, intake, "pfs", mapped, actor_name=actor_name, actor_email=actor_email)
+    version_file = await _submit_managed_intake_financial(db, intake, "pfs", mapped, actor_name=actor_name, actor_email=actor_email, actor=actor)
     if version_file is not None:
         return version_file
 
@@ -8960,6 +9019,7 @@ async def _submit_pfs_form(
         key_facts=key_facts,
         actor_name=actor_name,
         actor_email=actor_email,
+        actor=actor,
     )
     await _persist_pfs_statement(db, intake, payload, bucket_file=stored)
     await file_events.emit(
@@ -9029,6 +9089,7 @@ async def _submit_debt_schedule_form(
     *,
     actor_name: str,
     actor_email: str,
+    actor=None,
 ) -> BucketFile:
     if not payload.acknowledgment:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "You must acknowledge the disclaimer to submit this form")
@@ -9045,7 +9106,7 @@ async def _submit_debt_schedule_form(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Debt schedule is not requested on this intake")
     version_file = await _submit_managed_intake_financial(db, intake, "debt_schedule", {
         "business_name": payload.business_name, "debts": [row.model_dump(mode="json") for row in payload.debts],
-    }, actor_name=actor_name, actor_email=actor_email)
+    }, actor_name=actor_name, actor_email=actor_email, actor=actor)
     if version_file is not None:
         return version_file
     if req.status == "uploaded":
@@ -9083,6 +9144,7 @@ async def _submit_debt_schedule_form(
         key_facts=key_facts,
         actor_name=actor_name,
         actor_email=actor_email,
+        actor=actor,
     )
     await _persist_client_debt_rows(db, intake, rows)
     await file_events.emit(
@@ -9099,7 +9161,7 @@ async def _submit_debt_schedule_form(
     return stored
 
 
-async def _submit_managed_intake_financial(db, intake, kind: str, body: dict, *, actor_name: str, actor_email: str):
+async def _submit_managed_intake_financial(db, intake, kind: str, body: dict, *, actor_name: str, actor_email: str, actor=None):
     from types import SimpleNamespace
 
     from app.services import application_profiles as profiles
@@ -9111,8 +9173,8 @@ async def _submit_managed_intake_financial(db, intake, kind: str, body: dict, *,
     snapshot = await managed_snapshot(db, profile, kind)
     if snapshot is None:
         return None
-    saved = await stage_legacy_body(db, profile, snapshot, body, public=True, submit=True,
-        actor=SimpleNamespace(id=None, name=actor_name, email=actor_email))
+    saved = await stage_legacy_body(db, profile, snapshot, body, public=actor is None, submit=True,
+        actor=actor if actor is not None else SimpleNamespace(id=None, name=actor_name, email=actor_email))
     await db.commit()
     return await db.get(BucketFile, UUID(saved["saved_version"]["pdf_file_id"]))
 
@@ -9511,12 +9573,14 @@ async def _load_broker_dealer_lead(db: AsyncSession, user: User, intake_id: UUID
     lead by guessing an id. 404 (not 403) on ownership mismatch — matches this
     codebase's existing convention of not revealing whether an id exists to a
     caller who doesn't own it."""
+    from app.services.partner_workspace import intake_scope
+
     intake = (
         await db.execute(
             select(PublicUnderwritingIntake)
             .where(
                 PublicUnderwritingIntake.id == intake_id,
-                PublicUnderwritingIntake.broker_id == user.id,
+                intake_scope(user),
             )
             .options(
                 selectinload(PublicUnderwritingIntake.bucket).selectinload(Bucket.requested_documents).selectinload(BucketRequestedDocument.template_file),
@@ -9946,6 +10010,7 @@ async def _create_admin_ai_lead_core(
     *,
     commit: bool = True,
     client_override: Client | None = None,
+    partner_prospect_id: UUID | None = None,
 ) -> DealerIntakeResponse:
     """Create an operator-owned intake after the caller has authorized access."""
     channels = payload.invitation_channels
@@ -10029,7 +10094,7 @@ async def _create_admin_ai_lead_core(
             monthly_rent=payload.monthly_rent,
             estimated_credit_tier=payload.estimated_credit_tier,
         )
-        client = client_override or await _find_or_create_funding_client(db, adapter)
+        client = client_override or await _find_or_create_funding_client(db, adapter, actor=user)
         bucket, link = await _create_bucket_for_funding_review(
             db, client, adapter, request, room_pin=payload.secure_room_pin
         )
@@ -10045,7 +10110,7 @@ async def _create_admin_ai_lead_core(
             funding_intent="equipment" if equipment_application else None,
             equipment_details=payload.equipment_details,
         )
-        client = client_override or await _find_or_create_client(db, adapter)
+        client = client_override or await _find_or_create_client(db, adapter, actor=user)
         bucket, link = await _create_bucket_for_main_street(
             db,
             client,
@@ -10063,7 +10128,7 @@ async def _create_admin_ai_lead_core(
             phone=payload.phone,
             business_name=payload.business_name,
         )
-        client = client_override or await _find_or_create_mca_client(db, adapter)
+        client = client_override or await _find_or_create_mca_client(db, adapter, actor=user)
         bucket, link = await _create_bucket_for_mca_refi(
             db,
             client,
@@ -10081,7 +10146,7 @@ async def _create_admin_ai_lead_core(
             funding_intent="equipment" if equipment_application else None,
             equipment_details=payload.equipment_details,
         )
-        client = client_override or await _find_or_create_client(db, adapter)
+        client = client_override or await _find_or_create_client(db, adapter, actor=user)
         bucket, link = await _create_bucket_for_intake(
             db, client, adapter, request, room_pin=payload.secure_room_pin
         )
@@ -10190,14 +10255,22 @@ async def _create_admin_ai_lead_core(
     )
     if actor_is_partner:
         intake.broker_id = user.id
+        intake.referral_partner_company_id = getattr(user, "referral_partner_company_id", None)
     if requested_program:
         intake.intake_state = {**intake_state, "requested_funding_program": requested_program.model_dump()}
         bucket.ai_context = {**(bucket.ai_context or {}), "requested_program_key": requested_program.program_key}
     if payload.broker_user_id is not None:
         partner = await _load_dealer_partner_user(db, payload.broker_user_id)
         intake.broker_id = partner.id
+        intake.referral_partner_company_id = getattr(partner, "referral_partner_company_id", None)
     db.add(intake)
     await db.flush()
+    if actor_is_partner:
+        from app.services.partner_workspace import link_converted_prospect, register_created_file
+
+        await register_created_file(db, intake, user)
+        if partner_prospect_id is not None:
+            await link_converted_prospect(db, partner_prospect_id, intake, user)
     await profiles_service.provision_profile_for_intake(db, intake)
     if equipment_application:
         await _configure_equipment_bucket(
@@ -11183,9 +11256,9 @@ def _mca_context(intake: PublicUnderwritingIntake) -> dict[str, Any]:
     }
 
 
-async def _find_or_create_mca_client(db: AsyncSession, payload: McaRefiStart) -> Client:
+async def _find_or_create_mca_client(db: AsyncSession, payload: McaRefiStart, *, actor=None) -> Client:
     email = _normalize_email(str(payload.email)) if payload.email else None
-    client = (await db.execute(select(Client).where(Client.email == email).order_by(Client.created_at.desc()))).scalars().first() if email else None
+    client = (await db.execute(_client_candidate_query(email, actor))).scalars().first() if email else None
     owner = await primary_super_admin(db)
     attribution = _public_intake_attribution(payload)
     lead_payload = {

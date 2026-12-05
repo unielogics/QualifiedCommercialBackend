@@ -132,6 +132,7 @@ def document_source_for(actor) -> str:
     return {
         "field_rep": "field_rep",
         "dealer_partner": "dealer_partner",
+        "professional_referral_partner": "dealer_partner",
         "broker": "dealer_partner",
         "client": "client_room",
         "dealer": "client_room",

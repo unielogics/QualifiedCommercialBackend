@@ -62,12 +62,17 @@ async def test_partner_note_route_excludes_private_notes_before_image_hydration(
     hydrate = AsyncMock(return_value={})
     monkeypatch.setattr(intake_routes, "_require_dealer_partner", authorize)
     monkeypatch.setattr(intake_routes, "_load_broker_dealer_lead", load)
+    # Real grant and exact-profile isolation is exercised by
+    # test_partner_client_security; this microfixture isolates note filtering.
+    grant = AsyncMock()
+    monkeypatch.setattr(broker, "_require_authority", grant)
     monkeypatch.setattr(intake_routes.inline_images, "hydrate", hydrate)
 
     result = await broker.list_broker_lead_notes(intake.id, user, db)
 
     authorize.assert_awaited_once_with(user, db)
     load.assert_awaited_once_with(db, user, intake.id)
+    grant.assert_awaited_once_with(db, intake, user, "view_financial_documents")
     hydrate.assert_awaited_once_with(db, "bucket_note", [str(partner_note.id)])
     assert all(isinstance(note, BucketNoteRead) for note in result)
     assert [note.id for note in result] == [partner_note.id]

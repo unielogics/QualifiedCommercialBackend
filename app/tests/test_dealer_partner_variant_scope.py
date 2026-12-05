@@ -12,7 +12,7 @@ from sqlalchemy.dialects import postgresql
 from app.enums import Role
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.routers import communications, dealer_ai_intake, operator_files
-from app.services import application_profiles, dealer_partner_access
+from app.services import application_profiles, dealer_partner_access, partner_workspace
 
 
 @pytest.mark.asyncio
@@ -43,7 +43,7 @@ async def test_dealer_partner_detail_query_is_owner_scoped_across_variants() -> 
 
 @pytest.mark.asyncio
 async def test_real_estate_intake_can_be_assigned_to_a_referral_partner() -> None:
-    intake = SimpleNamespace(id=uuid4(), variant=dealer_ai_intake.FUNDING_VARIANT, bucket_id=uuid4())
+    intake = SimpleNamespace(id=uuid4(), variant=dealer_ai_intake.FUNDING_VARIANT, bucket_id=uuid4(), broker_id=None)
     partner = SimpleNamespace(id=uuid4())
     db = SimpleNamespace(commit=AsyncMock())
     with (
@@ -52,12 +52,14 @@ async def test_real_estate_intake_can_be_assigned_to_a_referral_partner() -> Non
         patch.object(dealer_ai_intake.profiles_service, "find_profile", AsyncMock(return_value=None)),
         patch.object(dealer_ai_intake, "_log", AsyncMock()),
         patch.object(dealer_ai_intake, "_response", AsyncMock()),
+        patch.object(partner_workspace, "sync_assignment", AsyncMock()) as sync,
     ):
         await dealer_ai_intake.assign_lead_partner(
             intake.id, dealer_ai_intake.AssignPartnerRequest(broker_user_id=partner.id),
             SimpleNamespace(headers={}, client=None), SimpleNamespace(role=Role.SUPER_ADMIN), db,
         )
     assert intake.broker_id == partner.id
+    sync.assert_awaited_once()
     db.commit.assert_awaited_once()
 
 
@@ -81,6 +83,8 @@ async def test_admin_can_detach_a_legacy_partner_from_real_estate_intake() -> No
         patch.object(dealer_ai_intake.profiles_service, "find_profile", AsyncMock(return_value=None)),
         patch.object(dealer_ai_intake, "_log", AsyncMock()),
         patch.object(dealer_ai_intake, "_response", AsyncMock(return_value=response)),
+        patch.object(partner_workspace, "preserve_assignment_origin", AsyncMock()) as preserve,
+        patch.object(partner_workspace, "sync_assignment", AsyncMock()) as sync,
     ):
         result = await dealer_ai_intake.assign_lead_partner(
             intake.id,
@@ -91,6 +95,8 @@ async def test_admin_can_detach_a_legacy_partner_from_real_estate_intake() -> No
         )
     assert result is response
     assert intake.broker_id is None
+    preserve.assert_awaited_once()
+    sync.assert_awaited_once()
     db.commit.assert_awaited_once()
 
 
@@ -161,8 +167,9 @@ async def test_application_profile_intake_source_accepts_owned_real_estate_file(
         application_profiles,
         "require_dealer_partner_standing",
         AsyncMock(),
-    ):
+    ), patch.object(partner_workspace, "allowed", AsyncMock(return_value=True)) as access:
         assert await application_profiles._load_source(db, "intake", intake.id, user) is intake
+    access.assert_awaited_once_with(db, intake, user)
 
 
 @pytest.mark.asyncio
