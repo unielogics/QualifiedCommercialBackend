@@ -500,7 +500,7 @@ async def current_public_request_documents(
             continue
         latest_analysis.setdefault(analysis.bucket_file_id, analysis)
 
-    matching_by_source: dict[UUID, list[BucketRequestedDocument]] = {}
+    matching_by_source: dict[tuple[UUID | None, UUID], list[BucketRequestedDocument]] = {}
     for document in documents:
         source_file_id = _source_file_id(document)
         if source_file_id is None:
@@ -522,7 +522,8 @@ async def current_public_request_documents(
             or not is_password_protected_file(source_file, analysis)
         ):
             continue
-        matching_by_source.setdefault(source_file_id, []).append(document)
+        # A batch may span rooms: each room retains its own current request.
+        matching_by_source.setdefault((getattr(document, "bucket_id", None), source_file_id), []).append(document)
 
     matching_ids = {
         document.id

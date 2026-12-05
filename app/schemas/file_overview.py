@@ -1,0 +1,56 @@
+"""Current Files metrics for an independently selected creation-date cohort."""
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel
+
+
+class FileOverviewPeriod(BaseModel):
+    date_from: date
+    date_to: date
+    timezone: str
+    starts_at: datetime
+    ends_before: datetime
+
+
+class FileOverviewCounts(BaseModel):
+    total: int = 0
+    active: int = 0
+    approved: int = 0
+    denied: int = 0
+    archived: int = 0
+    funded: int = 0
+    closed: int = 0
+
+
+class FileOverviewRequests(BaseModel):
+    average_amount: float | None = None
+    total_amount: float = 0
+    known_count: int = 0
+    unknown_count: int = 0
+    excluded_currency_count: int = 0
+    currency: Literal["USD"] = "USD"
+
+
+class FileOverviewEarnings(BaseModel):
+    total_amount: float | None = 0
+    known_subtotal: float = 0
+    known_count: int = 0
+    unknown_count: int = 0
+    excluded_currency_count: int = 0
+    open_file_count: int = 0
+    currency: Literal["USD"] = "USD"
+
+
+class FileOverviewMissing(BaseModel):
+    total: int = 0
+    files_with_missing: int = 0
+    open_file_count: int = 0
+
+
+class FileOverviewRead(BaseModel):
+    period: FileOverviewPeriod
+    files: FileOverviewCounts
+    requested_loan: FileOverviewRequests
+    potential_earnings: FileOverviewEarnings
+    missing_items: FileOverviewMissing

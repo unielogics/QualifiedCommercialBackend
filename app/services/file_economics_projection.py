@@ -378,24 +378,37 @@ async def for_profile(db, profile, **kwargs):
     return project(profile, contexts[profile.id], **kwargs)
 
 
-async def for_intakes(db, intakes):
-    """Decorate only the actual authorized page, with no profile creation."""
+async def intake_owners(db, intakes):
+    """Exact profile ownership without loading term/funding projection context."""
     from app.models.application_profile import ApplicationProfile
-    from app.services.funding_requests import requested_programs
     ids = [row.id for row in intakes]
     if not ids:
         return {}
-    dealer_ids = select(DealerBusiness.id).where(DealerBusiness.handoff_intake_id.in_(ids))
-    profiles = (await db.execute(select(ApplicationProfile).where(or_(ApplicationProfile.intake_id.in_(ids), ApplicationProfile.dealer_id.in_(dealer_ids))))).scalars().all()
-    contexts = await bulk_contexts(db, profiles)
-    requested_keys = {item.get("program_key") or item.get("key") for intake in intakes for item in requested_programs(intake)} - {None}
-    page_policies = await _policies(db, requested_keys)
+    profiles = (await db.execute(select(ApplicationProfile, DealerBusiness.handoff_intake_id)
+        .outerjoin(DealerBusiness, DealerBusiness.id == ApplicationProfile.dealer_id)
+        .where(or_(ApplicationProfile.intake_id.in_(ids), DealerBusiness.handoff_intake_id.in_(ids))))).all()
     owners = {}
-    for profile in profiles:
-        ctx = contexts[profile.id]
-        intake_id = profile.intake_id or getattr(ctx.dealer, "handoff_intake_id", None)
+    for profile, handoff_id in profiles:
+        intake_id = profile.intake_id or handoff_id
         if intake_id in ids and (profile.intake_id or intake_id not in owners):
             owners[intake_id] = profile
+    return owners
+
+
+async def intake_contexts(db, intakes):
+    """Load exact intake ownership and current financial context in fixed batches."""
+    from app.services.funding_requests import requested_programs
+    owners = await intake_owners(db, intakes)
+    contexts = await bulk_contexts(db, owners.values())
+    requested_keys = {item.get("program_key") or item.get("key") for intake in intakes for item in requested_programs(intake)} - {None}
+    page_policies = await _policies(db, requested_keys)
+    return owners, contexts, page_policies
+
+
+async def for_intakes(db, intakes):
+    """Decorate only the actual authorized page, with no profile creation."""
+    from app.services.funding_requests import requested_programs
+    owners, contexts, page_policies = await intake_contexts(db, intakes)
     output = {}
     for intake in intakes:
         profile = owners.get(intake.id)
