@@ -82,7 +82,6 @@ from app.services.bucket_evidence import (
 from app.services.deal_economics import optional_float
 from app.services.dealer_partner_access import (
     REFERRAL_INTAKE_ROLES,
-    dealer_partner_intake_is_owned,
     require_dealer_partner_standing,
 )
 from app.services.extracted_facts import (
@@ -728,6 +727,21 @@ async def _profile_is_visible(
         return True
     if user.role == Role.VENDOR:
         return False
+    if user.role in REFERRAL_INTAKE_ROLES and profile.intake_id:
+        from app.services.partner_workspace import allowed
+
+        intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+        if intake is not None and await allowed(db, intake, user):
+            return True
+        if user.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
+            return False
+        if intake is not None and user.role == Role.BROKER:
+            from app.models.partner_workspace import PartnerFileLink
+
+            if intake.referral_partner_company_id is not None or await db.get(PartnerFileLink, intake.id) is not None:
+                # An explicit firm file cannot be reached through a stale
+                # legacy Client/Loan broker pointer after a reassignment.
+                return False
     if profile.dealer_id:
         if is_audit_client(user) or user.role == Role.FIELD_REP:
             try:
@@ -785,12 +799,48 @@ async def _profile_is_visible(
     return False
 
 
+async def profile_read_for_actor(db: AsyncSession, profile: ApplicationProfile, user: User):
+    from app.services.partner_client_authority import applies, require_scope
+
+    if await applies(db, profile, user):
+        try:
+            await require_scope(db, profile, user, "view_financial_documents")
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            # Build the contact/navigation shell from an allowlist. New read
+            # fields must not accidentally disclose financial/internal state.
+            return ApplicationProfileRead(
+                id=profile.id, client_id=profile.client_id, intake_id=profile.intake_id,
+                loan_id=profile.loan_id, deal_id=profile.deal_id, dealer_id=profile.dealer_id,
+                primary_bucket_id=profile.primary_bucket_id, vertical=profile.vertical,
+                classification_revision=profile.classification_revision,
+                entity_type=profile.entity_type, industry=profile.industry,
+                naics_code=profile.naics_code, naics_label=profile.naics_label,
+                communication_locale=profile.communication_locale,
+                underwriting_status=profile.underwriting_status, is_draft=profile.is_draft,
+                owner_storage="dealer" if profile.dealer_id else "application",
+                plaid_assets_enabled=False, plaid_statements_enabled=False,
+                missing_item_email_enabled=False,
+            )
+    result = await profile_read_current(db, profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        result.underwriting_notes = None
+        result.bank_verification_override_reason = None
+    return result
+
+
 async def load_profile(
-    db: AsyncSession, profile_id: UUID, user: User
+    db: AsyncSession, profile_id: UUID, user: User, *, partner_scope: str | None = "view_financial_documents"
 ) -> ApplicationProfile:
     profile = await db.get(ApplicationProfile, profile_id)
     if profile is None or not await _profile_is_visible(db, profile, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Application file not found")
+    if partner_scope is not None and user.role in REFERRAL_INTAKE_ROLES:
+        from app.services.partner_client_authority import applies, require_scope
+
+        if await applies(db, profile, user):
+            await require_scope(db, profile, user, partner_scope)
     return profile
 
 
@@ -822,7 +872,9 @@ async def _load_source(
         if source is not None and user.role not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
             allowed = False
             if user.role in REFERRAL_INTAKE_ROLES:
-                allowed = dealer_partner_intake_is_owned(user, source)
+                from app.services.partner_workspace import allowed as partner_allowed
+
+                allowed = await partner_allowed(db, source, user)
             elif user.role == Role.FIELD_REP:
                 allowed = source.broker_id == user.id
             elif source.client_id:
@@ -2332,8 +2384,18 @@ async def evidence_state(
 
 
 async def audit_events(
-    db: AsyncSession, profile: ApplicationProfile, limit: int = 250
+    db: AsyncSession, profile: ApplicationProfile, limit: int = 250, *, viewer: User | None = None
 ) -> list[UnifiedAuditEvent]:
+    if viewer is None or viewer.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        # Legacy Activity is a client/loan relationship log, not a file log.
+        # A shared client identity must never carry another originator's
+        # history, arbitrary payloads, or desk notes into an external file.
+        from app.services import file_events
+
+        rows = await file_events.list_events(db, profile.id, tier=file_events.tier_for_role(getattr(viewer, "role", None)), limit=limit)
+        return [UnifiedAuditEvent(id=f"file:{row.id}", occurred_at=row.created_at,
+            action=row.kind, summary=row.title, actor_name=row.actor_label, source="file",
+            metadata={"target_type": row.target_type, "target_id": row.target_id}) for row in rows]
     events: list[UnifiedAuditEvent] = []
     if profile.primary_bucket_id:
         rows = list(

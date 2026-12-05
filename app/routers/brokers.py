@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+# ruff: noqa: B008
 from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +19,10 @@ async def list_brokers(
     db: AsyncSession = Depends(get_db),
     user=Depends(require_role(Role.SUPER_ADMIN, Role.BROKER, Role.LOAN_EXEC)),
 ) -> list[BrokerRead]:
-    rows = (await db.execute(select(Broker).order_by(Broker.display_name))).scalars().all()
+    stmt = select(Broker)
+    if user.role == Role.BROKER:
+        stmt = stmt.where(Broker.user_id == user.id)
+    rows = (await db.execute(stmt.order_by(Broker.display_name))).scalars().all()
     return [BrokerRead.model_validate(r) for r in rows]
 
 

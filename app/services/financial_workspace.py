@@ -1050,6 +1050,14 @@ async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind
             preserve_closing_history(body, accepted_profile_schedule.body)
         await validate_debt_scope(db, profile, body, payoff_ids=payoff_ids)
     facts = facts_for_body(kind, body)
+    from app.services.dealer_partner_access import REFERRAL_INTAKE_ROLES
+
+    if getattr(actor, "role", None) in REFERRAL_INTAKE_ROLES:
+        facts["submission_provenance"] = {
+            "kind": "partner_prepared", "preparer_user_id": str(actor.id),
+            "preparer_role": str(actor.role), "preparer_name": getattr(actor, "name", None),
+            "client_acknowledged": False,
+        }
     if kind == "operating_plan":
         evaluation = earnings_improvement.evaluate(body, operating_context)
         facts["improvement_plan"] = operating_plan_service.shareable_package(evaluation, operating_context.get("operating_evidence"))
@@ -1120,7 +1128,7 @@ async def publish_version(db: AsyncSession, profile: ApplicationProfile, *, kind
             await _ensure_legacy_form_slot(db, profile, kind)
             slot = await _requested_slot(db, profile, kind)
     stamp = report_stamp or now()
-    file = BucketFile(id=file_id, bucket_id=profile.primary_bucket_id, requested_document_id=slot.id if slot and filed else None, file_name=f"{family.label} - v{number} - {stamp.strftime('%Y-%m-%d')}.pdf"[:255], s3_key=key, content_type="application/pdf", size_bytes=len(pdf), uploaded_by_name=getattr(actor, "name", None), uploaded_by_email=getattr(actor, "email", None), status="uploaded", content_hash=pdf_sha, source_kind="drafted_form", source_detail=f"financial_version:{version_id}")
+    file = BucketFile(id=file_id, bucket_id=profile.primary_bucket_id, requested_document_id=slot.id if slot and filed else None, file_name=f"{family.label} - v{number} - {stamp.strftime('%Y-%m-%d')}.pdf"[:255], s3_key=key, content_type="application/pdf", size_bytes=len(pdf), uploaded_by_user_id=getattr(actor, "id", None), uploaded_by_name=getattr(actor, "name", None), uploaded_by_email=getattr(actor, "email", None), status="uploaded", content_hash=pdf_sha, source_kind="drafted_form", source_detail=f"financial_version:{version_id}")
     db.add(file)
     await db.flush()
     version = FinancialFormVersion(id=version_id, family_id=family.id, version_number=number, schema_version=sheet_layout.SCHEMA_VERSIONS[kind], body=body, key_facts=facts, body_sha256=body_hash(body), pdf_sha256=pdf_sha, source="form", status="client_submitted" if operating_client_submission else "filed" if filed else "published", parent_version_id=family.current_version_id, pdf_file_id=file_id, idempotency_key=idempotency_key, actor_user_id=getattr(actor, "id", None), actor_name=getattr(actor, "name", None) or getattr(actor, "email", None), created_at=stamp)

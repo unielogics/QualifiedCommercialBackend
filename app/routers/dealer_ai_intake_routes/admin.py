@@ -406,11 +406,17 @@ async def assign_lead_partner(
     it reach that partner's channel. Setting None detaches the partner."""
     core._require_super_admin(user)
     intake = await core._load_admin_dealer_lead(db, intake_id)
+    from app.services.partner_workspace import preserve_assignment_origin, sync_assignment
+
+    if intake.broker_id is not None:
+        # Freeze the existing firm/origin before its mutable assignee changes.
+        await preserve_assignment_origin(db, intake, user)
     if payload.broker_user_id is None:
         intake.broker_id = None
     else:
         partner = await core._load_dealer_partner_user(db, payload.broker_user_id)
         intake.broker_id = partner.id
+    await sync_assignment(db, intake, user)
     # The file's agent seat follows the partner (services/file_team).
     _profile = await core.profiles_service.find_profile(db, intake_id=intake.id)
     if _profile is not None:

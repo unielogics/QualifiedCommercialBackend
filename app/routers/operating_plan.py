@@ -3,7 +3,7 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,8 +15,21 @@ from app.schemas.operating_plan_goal import GoalWrite
 from app.services import application_profiles as profiles
 from app.services import operating_plan_service
 
-router = APIRouter(prefix="/application-profiles/{profile_id}/operating-plan", tags=["operating-plan"])
 Db = Annotated[AsyncSession, Depends(get_db)]
+
+
+async def _partner_scope(profile_id: UUID, request: Request, user: CurrentUser, db: Db):
+    from app.services.dealer_partner_access import REFERRAL_INTAKE_ROLES
+    from app.services.partner_client_authority import require_scope
+
+    if user.role in REFERRAL_INTAKE_ROLES:
+        profile = await profiles.load_profile(db, profile_id, user)
+        await require_scope(db, profile, user,
+            "view_financial_documents" if request.method == "GET" else "prepare_financial_forms")
+
+
+router = APIRouter(prefix="/application-profiles/{profile_id}/operating-plan", tags=["operating-plan"],
+                   dependencies=[Depends(_partner_scope)])
 
 
 def staff(user):

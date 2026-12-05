@@ -728,8 +728,19 @@ async def test_a_partner_can_ask_about_their_own_file_only(db, monkeypatch) -> N
 
     from fastapi import HTTPException
 
+    from app.enums import Role
+    from app.routers.dealer_ai_intake_routes import broker
+    from app.services import partner_workspace
+
     monkeypatch.setattr(core, "_require_dealer_partner", AsyncMock())
-    partner, stranger = SimpleNamespace(id=uuid.uuid4()), SimpleNamespace(id=uuid.uuid4())
+    partner, stranger = (SimpleNamespace(id=uuid.uuid4(), role=Role.DEALER_PARTNER) for _ in range(2))
+    # This fixture pins the review-standing route, not agreement/grant storage.
+    # Real firm ownership and authority are covered in partner-client security
+    # tests. Keep the dependency scoped rather than granting every caller.
+    access = AsyncMock(side_effect=lambda _db, item, user: item.broker_id == user.id)
+    grant = AsyncMock()
+    monkeypatch.setattr(partner_workspace, "allowed", access)
+    monkeypatch.setattr(broker, "_require_authority", grant)
     intake = await _file(db, broker_id=partner.id)
     await db.commit()
 
@@ -739,6 +750,10 @@ async def test_a_partner_can_ask_about_their_own_file_only(db, monkeypatch) -> N
     with pytest.raises(HTTPException) as hidden:
         await core.broker_dealer_lead_review_standing(intake.id, user=stranger, db=db)
     assert hidden.value.status_code == 404
+    assert [call.args[2] for call in access.await_args_list] == [partner, stranger]
+    grant.assert_awaited_once()
+    assert grant.await_args.args[1].id == intake.id
+    assert grant.await_args.args[2:] == (partner, "view_financial_documents")
 
 
 # ── settings ────────────────────────────────────────────────────────────────

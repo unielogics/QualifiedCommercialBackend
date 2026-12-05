@@ -59,6 +59,10 @@ from app.services.payment_authorization import primary_super_admin
 public_router = APIRouter(prefix="/public/foreclosure-rescue", tags=["public-foreclosure-rescue"])
 operator_router = APIRouter(prefix="/foreclosure-rescues", tags=["foreclosure-rescue-operations"])
 partner_router = APIRouter(prefix="/professional/foreclosure-rescues", tags=["professional-foreclosure-rescue"])
+professional_public_router = APIRouter(prefix="/public/partner-applications", tags=["professional-partners"])
+professional_operator_router = APIRouter(prefix="/partner-applications", tags=["professional-partners"])
+
+ACCOUNTING_FIRM_TYPES = frozenset({"cpa_firm", "tax_preparer", "enrolled_agent", "bookkeeping_accounting"})
 
 SubmitterType = Literal["attorney", "broker", "owner_direct"]
 PropertyType = Literal["multifamily_5_plus", "mixed_use", "retail", "industrial", "office", "other"]
@@ -198,7 +202,7 @@ class ForeclosureRescueCreated(BaseModel):
 
 class ProfessionalPartnerApplicationCreate(BaseModel):
     company_name: str = Field(min_length=2, max_length=255)
-    firm_type: Literal["law_firm", "mortgage_brokerage", "receivership", "restructuring_advisory", "other"]
+    firm_type: Literal["cpa_firm", "tax_preparer", "enrolled_agent", "bookkeeping_accounting", "law_firm", "mortgage_brokerage", "receivership", "restructuring_advisory", "other"]
     specialties: list[str] = Field(min_length=1, max_length=12)
     geographic_states: list[str] = Field(min_length=1, max_length=60)
     estimated_annual_referrals: int | None = Field(default=None, ge=0, le=100000)
@@ -601,6 +605,7 @@ async def get_foreclosure_rescue_program() -> dict[str, str | int | float]:
     return program_terms()
 
 
+@professional_public_router.post("", response_model=ProfessionalPartnerApplicationRead, status_code=status.HTTP_201_CREATED)
 @public_router.post("/partner-applications", response_model=ProfessionalPartnerApplicationRead, status_code=status.HTTP_201_CREATED)
 async def create_professional_partner_application(
     payload: ProfessionalPartnerApplicationCreate,
@@ -616,7 +621,7 @@ async def create_professional_partner_application(
     )
     db.add(row)
     await email_marketing.enroll(db, email=payload.contact_email, consent=payload.email_marketing_consent,
-                                 source="foreclosure_partner_application", outcome="pending", locale=payload.locale)
+                                 source="professional_partner_application", outcome="pending", locale=payload.locale)
     await db.commit()
     await db.refresh(row)
     return row
@@ -649,6 +654,7 @@ async def create_operator_rescue(
     return await _create_foreclosure_rescue(payload, request, db, actor=user, send_resume_email=False)
 
 
+@professional_operator_router.get("", response_model=list[ProfessionalPartnerApplicationRead])
 @operator_router.get("/partner-applications", response_model=list[ProfessionalPartnerApplicationRead])
 async def list_professional_partner_applications(
     user: CurrentUser,
@@ -662,6 +668,7 @@ async def list_professional_partner_applications(
     return list((await db.execute(stmt.order_by(ProfessionalPartnerApplication.created_at.desc()))).scalars().all())
 
 
+@professional_operator_router.post("/{application_id}/decision", response_model=ProfessionalPartnerApplicationRead)
 @operator_router.post("/partner-applications/{application_id}/decision", response_model=ProfessionalPartnerApplicationRead)
 async def decide_professional_partner_application(
     application_id: UUID,
@@ -697,14 +704,17 @@ async def decide_professional_partner_application(
         member = (await db.execute(select(User).where(User.email == row.contact_email))).scalar_one_or_none()
         if member is not None and member.referral_partner_company_id not in {None, company.id}:
             raise HTTPException(status.HTTP_409_CONFLICT, "This email is already linked to another organization")
-        if member is not None and member.role not in {Role.CLIENT, Role.PROFESSIONAL_REFERRAL_PARTNER}:
-            raise HTTPException(status.HTTP_409_CONFLICT, "This email already belongs to an operator account")
+        if member is not None and member.role not in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
+            raise HTTPException(status.HTTP_409_CONFLICT, "This email already has another account role. Use a separate firm work email or ask QC to review account access; existing client access will not be replaced.")
+        partner_role = member.role if member is not None else (
+            Role.DEALER_PARTNER if row.firm_type in ACCOUNTING_FIRM_TYPES else Role.PROFESSIONAL_REFERRAL_PARTNER
+        )
         if member is None:
             member = User(
                 email=row.contact_email,
                 name=row.contact_name,
                 phone=row.contact_phone,
-                role=Role.PROFESSIONAL_REFERRAL_PARTNER,
+                role=partner_role,
                 clerk_id=None,
                 referral_partner_company_id=company.id,
                 referral_partner_company_admin=True,
@@ -713,7 +723,7 @@ async def decide_professional_partner_application(
             db.add(member)
         else:
             member.deleted_at = None
-            member.role = Role.PROFESSIONAL_REFERRAL_PARTNER
+            member.role = partner_role
             member.referral_partner_company_id = company.id
             member.referral_partner_company_admin = True
         await db.flush()
@@ -731,7 +741,7 @@ async def decide_professional_partner_application(
         await clerk_service.invite_user(
             email=row.contact_email,
             name=row.contact_name,
-            role=Role.PROFESSIONAL_REFERRAL_PARTNER,
+            role=partner_role,
             redirect_url=None,
             account_types=[],
             account_status="active",

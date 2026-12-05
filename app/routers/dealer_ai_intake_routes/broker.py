@@ -19,6 +19,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, with_loader_criteria
 
 import app.routers.dealer_ai_intake as core
+from app.services.partner_workspace import intake_scope
+
+
+async def _require_authority(db, intake, user, scope):
+    from app.services import application_profiles
+    from app.services.partner_client_authority import require_scope
+
+    profile = await application_profiles.find_profile(db, intake_id=intake.id)
+    if profile is None:
+        raise HTTPException(409, "Open the client file before preparing or disclosing financial information")
+    await require_scope(db, profile, user, scope)
 
 __all__ = [
     "list_referral_programs",
@@ -70,7 +81,7 @@ async def list_broker_dealer_leads(
         select(core.PublicUnderwritingIntake)
         .join(core.Bucket, core.PublicUnderwritingIntake.bucket_id == core.Bucket.id)
         .where(
-            core.PublicUnderwritingIntake.broker_id == user.id,
+            intake_scope(user),
             # A broker's own deletion request hides the lead from their own
             # board immediately — the lead stays fully intact and visible to
             # admin (with a pending badge) until admin separately confirms.
@@ -138,13 +149,19 @@ async def broker_dealer_channel_inbox(
         .join(core.Bucket, core.PublicUnderwritingIntake.bucket_id == core.Bucket.id)
         .where(
             core.Bucket.archived_at.is_(None),
-            core.PublicUnderwritingIntake.broker_id == user.id,
+            intake_scope(user),
             core.PublicUnderwritingIntake.delete_requested_at.is_(None),
         )
         .options(selectinload(core.PublicUnderwritingIntake.bucket).selectinload(core.Bucket.notes))
     )
     intakes = list((await db.execute(stmt)).scalars().unique().all())
-    return await core._build_channel_inbox(db, user, intakes)
+    result = await core._build_channel_inbox(db, user, intakes)
+    if user.role in {core.Role.DEALER_PARTNER, core.Role.PROFESSIONAL_REFERRAL_PARTNER}:
+        # The directory remains a navigation surface before a client grant.
+        # Financial conversations are read only through the scoped file route.
+        for item in result.items:
+            item.last_message = None
+    return result
 
 @core.broker_router.post("/{intake_id}/messages/seen", response_model=core.ChannelSeenResponse)
 async def broker_mark_channel_seen(
@@ -173,7 +190,7 @@ async def create_broker_ai_lead(
     shared = core.AdminLeadCreate.model_validate(payload.model_dump())
     if shared.variant == "foreclosure_rescue":
         raise HTTPException(422, "Use the foreclosure rescue form for legal and property details")
-    return await core._create_admin_ai_lead_core(shared, request, user, db)
+    return await core._create_admin_ai_lead_core(shared, request, user, db, partner_prospect_id=payload.prospect_id)
 
 
 @core.broker_router.get("/{intake_id}", response_model=core.DealerIntakeResponse)
@@ -240,6 +257,7 @@ async def list_broker_lead_notes(
 ) -> list[core.BucketNoteRead]:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "view_financial_documents")
     notes = sorted((n for n in intake.bucket.notes if n.visibility == "admin" and not core.internal_note_ai.private_channel(n)), key=lambda n: n.created_at)
     # The lead was authorised above; whoever may read the note may see what was
     # pasted into it.
@@ -264,6 +282,7 @@ async def create_broker_lead_note(
     this a shared admin<->broker thread with no separate join table."""
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "view_financial_documents")
     note = core.BucketNote(
         bucket_id=intake.bucket_id,
         author_name=user.name,
@@ -311,6 +330,7 @@ async def broker_dealer_lead_chat(
     the client never sees this thread either way."""
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "view_financial_documents")
     assistant_message = None
     if payload.message and payload.message.strip():
         if intake.variant == core.FUNDING_VARIANT:
@@ -352,6 +372,7 @@ async def broker_dealer_lead_upload_init(
 ) -> core.BucketFileUploadInitResponse:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "upload_financial_documents")
     return await core._start_upload(db, intake, payload, request, actor_name=user.name or "Dealer partner", actor_email=user.email,
                                source_kind="dealer_partner", actor=user)
 
@@ -365,6 +386,7 @@ async def broker_dealer_lead_upload_complete(
 ) -> core.BucketFile:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "upload_financial_documents")
     return await core._complete_upload(db, intake, payload, request, actor_name=user.name or "Dealer partner", actor_email=user.email)
 
 @core.broker_router.post("/{intake_id}/requested-documents/pfs", response_model=core.BucketFileRead)
@@ -380,7 +402,9 @@ async def broker_submit_lead_pfs(
     broker can close out the checklist without waiting on the client."""
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
-    return await core._submit_pfs_form(db, intake, payload, request, actor_name=user.name or "Dealer partner", actor_email=user.email)
+    await _require_authority(db, intake, user, "prepare_financial_forms")
+    await _require_authority(db, intake, user, "submit_to_qc")
+    return await core._submit_pfs_form(db, intake, payload, request, actor_name=user.name or "Dealer partner", actor_email=user.email, actor=user)
 
 @core.broker_router.post("/{intake_id}/requested-documents/debt-schedule", response_model=core.BucketFileRead)
 async def broker_submit_lead_debt_schedule(
@@ -392,7 +416,9 @@ async def broker_submit_lead_debt_schedule(
 ) -> core.BucketFile:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
-    return await core._submit_debt_schedule_form(db, intake, payload, request, actor_name=user.name or "Dealer partner", actor_email=user.email)
+    await _require_authority(db, intake, user, "prepare_financial_forms")
+    await _require_authority(db, intake, user, "submit_to_qc")
+    return await core._submit_debt_schedule_form(db, intake, payload, request, actor_name=user.name or "Dealer partner", actor_email=user.email, actor=user)
 
 @core.broker_router.post("/{intake_id}/run-review", response_model=core.ReviewRunStartResponse)
 async def rerun_broker_dealer_lead_review(
@@ -406,6 +432,8 @@ async def rerun_broker_dealer_lead_review(
     to the broker's own lead."""
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "view_financial_documents")
+    await _require_authority(db, intake, user, "submit_to_qc")
     core._throttle_or_429(
         core._ADMIN_REVIEW_LAST_BY_INTAKE,
         str(intake.id),
@@ -435,6 +463,7 @@ async def broker_dealer_lead_review_progress(
 ) -> core.ReviewProgressResponse:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "view_financial_documents")
     if review_id is not None:
         review = await db.get(core.BucketAIReview, review_id)
         if review is None or review.bucket_id != intake.bucket_id:
@@ -474,8 +503,11 @@ async def broker_dealer_lead_review_standing(
 
     intake = await auto_review.load(db, intake_id)
     # The same answer for a file that is not theirs as for one that does not exist.
-    if intake is None or intake.broker_id != user.id or intake.bucket.archived_at is not None:
+    from app.services.partner_workspace import allowed
+
+    if intake is None or intake.bucket.archived_at is not None or not await allowed(db, intake, user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Dealer AI lead not found")
+    await _require_authority(db, intake, user, "view_financial_documents")
     return core.ReviewStandingResponse(**(await auto_review.check(db, intake)).read())
 
 @core.broker_router.post("/{intake_id}/request-pfs", response_model=core.BucketRequestedDocumentRead)
@@ -487,6 +519,7 @@ async def broker_request_lead_pfs(
 ) -> core.BucketRequestedDocument:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "view_financial_documents")
     return await core._request_pfs(db, intake, payload.owner_name, actor=user)
 
 @core.broker_router.post("/{intake_id}/request-debt-schedule", response_model=core.BucketRequestedDocumentRead)
@@ -497,4 +530,5 @@ async def broker_request_lead_debt_schedule(
 ) -> core.BucketRequestedDocument:
     await core._require_dealer_partner(user, db)
     intake = await core._load_broker_dealer_lead(db, user, intake_id)
+    await _require_authority(db, intake, user, "prepare_financial_forms")
     return await core._request_debt_schedule(db, intake, actor=user)
