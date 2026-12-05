@@ -109,6 +109,10 @@ async def list_dealer_ai_leads(
     partner_user_id: UUID | None = None,
     limit: int = 50,
     offset: int = 0,
+    overview_status: Literal["active", "approved", "denied", "archived"] | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    timezone: str = "America/New_York",
 ) -> core.DealerAILeadListResponse:
     core._require_super_admin(user)
     limit = max(1, min(limit, 100))
@@ -118,7 +122,7 @@ async def list_dealer_ai_leads(
     if archived_filter == "active" and status_key in {"funded", "closed_won"}:
         # Existing clients select Funded in Status while still sending the default view.
         archived_filter = "funded"
-    row_funded = funded if archived_filter == "all" else literal(archived_filter == "funded")
+    row_funded = funded if overview_status is not None or archived_filter == "all" else literal(archived_filter == "funded")
     stmt = (
         select(core.PublicUnderwritingIntake, row_funded.label("funded"))
         .join(core.Bucket, core.PublicUnderwritingIntake.bucket_id == core.Bucket.id)
@@ -134,55 +138,60 @@ async def list_dealer_ai_leads(
         )
         .order_by(core.PublicUnderwritingIntake.updated_at.desc(), core.PublicUnderwritingIntake.id)
     )
-    if archived_filter == "active":
-        stmt = stmt.where(core._active_staff_file_clause())
-    elif archived_filter == "funded":
-        stmt = stmt.where(funded)
-    elif archived_filter == "archived":
-        stmt = stmt.where(
-            ~funded, or_(core.Bucket.archived_at.is_not(None), core._terminal_intake_clause())
-        )
-    if status_key in {"closed_won", "funded"}:
-        if archived_filter != "funded":
-            stmt = stmt.where(funded)
-    elif status_key == "completed":
-        stmt = stmt.where(core.PublicUnderwritingIntake.status == "completed", ~funded)
-    elif status_key != "all":
-        stmt = stmt.where(core._intake_status_filter_clause(status_key))
-    if partner_user_id is not None:
-        stmt = stmt.where(core.PublicUnderwritingIntake.broker_id == partner_user_id)
-    if variant_filter and variant_filter != "all":
-        if variant_filter == "dealer":
-            stmt = stmt.where(core.PublicUnderwritingIntake.variant == core.DEALER_VARIANT)
-        elif variant_filter == "real_estate":
-            stmt = stmt.where(core.PublicUnderwritingIntake.variant == core.FUNDING_VARIANT)
-        else:
-            stmt = stmt.where(core.PublicUnderwritingIntake.variant == variant_filter)
-    if q and q.strip():
-        stmt = stmt.where(core._intake_search_clause(q))
-    rows = (await db.execute(stmt)).unique().all()
-    if probability_status and probability_status != "all":
-        rows = [
-            row for row in rows
-            if str(core._lead_result(row[0]).get("probability_status") or "") == probability_status
-        ]
     from app.services.funding_opportunity_projection import matches_filter, summaries_for_intakes
-
     opportunities = {}
-    if opportunity_filter != "all":
-        opportunities = await summaries_for_intakes(db, [row[0].id for row in rows])
-        rows = [
-            row for row in rows
-            if matches_filter(opportunities.get(row[0].id), opportunity_filter)
-        ]
-    total = len(rows)
-    page_rows = rows[offset:offset + limit]
+    overview_owners = None
+    if overview_status is not None:
+        from app.services.file_overview import drilldown_cohort, reporting_period
+        matched, overview_owners, opportunities = await drilldown_cohort(db, overview_status=overview_status,
+            period=reporting_period(date_from, date_to, timezone), q=q, variant_filter=variant_filter,
+            partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
+        total = len(matched)
+        page_ids = [row.id for row in matched[offset:offset + limit]]
+        # The shared cohort is metadata only. Load the expensive row payload
+        # exclusively for the selected page, after exact count/classification.
+        page_rows = (await db.execute(stmt.where(core.PublicUnderwritingIntake.id.in_(page_ids))
+            .execution_options(populate_existing=True))).unique().all()
+    else:
+        if archived_filter == "active":
+            stmt = stmt.where(core._active_staff_file_clause())
+        elif archived_filter == "funded":
+            stmt = stmt.where(funded)
+        elif archived_filter == "archived":
+            stmt = stmt.where(
+                ~funded, or_(core.Bucket.archived_at.is_not(None), core._terminal_intake_clause())
+            )
+        if status_key in {"closed_won", "funded"}:
+            if archived_filter != "funded":
+                stmt = stmt.where(funded)
+        elif status_key == "completed":
+            stmt = stmt.where(core.PublicUnderwritingIntake.status == "completed", ~funded)
+        elif status_key != "all":
+            stmt = stmt.where(core._intake_status_filter_clause(status_key))
+        if partner_user_id is not None:
+            stmt = stmt.where(core.PublicUnderwritingIntake.broker_id == partner_user_id)
+        if variant_filter and variant_filter != "all":
+            if variant_filter == "dealer":
+                stmt = stmt.where(core.PublicUnderwritingIntake.variant == core.DEALER_VARIANT)
+            elif variant_filter == "real_estate":
+                stmt = stmt.where(core.PublicUnderwritingIntake.variant == core.FUNDING_VARIANT)
+            else:
+                stmt = stmt.where(core.PublicUnderwritingIntake.variant == variant_filter)
+        if q and q.strip():
+            stmt = stmt.where(core._intake_search_clause(q))
+        rows = (await db.execute(stmt)).unique().all()
+        if probability_status and probability_status != "all":
+            rows = [row for row in rows if str(core._lead_result(row[0]).get("probability_status") or "") == probability_status]
+        if opportunity_filter != "all":
+            opportunities = await summaries_for_intakes(db, [row[0].id for row in rows])
+            rows = [row for row in rows if matches_filter(opportunities.get(row[0].id), opportunity_filter)]
+        total = len(rows)
+        page_rows = rows[offset:offset + limit]
     page = [row for row, _ in page_rows]
     if opportunity_filter == "all":
         opportunities = await summaries_for_intakes(db, [row.id for row in page])
-    underwriting_by_intake = await core._underwriting_statuses_by_intake(
-        db, [row.id for row in page]
-    )
+    underwriting_by_intake = ({row.id: overview_owners[row.id].underwriting_status for row in page if row.id in overview_owners}
+        if overview_owners is not None else await core._underwriting_statuses_by_intake(db, [row.id for row in page]))
     profile_hold_intake_ids = await core._profile_hold_intake_ids(
         db,
         [row.id for row in page],
