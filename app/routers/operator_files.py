@@ -46,6 +46,7 @@ from app.models.loan import Loan
 from app.models.operator_file import BucketIntakeLink, BucketIntakeLinkFile
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
+from app.schemas.fee_economics import ClosingMilestone, ProjectedFeeEconomics
 from app.schemas.operator_file import (
     AttentionAction,
     AttentionActionResult,
@@ -1135,6 +1136,9 @@ async def _decorate_pipeline_state(
     db: AsyncSession,
 ) -> None:
     profile_map = await _profile_map_for_rows(rows, db)
+    from app.services.file_economics_projection import bulk_contexts
+    from app.services.file_economics_projection import project as project_file_economics
+    display_contexts = await bulk_contexts(db, list({profile.id: profile for profile in profile_map.values()}.values())) if user.role in INTERNAL_ROLES else {}
     profile_ids = {profile.id for profile in profile_map.values()}
     opportunities = {}
     if user.role in INTERNAL_ROLES:
@@ -1223,6 +1227,7 @@ async def _decorate_pipeline_state(
         row.pipeline_status = status_value  # type: ignore[assignment]
         row.underwriting_status = status_value  # type: ignore[assignment]
         row.profile_id = profile.id if profile and can_view_economics else None
+        row.projected_fee_economics = row.closing_milestone = None
         if readiness is not None:
             blockers = list(readiness.blockers or [])
             critical_blocker_count = sum(
@@ -1355,6 +1360,11 @@ async def _decorate_pipeline_state(
                 row.origination_fee_points = row.forecast_fee_points
                 # A requested payout preview is never an accepted-earnings forecast.
                 row.forecast_earnings = None
+            display = project_file_economics(profile, display_contexts.get(profile.id) if profile else None,
+                requested_amount=row.requested_amount, approved_amount=row.approved_amount,
+                recorded_funded_amount=row.funded_amount, identity=row.source_id)
+            row.projected_fee_economics = ProjectedFeeEconomics.model_validate(display["projected_fee_economics"])
+            row.closing_milestone = ClosingMilestone.model_validate(display["closing_milestone"])
         else:
             row.forecast_amount_basis = None
             row.forecast_amount = None
@@ -1463,7 +1473,23 @@ def _rollup(
         for key in ("requested", "underwriting", "approved", "funded")
     }
     seen_files: set[str] = set()
+    projected = {key: {"total": Decimal(0), "count": 0, "unknown": 0, "excluded": 0} for key in economics}
+    projected_seen = set()
     for row in rows if include_pipeline_economics else []:
+        display_group = PIPELINE_ECONOMICS_GROUPS.get(row.pipeline_status or "")
+        display_id = f"profile:{row.profile_id}" if row.profile_id else f"{row.source_kind}:{row.source_id}"
+        if display_group in projected and display_id not in projected_seen and (row.profile_id or row.source_kind != "bucket"):
+            projected_seen.add(display_id)
+            display = getattr(row, "projected_fee_economics", None)
+            display = display.model_dump() if hasattr(display, "model_dump") else display
+            current = projected[display_group]
+            if display and display.get("currency") != "USD":
+                current["excluded"] += 1
+            elif display and display.get("complete") and _decimal_amount(display.get("total_amount")) is not None:
+                current["total"] += _decimal_amount(display["total_amount"])
+                current["count"] += 1
+            else:
+                current["unknown"] += 1
         # A document room is an operational workspace, not an additional
         # financial opportunity. Only canonical profile lineage participates
         # in value and earnings rollups.
@@ -1497,6 +1523,11 @@ def _rollup(
             if bucket["count"]
             else 0,
             "forecast_earnings": _money_float(bucket["forecast_earnings"]) or 0,
+            "projected_earnings": _money_float(projected[key]["total"]) if projected[key]["count"] else None,
+            "projected_earnings_count": projected[key]["count"],
+            "projected_earnings_unknown_count": projected[key]["unknown"],
+            "projected_earnings_excluded_currency_count": projected[key]["excluded"],
+            "projected_earnings_currency": "USD",
         }
         for key, bucket in economics.items()
     }
@@ -1565,6 +1596,8 @@ def _economics_read(
         forecast_amount_basis=row.forecast_amount_basis,
         forecast_earnings=row.forecast_earnings,
         fee_economics=getattr(row, "fee_economics", None),
+        projected_fee_economics=getattr(row, "projected_fee_economics", None),
+        closing_milestone=getattr(row, "closing_milestone", None),
         estimated_close_date=row.estimated_close_date,
         qc_fee_cap_percent=fee_cap_review.get("qc_fee_cap_percent"),  # type: ignore[arg-type]
         qc_fee_review_required=bool(fee_cap_review.get("review_required")),

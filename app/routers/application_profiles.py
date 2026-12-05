@@ -747,6 +747,7 @@ def _underwriting_read(
     source_id: UUID | None = None,
     fee_cap_review: dict[str, object] | None = None,
     financing_projection: dict | None = None,
+    display: dict | None = None,
 ) -> ApplicationUnderwritingRead:
     fee_cap_review = fee_cap_review or {}
     earnings = accepted_earnings(profile)
@@ -773,6 +774,8 @@ def _underwriting_read(
         forecast_consulting_earnings=optional_float(earnings.consulting_fee),
         forecast_earnings=optional_float(earnings.total),
         fee_economics=fee_projection(profile),
+        projected_fee_economics=(display or {}).get("projected_fee_economics"),
+        closing_milestone=(display or {}).get("closing_milestone"),
         estimated_close_date=profile.estimated_close_date,
         accepted_at=getattr(profile, "underwriting_accepted_at", None),
         accepted_terms_ref=getattr(profile, "accepted_terms_ref", None),
@@ -892,14 +895,14 @@ async def resolve_application_profile(
 
     profile = await retry_transient_conflicts(db, work, label="application-profiles/resolve")
     await db.refresh(profile)
-    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    return await profiles.profile_read_current(db, profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}", response_model=ApplicationProfileRead)
 async def get_application_profile(
     profile_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)
 ) -> ApplicationProfileRead:
-    return profiles.profile_read(await profiles.load_profile(db, profile_id, user), include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    return await profiles.profile_read_current(db, await profiles.load_profile(db, profile_id, user), include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}/use-of-funds", response_model=UseOfFundsRead)
@@ -1039,6 +1042,11 @@ async def patch_application_use_of_funds(
     return result
 
 
+async def _underwriting_read_current(db, profile, **kwargs):
+    from app.services.file_economics_projection import for_profile
+    return _underwriting_read(profile, display=await for_profile(db, profile), **kwargs)
+
+
 @router.get("/{profile_id}/underwriting", response_model=ApplicationUnderwritingRead)
 async def get_application_underwriting(
     profile_id: UUID,
@@ -1054,7 +1062,7 @@ async def get_application_underwriting(
     # The file cockpit already owns the live financial query. Its lifecycle
     # header can opt out of rebuilding the same full cockpit in this request.
     financing = await read_financing(db, profile) if include_financing else None
-    return _underwriting_read(profile, fee_cap_review=fee_cap_review, financing_projection=financing)
+    return await _underwriting_read_current(db, profile, fee_cap_review=fee_cap_review, financing_projection=financing)
 
 
 @router.get("/{profile_id}/marketplace-publication", response_model=MarketplacePublicationRead)
@@ -1110,7 +1118,7 @@ async def update_application_underwriting(
 
     if not changes:
         fee_cap_review = await funding_programs.qc_fee_cap_review_for_profile(db, profile)
-        return _underwriting_read(profile, fee_cap_review=fee_cap_review, financing_projection=await read_financing(db, profile))
+        return await _underwriting_read_current(db, profile, fee_cap_review=fee_cap_review, financing_projection=await read_financing(db, profile))
     from app.services.coverage_closing import guard_legacy_edit
 
     await guard_legacy_edit(db, profile, changes)
@@ -1118,7 +1126,7 @@ async def update_application_underwriting(
     # Validate the exact response before committing. A response-model error
     # must never report failure after the lifecycle change already persisted.
     fee_cap_review = await funding_programs.qc_fee_cap_review_for_profile(db, profile)
-    result = _underwriting_read(profile, fee_cap_review=fee_cap_review, financing_projection=await read_financing(db, profile))
+    result = await _underwriting_read_current(db, profile, fee_cap_review=fee_cap_review, financing_projection=await read_financing(db, profile))
     if "current_dscr" in changes:
         await capital_readiness.advisory_recompute_profiles(
             db,
@@ -2568,7 +2576,7 @@ async def finalize_application_draft(
     await profiles.log_profile_action(db, profile, user, "draft.finalize", "Finalized the extracted application draft")
     await db.commit()
     await db.refresh(profile)
-    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    return await profiles.profile_read_current(db, profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.post(
@@ -2692,7 +2700,7 @@ async def mark_application_draft(
     await profiles.log_profile_action(db, profile, user, "draft.start", "Started a resumable evidence-first application draft")
     await db.commit()
     await db.refresh(profile)
-    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    return await profiles.profile_read_current(db, profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}/intelligence", response_model=ApplicationIntelligenceRead)
@@ -6426,7 +6434,7 @@ async def confirm_application_classification(
     await profiles.log_profile_action(db, profile, user, "classification.confirm", "Changed file classification and queued requirement review", metadata={"before": before, "after": _classification_dict(profile), "revision": profile.classification_revision})
     await db.commit()
     await db.refresh(profile)
-    return profiles.profile_read(profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
+    return await profiles.profile_read_current(db, profile, include_economics=user.role in {Role.SUPER_ADMIN, Role.LOAN_EXEC})
 
 
 @router.get("/{profile_id}/audit", response_model=list[UnifiedAuditEvent])

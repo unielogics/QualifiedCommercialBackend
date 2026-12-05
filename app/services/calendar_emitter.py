@@ -26,7 +26,7 @@ Public surface:
 from __future__ import annotations
 
 import logging
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -58,7 +58,7 @@ _DEFAULT_HOUR_UTC = 14  # ≈ 9am ET
 
 def _at_default_hour(d: date) -> datetime:
     """Promote a date to a tz-aware datetime at the default hour."""
-    return datetime.combine(d, time(hour=_DEFAULT_HOUR_UTC, tzinfo=timezone.utc))
+    return datetime.combine(d, time(hour=_DEFAULT_HOUR_UTC, tzinfo=UTC))
 
 
 async def upsert_event(
@@ -94,7 +94,7 @@ async def upsert_event(
         "status": CalendarEventStatus.PENDING.value,
         **defaults,
     }
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     payload.setdefault("updated_at", now)
 
     stmt = insert(CalendarEvent).values(**payload)
@@ -164,10 +164,10 @@ async def emit_for_loan_stage(
 
 
 async def emit_for_loan_close(db: AsyncSession, loan: Loan) -> None:
-    """One CLOSING calendar event per loan, dated `loan.close_date`
-    (falls back to today + 30d when none is set, so the operator
-    sees something on the calendar to chase)."""
-    target_date = loan.close_date or (date.today() + timedelta(days=30))
+    """Emit only an explicitly recorded target date; never invent a closing."""
+    if loan.close_date is None:
+        return
+    target_date = loan.close_date
     starts_at = _at_default_hour(target_date)
     title = f"Closing — {loan.deal_id} · {loan.address}"
     await upsert_event(

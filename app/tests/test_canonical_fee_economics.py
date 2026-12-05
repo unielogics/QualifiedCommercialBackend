@@ -415,6 +415,6 @@ async def test_profile_get_and_resolve_hide_all_private_fee_forecasts_for_assign
             response = await http.request(method, url, json=body)
             assert response.status_code == 200, response.text
             data = response.json()
-            for key in ("fee_economics", "forecast_fee_points", "origination_fee_points", "forecast_consulting_fee",
+            for key in ("fee_economics", "projected_fee_economics", "closing_milestone", "forecast_fee_points", "origination_fee_points", "forecast_consulting_fee",
                 "forecast_origination_earnings", "forecast_consulting_earnings", "forecast_earnings"):
                 assert data[key] is None

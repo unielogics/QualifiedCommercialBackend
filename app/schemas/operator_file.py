@@ -13,7 +13,12 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
-from app.schemas.fee_economics import FeeEconomics, FeePricingPatch
+from app.schemas.fee_economics import (
+    ClosingMilestone,
+    FeeEconomics,
+    FeePricingPatch,
+    ProjectedFeeEconomics,
+)
 
 UnifiedVertical = Literal["real_estate", "main_street", "dealer", "mca"]
 UnifiedOrigin = Literal["console", "agent", "rep", "dealer", "ai_intake"]
@@ -157,6 +162,8 @@ class UnifiedFileRow(BaseModel):
     forecast_amount_basis: Literal["requested", "approved", "funded"] | None = None
     forecast_earnings: float | None = None
     fee_economics: FeeEconomics | None = None
+    projected_fee_economics: ProjectedFeeEconomics | None = None
+    closing_milestone: ClosingMilestone | None = None
     estimated_close_date: date | None = None
     approved_dscr: float | None = None
     funding_opportunity: dict | None = None
@@ -255,6 +262,11 @@ class UnifiedPipelineEconomics(BaseModel):
     forecasted_count: int = 0
     forecast_coverage_pct: float = 0
     forecast_earnings: float = 0
+    projected_earnings: float | None = None
+    projected_earnings_count: int = 0
+    projected_earnings_unknown_count: int = 0
+    projected_earnings_excluded_currency_count: int = 0
+    projected_earnings_currency: Literal["USD"] = "USD"
 
 
 class UnifiedRollup(BaseModel):
@@ -366,6 +378,8 @@ class UnifiedFileEconomicsRead(BaseModel):
     forecast_amount_basis: Literal["requested", "approved", "funded"] | None = None
     forecast_earnings: float | None = None
     fee_economics: FeeEconomics | None = None
+    projected_fee_economics: ProjectedFeeEconomics | None = None
+    closing_milestone: ClosingMilestone | None = None
     estimated_close_date: date | None = None
     qc_fee_cap_percent: float | None = None
     qc_fee_review_required: bool = False

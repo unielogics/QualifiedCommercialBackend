@@ -238,13 +238,14 @@ async def test_finalize_locks_profile_before_rechecking_extraction_status() -> N
             AsyncMock(),
         ),
         patch(
-            "app.routers.application_profiles.profiles.profile_read",
-            return_value=expected,
-        ),
+            "app.routers.application_profiles.profiles.profile_read_current",
+            AsyncMock(return_value=expected),
+        ) as read_profile,
     ):
         response = await finalize_application_draft(profile.id, user, db)
 
     assert response is expected
+    read_profile.assert_awaited_once_with(db, profile, include_economics=True)
     db.refresh.assert_any_await(profile, with_for_update=True)
     load_status.assert_awaited_once_with(db, profile)
     db.commit.assert_awaited_once()
