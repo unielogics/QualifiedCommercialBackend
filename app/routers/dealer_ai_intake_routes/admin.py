@@ -15,7 +15,7 @@ import hashlib
 import html
 import logging
 import secrets
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -25,9 +25,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, with_loader_criteria
 
 import app.routers.dealer_ai_intake as core
+from app.schemas.file_overview import FileOverviewRead
 
 __all__ = [
     "list_dealer_ai_leads",
+    "get_dealer_ai_overview",
     "download_admin_dealer_intelligence_pdf",
     "get_whats_new",
     "mark_whats_new_seen",
@@ -233,6 +235,26 @@ async def list_dealer_ai_leads(
         limit=limit,
         offset=offset,
     )
+
+@core.admin_router.get("/overview", response_model=FileOverviewRead)
+async def get_dealer_ai_overview(
+    user: core.CurrentUser,
+    db: AsyncSession = Depends(core.get_db),
+    date_from: date | None = None,
+    date_to: date | None = None,
+    timezone: str = "America/New_York",
+    q: str | None = None,
+    variant_filter: str | None = None,
+    partner_user_id: UUID | None = None,
+    probability_status: str | None = None,
+    opportunity_filter: Literal["all", "opportunity", "improving", "needs_review", "pending", "unavailable", "watch"] = "all",
+) -> FileOverviewRead:
+    core._require_super_admin(user)
+    from app.services.file_overview import read, reporting_period
+    period = reporting_period(date_from, date_to, timezone)
+    return await read(db, period=period, q=q, variant_filter=variant_filter,
+        partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
+
 
 @core.admin_router.get("/{intake_id}/intelligence.pdf")
 async def download_admin_dealer_intelligence_pdf(

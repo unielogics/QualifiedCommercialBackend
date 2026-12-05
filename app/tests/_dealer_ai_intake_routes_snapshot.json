@@ -20,6 +20,12 @@
   [
     "admin_router",
     "GET",
+    "/admin/ai-underwriter-leads/overview",
+    "get_dealer_ai_overview"
+  ],
+  [
+    "admin_router",
+    "GET",
     "/admin/ai-underwriter-leads/whats-new",
     "get_whats_new"
   ],
