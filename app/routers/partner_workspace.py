@@ -14,6 +14,8 @@ from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralP
 from app.schemas.partner_workspace import (
     AgreementCreate,
     CollectionBindingCreate,
+    FileCompensationPreview,
+    FileCompensationWrite,
     Input,
     LeadPatch,
     LeadRead,
@@ -88,6 +90,26 @@ async def lead(identity: UUID, user: CurrentUser, db: AsyncSession = Depends(get
 @router.patch("/leads/{identity}")
 async def patch_lead(identity: UUID, payload: LeadPatch, user: CurrentUser, db: AsyncSession = Depends(get_db)):
     return await service.patch_lead(db, user, identity, payload)
+
+
+@router.get("/leads/{identity}/compensation")
+async def file_compensation(identity: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)):
+    from app.services import partner_file_compensation
+    return await partner_file_compensation.read(db, user, identity)
+
+
+@router.post("/leads/{identity}/compensation/preview")
+async def preview_file_compensation(identity: UUID, payload: FileCompensationPreview, user: CurrentUser,
+        db: AsyncSession = Depends(get_db)):
+    from app.services import partner_file_compensation
+    return await partner_file_compensation.preview(db, user, identity, payload)
+
+
+@router.patch("/leads/{identity}/compensation")
+async def write_file_compensation(identity: UUID, payload: FileCompensationWrite, user: CurrentUser,
+        db: AsyncSession = Depends(get_db)):
+    from app.services import partner_file_compensation
+    return await partner_file_compensation.write(db, user, identity, payload)
 
 
 @router.get("/prospects")
