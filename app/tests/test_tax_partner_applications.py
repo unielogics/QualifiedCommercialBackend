@@ -226,6 +226,35 @@ def test_zip_forged_directory_count_cannot_bypass_actual_sixty_entry_cap():
         service.storage.archive_entries(bytes(raw))
 
 
+def test_zip_renamed_prefixed_nested_archive_is_skipped_without_recursion():
+    inner = BytesIO()
+    with ZipFile(inner, "w") as archive:
+        archive.writestr("other-client.txt", "Private unrelated source")
+    outer = BytesIO()
+    with ZipFile(outer, "w") as archive:
+        archive.writestr("client.txt", "Reviewed client source")
+        archive.writestr("nested.txt", b"SFX header\n" + inner.getvalue())
+    entries, skipped = service.storage.archive_entries(outer.getvalue())
+    assert entries == [("client.txt", b"Reviewed client source")]
+    assert skipped == [{"entry": "nested.txt", "reason": "nested_archive"}]
+
+
+@pytest.mark.parametrize("name,main_part", [("Workbook.xlsx", "xl/workbook.xml"), ("Letter.docx", "word/document.xml")])
+def test_transport_detection_preserves_structural_office_files_and_rejects_filename_only_spoof(name, main_part):
+    packet = BytesIO()
+    with ZipFile(packet, "w") as archive:
+        for part in ("[Content_Types].xml", "_rels/.rels", main_part):
+            archive.writestr(part, "Office structure")
+    assert not service.storage.transport_archive(packet.getvalue(), name, "application/octet-stream")
+    assert service.storage.transport_archive(packet.getvalue(), "Packet.zip", "application/zip")
+    fake = BytesIO()
+    with ZipFile(fake, "w") as archive:
+        archive.writestr(main_part, "A filename is not sufficient Office structure")
+        archive.writestr("other-client.txt", "Private unrelated source")
+    assert service.storage.transport_archive(fake.getvalue(), name, "application/octet-stream")
+    assert service.storage.transport_archive(b"SFX header\n" + fake.getvalue(), "Source.txt", "text/plain")
+
+
 async def test_prepared_packet_submits_real_application_atomically_without_invitation(db, monkeypatch, record_property):
     started = perf_counter()
     setup = await setup_draft(db)
@@ -430,7 +459,7 @@ async def test_only_reviewed_zip_children_promote_never_transport_or_excluded_cl
     with ZipFile(packet, "w") as archive:
         archive.writestr("right/client.txt", "This client's supported source")
         archive.writestr("other/client.txt", "Another client's private source")
-    raw = packet.getvalue()
+    raw = b"Prefixed self-extracting transport header\n" + packet.getvalue()
     objects = {"immutable/archive": raw}
     monkeypatch.setattr(service.storage, "upload_url", lambda *_: ("https://upload.example.test/zip", {}))
     async def seal(_file):
@@ -444,7 +473,9 @@ async def test_only_reviewed_zip_children_promote_never_transport_or_excluded_cl
     monkeypatch.setattr(service.storage, "seal", seal)
     monkeypatch.setattr(service.storage, "put_child", put_child)
     monkeypatch.setattr(service.storage, "read", read_file)
-    uploaded = await service.upload_init(db, setup.partner, setup.id, FileUpload(idempotency_key=uuid4(), file_name="Clients.zip", content_type="application/zip", size_bytes=len(raw)))
+    # An archive renamed as a PDF must still be expanded and never promoted
+    # wholesale with excluded client entries inside it.
+    uploaded = await service.upload_init(db, setup.partner, setup.id, FileUpload(idempotency_key=uuid4(), file_name="Clients.pdf", content_type="application/pdf", size_bytes=len(raw)))
     current = await service.complete(db, setup.partner, setup.id, uploaded["file_id"])
     good = next(item for item in current["files"] if item["entry_path"] == "right/client.txt")
     other = next(item for item in current["files"] if item["entry_path"] == "other/client.txt")

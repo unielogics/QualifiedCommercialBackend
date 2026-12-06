@@ -43,13 +43,14 @@ Upload-init returns `file_id`, `upload_url`, `required_headers` and
 page reload. Unfinished uploads can be abandoned; received files are explicitly
 included or excluded at review instead.
 
-Completion seals browser-uploaded bytes into a never-presigned immutable key,
+Completion seals browser-uploaded bytes into a never-presigned immutable key
+under the exact `partner-staging/{company}/{draft}/sealed/{file_id}/` prefix,
 validates the actual file and size, and records SHA-256, storage version and
 authenticated uploader. A received upload is distinct from completed analysis.
 Limits are 100 MiB per upload, 120 staged files, and ZIP limits of 60 actual
 entries, 40 MiB per entry and 80 MiB total expanded bytes. Nested/encrypted,
-unsupported and unsafe-path entries are skipped and reported. Hash duplicates
-within the draft are not added again. Children retain the full archive entry
+unsupported and unsafe-path entries are skipped and reported. ZIP children
+matching hashes already in the draft are not added again. Children retain the full archive entry
 path and parent staging identity. The original ZIP never enters the live client
 bucket because it can contain excluded or unsupported entries.
 
@@ -58,13 +59,19 @@ overwrite typed fields, infer funding intent/requested amount, change client
 ownership, apply add-backs or grant QC approvals. Suggestions require explicit
 field acceptance. Conflicting identities hold source review. Without recorded
 tax permission, opaque PDF/image bytes are not sent to external AI; manual
-preparation remains available under the recorded non-tax declaration. Detected
+preparation remains available. A non-tax packet additionally requires explicit
+`non_tax_confirmed` review of the exact selected sources before promotion. Detected
 tax sources lacking permission cannot be applied or submitted.
 
 The durable worker uses a claim lease, source generation and consent version.
 Superseded, revoked or cancelled work cannot publish stale suggestions. API
 responses acknowledge receipt/queueing promptly; periodic bounded drains recover
 work after process restarts. No listing GET runs AI.
+
+Promoted-source canonical file analysis, cached-summary synthesis and chat also
+recheck the exact current processing consent, canonical client identity, sealed
+version and hash. Commission-only permission is not processing permission.
+Consent revocation/expiry cannot be bypassed by a previously cached AI summary.
 
 ## Reviewed submission and retention
 
@@ -86,6 +93,9 @@ temporary storage failures remain retryable. Cleanup waits until outstanding
 15-minute browser PUT URLs can no longer recreate abandoned keys. Submitted
 drafts also release private transport archives/original staging keys after the
 inactive period; promoted canonical document bytes are retained.
+Cleanup deletes actual exact-key S3 versions, not just delete markers. Failed
+seal copies remain discoverable under the persisted upload ID's sealed-attempt
+prefix and are retried without deleting retained canonical source keys.
 
 The public under-five-minute statement concerns an initial application with an
 approved firm, current authority, required information and documents ready.

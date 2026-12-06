@@ -1,6 +1,7 @@
 """Bounded sealed bytes for private application staging, without client buckets."""
 import asyncio
 import hashlib
+import mimetypes
 import zipfile
 from io import BytesIO
 from pathlib import PurePosixPath
@@ -108,6 +109,9 @@ def archive_entries(raw):
                     continue
                 data = archive.read(item)
                 total += len(data)
+                if transport_archive(data, name, mimetypes.guess_type(name)[0] or "application/octet-stream"):
+                    skipped.append({"entry": name[:255], "reason": "nested_archive"})
+                    continue
                 upload_validation.validate_upload_bytes(data, file_name=name)
                 entries.append((name, data))
     except HTTPException:
@@ -115,6 +119,27 @@ def archive_entries(raw):
     except Exception as error:
         raise HTTPException(422, "ZIP could not be safely expanded; provide unlocked supported files") from error
     return entries, skipped
+
+
+def transport_archive(raw, name, declared_type):
+    """Actual ZIP bytes cannot evade child review through a renamed extension."""
+    if raw.startswith(b"PK") or zipfile.is_zipfile(BytesIO(raw)) or PurePosixPath(name.lower()).suffix == ".zip":
+        from app.routers.dealer_ai_intake import (
+            ZIP_MAX_CENTRAL_DIRECTORY_BYTES,
+            _zip_directory_metadata,
+        )
+        directory = _zip_directory_metadata(raw)
+        if directory is None or directory[1] > ZIP_MAX_CENTRAL_DIRECTORY_BYTES:
+            raise HTTPException(422, "Archive directory is invalid or too large")
+        try:
+            with zipfile.ZipFile(BytesIO(raw)) as archive:
+                names = set(archive.namelist())
+        except zipfile.BadZipFile as error:
+            raise HTTPException(422, "Archive structure is invalid") from error
+        office = raw.startswith(b"PK") and {"[Content_Types].xml", "_rels/.rels"}.issubset(names) and (
+            "word/document.xml" in names or "xl/workbook.xml" in names)
+        return not office or PurePosixPath(name.lower()).suffix == ".zip"
+    return False
 
 
 async def put_child(draft, name, raw, content_type):

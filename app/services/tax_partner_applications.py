@@ -270,7 +270,7 @@ async def complete(db, user, draft_id, file_id):
     if file.upload_status != "uploading":
         raise HTTPException(409, "This upload was abandoned. Select the source again")
     key, version, content_hash, raw = await storage.seal(file)
-    archive = PurePosixPath(file.file_name.lower()).suffix == ".zip" or raw.startswith(b"PK\x03\x04") and "zip" in file.content_type
+    archive = storage.transport_archive(raw, file.file_name, file.content_type)
     created_keys = [key]
     try:
         if archive:
