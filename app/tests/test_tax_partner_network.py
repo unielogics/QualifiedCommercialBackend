@@ -319,12 +319,17 @@ async def test_public_config_exact_business_allowlist_published_ranges_unknowns_
         response = await http.get("/public/partner-offers/tax-season-2027")
     assert response.status_code == 200
     result = response.json()
-    assert result["share"] == {"numerator": 1, "denominator": 3, "basis": "qc_origination_fee"}
+    assert result["schema_version"] == 2
+    assert result["programs"][0]["sample_financing_amount"] == 120000
+    assert result["programs"][0]["sample_partner_earnings_cents"] == 160000
+    assert result["programs"][0]["earnings_model"] == {"kind": "proportional", "partner_cents_numerator": "1", "financing_cents_denominator": "75", "rounding": "half_up"}
     assert result["payout"] == {"business_days": 3, "anchor": "verified_closing", "requires_verified_funding": True}
     assert result["programs"][0]["min_amount"] == 50000 and result["programs"][0]["max_term_months"] == 24
-    assert result["programs"][1]["default_fee_percent"] is None
+    assert result["programs"][1]["earnings_model"] is None and result["programs"][1]["sample_partner_earnings_cents"] is None
     assert {item["program_key"] for item in result["programs"]} == {offers.BUSINESS_PROGRAMS[0], "equipment_financing"}
     assert "MUST NOT" not in response.text and "financial_limits" not in response.text
+    for forbidden in ("\"share\"", "share_numerator", "share_denominator", "qc_origination_fee", "default_fee_percent", "fee_cap_percent", "qc_fee", "origination_amount", "consulting"):
+        assert forbidden not in response.text
     assert not db.new and not db.dirty
 
 
@@ -337,12 +342,64 @@ async def test_template_changes_version_future_offer_does_not_reprice_signed_agr
     result = await offers.create_offer_version(db, setup.desk, request)
     assert result["version"] == 2
     assert (await offers.create_offer_version(db, setup.desk, request))["deduplicated"]
-    assert (await offers.public_offer(db))["share"]["denominator"] == 3
+    assert (await offers.public_offer(db))["version"] == "2027.1"
     agreement = await db.get(PartnerCompensationAgreement, setup.agreement["id"])
     assert agreement.share_denominator == 3
     with pytest.raises(HTTPException):
         await offers.create_offer_version(db, setup.owner, OfferVersionCreate(expected_version=2, idempotency_key=uuid4(), share_numerator=1,
             share_denominator=2, effective_from=workspace.today() + timedelta(days=2), reason="Partner cannot publish their own payable rate"))
+
+
+@pytest.mark.parametrize("rate,cap,expected", [
+    (4, None, ("1", "75", 160000)), (4, 4, ("1", "75", 160000)),
+    (6, 4, ("1", "75", 160000)), (0, None, ("0", "1", 0)),
+    (None, 4, None), ("NaN", None, None), (4, "NaN", None), (-1, None, None),
+])
+def test_public_partner_only_model_exact_cents_unknowns_caps_and_zero(rate, cap, expected):
+    terms = NS(qc_fee_default_percent=rate, qc_fee_cap_percent=cap)
+    model = offers.public_earnings_model(terms, 1, 3)
+    if expected is None:
+        assert model is None
+        assert offers.illustrative_partner_cents(Decimal(120000), model) is None
+    else:
+        numerator, denominator, sample = expected
+        assert (model["partner_cents_numerator"], model["financing_cents_denominator"]) == (numerator, denominator)
+        assert offers.illustrative_partner_cents(Decimal(120000), model) == sample
+        assert set(model) == {"kind", "partner_cents_numerator", "financing_cents_denominator", "rounding"}
+
+
+def test_public_model_fractional_cents_clamped_samples_and_private_payable_math_unchanged():
+    model = offers.public_earnings_model(NS(qc_fee_default_percent=4, qc_fee_cap_percent=4), 1, 3)
+    assert offers.illustrative_partner_cents(Decimal("0.37"), model) == 0
+    assert offers.illustrative_partner_cents(Decimal("0.38"), model) == 1
+    assert offers.sample_financing_amount(NS(minimum_amount=150000, maximum_amount=15000000)) == 150000
+    assert offers.sample_financing_amount(NS(minimum_amount=5000, maximum_amount=50000)) == 50000
+    assert offers.sample_financing_amount(None) == 120000
+    agreement = NS(method="ratio", value=0, basis="qc_origination_fee", share_numerator=1, share_denominator=3)
+    assert workspace.compensation_cents(agreement, origination=Decimal("4800.01")) == 160000
+    assert workspace.compensation_cents(agreement, origination=Decimal("4800.02")) == 160001
+
+
+async def test_public_response_allowlist_strips_accidentally_added_private_fields(db, monkeypatch):
+    payload = {"schema_version": 2, "campaign_key": offers.CAMPAIGN, "version": "2027.1",
+        "payout": {"business_days": 3, "anchor": "verified_closing", "requires_verified_funding": True},
+        "defaults": {"funded_share_percent": 30, "financing_amount": 120000, "program_key": offers.BUSINESS_PROGRAMS[0]},
+        "share": {"numerator": 1, "denominator": 3}, "qc_fee_amount": 4800,
+        "programs": [{"program_key": offers.BUSINESS_PROGRAMS[0], "name": "Public business program", "min_amount": 50000,
+            "max_amount": 250000, "min_term_months": 24, "max_term_months": 24, "published_version": 2,
+            "sample_financing_amount": 120000, "sample_partner_earnings_cents": 160000,
+            "earnings_model": {"kind": "proportional", "partner_cents_numerator": "1", "financing_cents_denominator": "75", "rounding": "half_up"},
+            "default_fee_percent": 4, "fee_cap_percent": 4, "internal_rules": {"private": True}}]}
+    monkeypatch.setattr(offers, "public_offer", AsyncMock(return_value=payload))
+    app = FastAPI()
+    app.include_router(public_router)
+    app.dependency_overrides[get_db] = lambda: db
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
+        result = await http.get("/public/partner-offers/tax-season-2027")
+    assert result.status_code == 200
+    assert set(result.json()) == {"schema_version", "campaign_key", "version", "payout", "defaults", "programs"}
+    for forbidden in ("\"share\"", "qc_fee_amount", "default_fee_percent", "fee_cap_percent", "internal_rules"):
+        assert forbidden not in result.text
 
 
 async def test_due_alerts_in_app_only_deduplicated_and_payout_filter_before_page(db, monkeypatch):
