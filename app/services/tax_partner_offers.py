@@ -1,5 +1,6 @@
 """Public campaign configuration and exact, source-bound origination shares."""
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from fractions import Fraction
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -31,23 +32,72 @@ async def public_offer(db):
     latest = await db.scalar(select(TaxPartnerOfferVersion).where(TaxPartnerOfferVersion.effective_from <= workspace.today())
         .order_by(TaxPartnerOfferVersion.version.desc()).limit(1))
     rows = {row.program_key: row for row in await public_catalog(db)}
+    numerator, denominator = (latest.share_numerator, latest.share_denominator) if latest else (1, 3)
     programs = []
     for key in BUSINESS_PROGRAMS:
         item = rows.get(key)
         if item is None:
             continue
         terms = item.commercial_terms
+        model = public_earnings_model(terms, numerator, denominator)
+        sample = sample_financing_amount(terms)
         programs.append({"program_key": key, "name": item.name,
+            "sample_financing_amount": float(sample),
+            "sample_partner_earnings_cents": illustrative_partner_cents(sample, model), "earnings_model": model,
             **{name: getattr(terms, source, None) for name, source in (
-                ("default_fee_percent", "qc_fee_default_percent"), ("fee_cap_percent", "qc_fee_cap_percent"),
                 ("min_amount", "minimum_amount"), ("max_amount", "maximum_amount"), ("min_term_months", "minimum_term_months"),
                 ("max_term_months", "maximum_term_months"), ("published_version", "version"))}})
-    return {"campaign_key": CAMPAIGN, "version": f"2027.{latest.version if latest else 1}",
-        "share": {"numerator": latest.share_numerator if latest else 1, "denominator": latest.share_denominator if latest else 3,
-            "basis": "qc_origination_fee"},
+    return {"schema_version": 2, "campaign_key": CAMPAIGN, "version": f"2027.{latest.version if latest else 1}",
         "payout": {"business_days": 3, "anchor": "verified_closing", "requires_verified_funding": True},
         "defaults": {"funded_share_percent": 30, "financing_amount": 120000, "program_key": BUSINESS_PROGRAMS[0]},
         "programs": programs}
+
+
+def _public_number(value):
+    try:
+        result = Decimal(str(value)) if value is not None and not isinstance(value, bool) else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return result if result is not None and result.is_finite() and result >= 0 else None
+
+
+def sample_financing_amount(terms):
+    amount = Decimal(120000)
+    minimum = _public_number(getattr(terms, "minimum_amount", None))
+    maximum = _public_number(getattr(terms, "maximum_amount", None))
+    if minimum is not None:
+        amount = max(amount, minimum)
+    if maximum is not None:
+        amount = min(amount, maximum)
+    return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def public_earnings_model(terms, numerator, denominator):
+    """Reduce private policy to partner dollars only; do not serialize its inputs.
+
+    This proportional illustration rounds the final partner amount once. Actual
+    signed client-charge and payable calculations remain separate and unchanged.
+    """
+    rate = _public_number(getattr(terms, "qc_fee_default_percent", None))
+    raw_cap = getattr(terms, "qc_fee_cap_percent", None)
+    cap = _public_number(raw_cap)
+    if rate is None or rate > 100 or type(numerator) is not int or type(denominator) is not int or not 0 <= numerator <= denominator or denominator < 1:
+        return None
+    if raw_cap is not None and (cap is None or cap > 100):
+        return None
+    if cap is not None:
+        rate = min(rate, cap)
+    effective = Fraction(rate) * Fraction(numerator, denominator) / 100
+    return {"kind": "proportional", "partner_cents_numerator": str(effective.numerator),
+        "financing_cents_denominator": str(effective.denominator), "rounding": "half_up"}
+
+
+def illustrative_partner_cents(amount, model):
+    if model is None:
+        return None
+    cents = int((amount * 100).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+    numerator, denominator = int(model["partner_cents_numerator"]), int(model["financing_cents_denominator"])
+    return (2 * cents * numerator + denominator) // (2 * denominator)
 
 
 def ratio_cents(amount, numerator, denominator):

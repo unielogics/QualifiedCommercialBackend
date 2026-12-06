@@ -18,6 +18,7 @@ from app.schemas.tax_partner_network import (
     ReferralProfilePatch,
     ReferralProfileReview,
 )
+from app.schemas.tax_partner_public import PublicPartnerCampaignOffer
 from app.services import tax_partner_network as network
 from app.services import tax_partner_offers as offers
 
@@ -25,7 +26,7 @@ router = APIRouter(prefix="/partner-workspace", tags=["tax-partner-network"])
 public_router = APIRouter(prefix="/public/partner-offers", tags=["public-partner-offers"])
 
 
-@public_router.get("/tax-season-2027")
+@public_router.get("/tax-season-2027", response_model=PublicPartnerCampaignOffer)
 async def public_offer(db: AsyncSession = Depends(get_db)):
     return await offers.public_offer(db)
 
