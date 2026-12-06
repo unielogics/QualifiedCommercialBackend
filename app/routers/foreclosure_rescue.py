@@ -202,6 +202,7 @@ class ForeclosureRescueCreated(BaseModel):
 
 class ProfessionalPartnerApplicationCreate(BaseModel):
     company_name: str = Field(min_length=2, max_length=255)
+    campaign_key: Literal["tax-season-2027"] | None = None
     firm_type: Literal["cpa_firm", "tax_preparer", "enrolled_agent", "bookkeeping_accounting", "law_firm", "mortgage_brokerage", "receivership", "restructuring_advisory", "other"]
     specialties: list[str] = Field(min_length=1, max_length=12)
     geographic_states: list[str] = Field(min_length=1, max_length=60)
@@ -228,6 +229,7 @@ class ProfessionalPartnerApplicationRead(BaseModel):
 
     id: UUID
     company_name: str
+    campaign_key: str | None = None
     firm_type: str
     specialties: list[str]
     geographic_states: list[str]

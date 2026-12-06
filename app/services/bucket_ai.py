@@ -3234,6 +3234,13 @@ async def analyze_bucket_file(
     review_type picks the per-file persona (dealer vs real-estate). Returns None
     only if the file bytes cannot be fetched from storage.
     """
+    from app.services.tax_partner_applications import (
+        promoted_source_bytes,
+        staged_promoted_source_authorized,
+    )
+
+    if not await staged_promoted_source_authorized(db, file):
+        return None
     if provenance.is_internal_package_output(file):
         # This PDF was produced from evidence by the underwriting pipeline; it
         # must never be analyzed as new evidence or consume another model call.
@@ -3263,11 +3270,13 @@ async def analyze_bucket_file(
         await _reconcile_analysis_consumers(db, file=file, analysis=row)
         await db.flush()
         return row
-    fetched = _fetch_file(file)
+    fetched = await promoted_source_bytes(db, file) if (getattr(file, "source_detail", None) or "").startswith("tax_application:") else _fetch_file(file)
     if fetched is None:
         return None
     raw, content_type = fetched
     content_type = detect_document_content_type(raw, content_type)
+    if not await staged_promoted_source_authorized(db, file, raw=raw):
+        return None
     content_hash = _sha256_bytes(raw)
     # Record the current fingerprint so change-detection works even before a
     # review runs.
@@ -3286,6 +3295,10 @@ async def analyze_bucket_file(
             content_type=content_type,
             file_name=file.file_name,
         ):
+            if not await staged_promoted_source_authorized(db, file, raw=raw):
+                return None
+            if not await staged_promoted_source_authorized(db, file, raw=raw, analysis={"classification": getattr(cached, "classification", None), "profile_facts": (getattr(cached, "analysis", None) or {}).get("profile_facts")}):
+                return None
             _refresh_profitability_diagnostics(cached)
             _apply_verified_bank_movements(cached, file=file, raw=raw, content_type=content_type)
             cached.usability_status = analysis_usability(cached)
@@ -3429,6 +3442,8 @@ async def analyze_bucket_file(
             if offer_document
             else build_file_analysis_system(review_type, funding_intent=funding_intent)
         )
+        if not await staged_promoted_source_authorized(db, file, raw=raw):
+            return None
         resp = await tracked_messages_create(
             db,
             feature="file_analysis",
@@ -3445,6 +3460,8 @@ async def analyze_bucket_file(
             system=analysis_system,
             messages=[{"role": "user", "content": content}],
         )
+        if not await staged_promoted_source_authorized(db, file, raw=raw):
+            return None
         if is_truncated_response(resp):
             bank_output = bank_output or (not offer_document and _bank_analysis_needs_long_output(row, resp))
             resp = await tracked_messages_create(
@@ -3465,8 +3482,12 @@ async def analyze_bucket_file(
                 ),
                 messages=[{"role": "user", "content": content}],
             )
+        if not await staged_promoted_source_authorized(db, file, raw=raw):
+            return None
         require_complete_response(resp, purpose="file analysis")
         parsed = _json_or_fallback(_text_from_response(resp), "summary")
+        if not await staged_promoted_source_authorized(db, file, raw=raw, analysis=parsed):
+            return None
         input_tokens, output_tokens = _usage_tokens(resp)
         row.provider = "bedrock"
         row.model = getattr(resp, "model", None) or model
@@ -3789,8 +3810,15 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
 
     association_expected = await document_associations.expected_business(db, screen_profile) if screen_profile is not None else None
     association_review_stamp = document_associations.review_context_stamp(screen_profile, association_expected) if screen_profile is not None else None
+    from app.services.tax_partner_applications import (
+        require_promoted_sources,
+        staged_promoted_source_authorized,
+    )
+
     files_done = 0
     for file in files:
+        if not await staged_promoted_source_authorized(db, file):
+            continue
         if file.id in extracted_zip_parent_ids:
             skipped.append(_skip_file(file, "zip_parent_archive", "ZIP contents were extracted into bucket files, so the archive itself was not re-read by AI review."))
             continue
@@ -3905,6 +3933,7 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
         # Synthesis reads cheap per-file text, so the lighter model suffices;
         # per-file heavy reasoning already happened once in analyze_bucket_file.
         model = model_light()
+        await require_promoted_sources(db, files)
         resp = await tracked_messages_create(
             db,
             feature="document_scan",
@@ -3917,6 +3946,7 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
             ),
             messages=[{"role": "user", "content": content}],
         )
+        await require_promoted_sources(db, files)
         review.provider = "bedrock"
         review.model = getattr(resp, "model", None) or model
         result = _ensure_review_result_shape(_json_or_fallback(_text_from_response(resp), "executive_summary"))
@@ -3987,7 +4017,9 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
         # Deterministic consistency pass + single targeted repair — see the
         # helpers for why each exists.
         _reconcile_checklist_consistency(bucket, result)
+        await require_promoted_sources(db, files)
         await _repair_empty_strengths_risks(db, bucket=bucket, review=review, result=result, per_file_analyses=per_file_analyses)
+        await require_promoted_sources(db, files)
         if skipped:
             result["skipped_files"] = skipped
         review.result = result
@@ -4905,6 +4937,9 @@ async def create_chat_reply(
             target_id=user_row.id,
         )
 
+    from app.services.tax_partner_applications import require_promoted_chat_sources
+
+    await require_promoted_chat_sources(db, bucket)
     context = await _chat_context(
         db,
         bucket=bucket,
@@ -4915,6 +4950,7 @@ async def create_chat_reply(
         intake_id=intake_id,
         user=user,
     )
+    await require_promoted_chat_sources(db, bucket, context)
     private_context = context.get("internal_note_context")
     note_fingerprint = private_context["fingerprint"] if private_context else internal_note_ai.PUBLIC_FINGERPRINT
     user_row.metadata_json = {"internal_note_context_fingerprint": note_fingerprint}
@@ -4954,6 +4990,7 @@ async def create_chat_reply(
     else:
         chat_messages_arg.append({"role": "user", "content": message})
     try:
+        await require_promoted_chat_sources(db, bucket, context)
         resp = await tracked_messages_create(
             db,
             feature="chat",
@@ -4979,6 +5016,7 @@ async def create_chat_reply(
             + ("\n" + internal_note_ai.NOTE_RULE if private_context and private_context.get("notes") else ""),
             messages=chat_messages_arg,
         )
+        await require_promoted_chat_sources(db, bucket, context)
         raw_text = _text_from_response(resp)
         parsed = _json_or_fallback(raw_text, "answer")
         # Guarantee the lookup floor regardless of what the model returned: a

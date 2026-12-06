@@ -125,6 +125,8 @@ from app.routers import (
     servicing_portfolio,
     small_business_loans,
     submission_batches,
+    tax_partner_applications,
+    tax_partner_network,
     users,
     worksheets,
 )
@@ -430,6 +432,9 @@ for r in [
     foreclosure_rescue.professional_operator_router,
     partner_client_authority.router,
     partner_workspace.router,
+    tax_partner_applications.router,
+    tax_partner_network.router,
+    tax_partner_network.public_router,
     pipeline_router.router,
     public_router.router,
     sms_router.router,

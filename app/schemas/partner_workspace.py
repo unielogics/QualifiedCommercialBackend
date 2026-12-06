@@ -73,9 +73,12 @@ class AgreementCreate(Input):
     signed_on: date
     effective_from: date
     effective_to: date | None = None
-    method: Literal["fixed", "percent"]
-    basis: Literal["flat", "funded_principal", "qc_collected_fees"]
+    method: Literal["fixed", "percent", "ratio"]
+    basis: Literal["flat", "funded_principal", "qc_collected_fees", "qc_origination_fee"]
     value: Decimal = Field(ge=0, le=100000000)
+    campaign_key: Literal["tax-season-2027"] | None = None
+    share_numerator: int | None = Field(default=None, ge=0, le=1000000)
+    share_denominator: int | None = Field(default=None, ge=1, le=1000000)
     require_qc_collected: bool = True
     eligibility_confirmed: Literal[True]
     signed_agreement_reviewed: Literal[True]
@@ -90,9 +93,16 @@ class AgreementCreate(Input):
 
     @model_validator(mode="after")
     def terms(self):
+        if self.method == "ratio":
+            if (self.campaign_key != "tax-season-2027" or self.basis != "qc_origination_fee" or self.value != 0
+                    or self.share_numerator is None or self.share_denominator is None
+                    or self.share_numerator > self.share_denominator or self.require_qc_collected):
+                raise ValueError("Tax campaign ratio uses exact origination-only share, zero percentage field and no QC-collection gate")
+        elif self.campaign_key or self.share_numerator is not None or self.share_denominator is not None or self.basis == "qc_origination_fee":
+            raise ValueError("Campaign share fields require ratio pricing")
         if not self.value.is_finite() or self.method == "percent" and self.value > 100:
             raise ValueError("Enter a finite percentage from 0 to 100")
-        if (self.method == "fixed") != (self.basis == "flat"):
+        if self.method != "ratio" and (self.method == "fixed") != (self.basis == "flat"):
             raise ValueError("Fixed compensation uses flat basis; percentage uses a stated financial basis")
         if self.method == "fixed" and self.value != self.value.quantize(Decimal("0.01")):
             raise ValueError("Fixed compensation uses cents")
@@ -121,9 +131,11 @@ class FileCompensationPreview(Input):
     expected_context: str = Field(pattern=r"^[a-f0-9]{64}$")
     mode: Literal["file_override", "firm_default"]
     program_key: str = Field(min_length=1, max_length=100)
-    method: Literal["fixed", "percent"] | None = None
-    basis: Literal["flat", "funded_principal", "qc_collected_fees"] | None = None
+    method: Literal["fixed", "percent", "ratio"] | None = None
+    basis: Literal["flat", "funded_principal", "qc_collected_fees", "qc_origination_fee"] | None = None
     value: Decimal | None = Field(default=None, ge=0, le=100000000)
+    share_numerator: int | None = Field(default=None, ge=0, le=1000000)
+    share_denominator: int | None = Field(default=None, ge=1, le=1000000)
     require_qc_collected: bool | None = None
 
     @field_validator("value", mode="before")
@@ -136,14 +148,20 @@ class FileCompensationPreview(Input):
     @model_validator(mode="after")
     def terms(self):
         if self.mode == "firm_default":
-            if any(value is not None for value in (self.method, self.basis, self.value, self.require_qc_collected)):
+            if any(value is not None for value in (self.method, self.basis, self.value, self.require_qc_collected, self.share_numerator, self.share_denominator)):
                 raise ValueError("Restore firm defaults without overriding their pricing fields")
             return self
         if None in (self.method, self.basis, self.value, self.require_qc_collected):
             raise ValueError("Specify the method, value, financial basis and collection condition")
         if not self.value.is_finite() or self.method == "percent" and self.value > 100:
             raise ValueError("Enter a finite percentage from 0 to 100")
-        if (self.method == "fixed") != (self.basis == "flat"):
+        if self.method == "ratio":
+            if (self.basis != "qc_origination_fee" or self.value != 0 or self.share_numerator is None
+                    or self.share_denominator is None or self.share_numerator > self.share_denominator or self.require_qc_collected):
+                raise ValueError("Ratio pricing uses an exact origination-only fraction and no collection gate")
+        elif self.share_numerator is not None or self.share_denominator is not None or self.basis == "qc_origination_fee":
+            raise ValueError("Share fields require ratio pricing")
+        if self.method != "ratio" and (self.method == "fixed") != (self.basis == "flat"):
             raise ValueError("Fixed compensation uses flat basis; percentage uses a financial basis")
         precision = Decimal("0.01") if self.method == "fixed" else Decimal("0.0001")
         if self.value != self.value.quantize(precision):

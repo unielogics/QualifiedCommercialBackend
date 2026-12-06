@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListOnlyTaxPartnerStagingVersions",
+      "Effect": "Allow",
+      "Action": "s3:ListBucketVersions",
+      "Resource": "arn:aws:s3:::qc-documents-prod",
+      "Condition": { "StringLike": { "s3:prefix": "partner-staging/*" } }
+    },
+    {
+      "Sid": "ReadAndExpireTaxPartnerStagingVersions",
+      "Effect": "Allow",
+      "Action": ["s3:GetObjectVersion", "s3:DeleteObjectVersion"],
+      "Resource": "arn:aws:s3:::qc-documents-prod/partner-staging/*"
+    }
+  ]
+}
