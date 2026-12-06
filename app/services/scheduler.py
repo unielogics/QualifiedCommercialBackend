@@ -747,6 +747,18 @@ def start_scheduler() -> None:
         _wrap(job_funding_opportunity_recovery), "date", run_date=datetime.now(timezone.utc) + timedelta(minutes=2),
         id="funding_opportunity_first_reading", replace_existing=True,
     )
+    scheduler.add_job(
+        _wrap(job_tax_partner_drafts), "interval", seconds=30,
+        id="tax_partner_draft_drain", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(job_tax_partner_expiry), "interval", hours=1,
+        id="tax_partner_draft_expiry", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(job_tax_partner_payout_alerts), "interval", minutes=5,
+        id="tax_partner_payout_alerts", replace_existing=True, coalesce=True, max_instances=1,
+    )
     scheduler.start()
     log.info("scheduler started with %d jobs", len(scheduler.get_jobs()))
 
@@ -755,6 +767,27 @@ def shutdown_scheduler() -> None:
     if scheduler.running:
         scheduler.shutdown(wait=False)
         log.info("scheduler shut down")
+
+
+async def job_tax_partner_drafts() -> None:
+    from app.services.tax_partner_applications import drain_pending
+
+    await drain_pending(limit=3)
+
+
+async def job_tax_partner_expiry() -> None:
+    from app.services.tax_partner_applications import purge_inactive
+
+    await purge_inactive(limit=20)
+
+
+async def job_tax_partner_payout_alerts() -> None:
+    from app.db import SessionLocal
+    from app.services.tax_partner_offers import due_alerts
+
+    async with SessionLocal() as db:
+        await due_alerts(db)
+        await db.commit()
 
 
 def _wrap(coro_fn):

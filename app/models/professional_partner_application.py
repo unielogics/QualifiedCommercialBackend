@@ -18,6 +18,7 @@ class ProfessionalPartnerApplication(TimestampMixin, Base):
     id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     company_name: Mapped[str] = mapped_column(String(255), nullable=False)
     firm_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    campaign_key: Mapped[str | None] = mapped_column(String(80))
     specialties: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
     geographic_states: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list, server_default="[]")
     estimated_annual_referrals: Mapped[int | None] = mapped_column(Integer, nullable=True)

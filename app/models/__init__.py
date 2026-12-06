@@ -277,4 +277,6 @@ from app.models.coverage_plan_package import CoveragePlanPackage  # noqa: F401
 from app.models.funding_opportunity import FundingOpportunityEvaluation, FundingOpportunityState  # noqa: F401
 from app.models.partner_client_authority import PartnerClientAuthority  # noqa: F401
 from app.models import partner_workspace  # noqa: F401
+from app.models import tax_partner_application  # noqa: F401
+from app.models import tax_partner_network  # noqa: F401
 from app.capital_partners.loan_models import CpLoanAccess, CpLoanFile  # noqa: F401

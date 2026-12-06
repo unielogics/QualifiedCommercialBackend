@@ -12,13 +12,14 @@ def pricing_snapshot(terms, *, source, version, program_key):
     if terms is None:
         return None
     return {"method": terms.method, "value": str(Decimal(str(terms.value)).normalize()), "basis": terms.basis,
+        "share_numerator": getattr(terms, "share_numerator", None), "share_denominator": getattr(terms, "share_denominator", None),
         "require_qc_collected": bool(terms.require_qc_collected), "source": source, "version": version,
         "program_key": program_key}
 
 
 def pricing_signature(snapshot):
     from app.services.partner_workspace import fingerprint
-    value = {key: (snapshot or {}).get(key) for key in ("method", "value", "basis", "require_qc_collected", "program_key")}
+    value = {key: (snapshot or {}).get(key) for key in ("method", "value", "basis", "require_qc_collected", "program_key", "share_numerator", "share_denominator")}
     if value["value"] is not None:
         value["value"] = str(Decimal(str(value["value"])).normalize())
     return fingerprint(value)
@@ -73,23 +74,26 @@ def context_signature(row):
         "agreement_proof": row["_proof_signature"], "default_pricing": row["_default_pricing"],
         "projected_principal": row["_principal_basis"], "projected_qc_fees": row["_qc_fee_basis"],
         "collection": row["_collection"], "payable_version": row["expected_version"],
+        "campaign_facts": row.get("_campaign_facts"),
         "earned_cents": row["earned_cents"], "paid_cents": row["paid_cents"]})
 
 
 def read_row(row):
     terms = row.get("_working_pricing") or {}
     basis = terms.get("basis")
-    amount = row.get("_principal_basis") if basis == "funded_principal" else row.get("_qc_fee_basis") if basis == "qc_collected_fees" else None
+    amount = row.get("_principal_basis") if basis == "funded_principal" else row.get("_qc_fee_basis") if basis == "qc_collected_fees" else row.get("_origination_basis") if basis == "qc_origination_fee" else None
     return {"intake_id": row["intake_id"], "company_id": row["beneficiary_company_id"],
         "program_keys": row["_program_keys"], "program_key": terms.get("program_key") or row["program_key"],
         "expected_version": row["compensation_terms_version"], "expected_context": context_signature(row),
         "source": row["compensation_source"], "method": terms.get("method"),
         "value": float(Decimal(terms["value"])) if terms.get("value") is not None else None,
         "basis": basis, "require_qc_collected": terms.get("require_qc_collected", True),
+        "share_numerator": terms.get("share_numerator"), "share_denominator": terms.get("share_denominator"),
+        "campaign_key": row.get("campaign_key"), "payout": row.get("payout"),
         "firm_requires_qc_collected": bool(row.get("_agreement") and row["_agreement"].require_qc_collected),
         "projected_cents": row["projected_cents"], "currency": "USD", "basis_amount_cents": round(amount * 100) if amount is not None else None,
-        "amount_basis": "projected_principal" if basis == "funded_principal" else "projected_qc_fees" if basis == "qc_collected_fees" else "flat" if basis == "flat" else "unavailable",
-        "basis_label": "Current financing principal" if basis == "funded_principal" else "Projected QC fees; earning requires actual collections" if basis == "qc_collected_fees" else "Flat amount" if basis == "flat" else "Financial basis unavailable",
+        "amount_basis": "projected_principal" if basis == "funded_principal" else "projected_qc_fees" if basis == "qc_collected_fees" else "projected_qc_origination_fee" if basis == "qc_origination_fee" else "flat" if basis == "flat" else "unavailable",
+        "basis_label": "Current financing principal" if basis == "funded_principal" else "Projected QC fees; earning requires actual collections" if basis == "qc_collected_fees" else "QC origination charge only; earned basis uses exact verified closing terms" if basis == "qc_origination_fee" else "Flat amount" if basis == "flat" else "Financial basis unavailable",
         "principal_basis_cents": round(row["_principal_basis"] * 100) if row["_principal_basis"] is not None else None,
         "projected_qc_fee_basis_cents": round(row["_qc_fee_basis"] * 100) if row["_qc_fee_basis"] is not None else None,
         "earned_cents": row["earned_cents"], "paid_cents": row["paid_cents"], "outstanding_cents": row["outstanding_cents"],
@@ -111,6 +115,8 @@ async def preview(db, user, intake_id, payload):
         raise HTTPException(409, "File pricing or its financial context changed. Reload before previewing")
     if payload.program_key not in current["_program_keys"]:
         raise HTTPException(409, "Choose a current program on this exact file")
+    if payload.method == "ratio" and current.get("campaign_key") != "tax-season-2027":
+        raise HTTPException(422, "Exact origination shares require an explicitly reviewed tax campaign agreement")
     if payload.mode == "file_override" and payload.require_qc_collected is False and current["_agreement"] and current["_agreement"].require_qc_collected:
         raise HTTPException(422, "The signed firm agreement requires QC collection; file terms can require a stricter condition, not waive it")
     proposed = SimpleNamespace(**payload.model_dump(exclude={"expected_context"}),
@@ -150,6 +156,8 @@ async def write(db, user, intake_id, payload):
         raise HTTPException(409, "The file pricing or its financial basis changed. Reload before saving")
     if payload.program_key not in current["_program_keys"]:
         raise HTTPException(409, "Choose a current program on this exact file")
+    if payload.method == "ratio" and current.get("campaign_key") != "tax-season-2027":
+        raise HTTPException(422, "Exact origination shares require an explicitly reviewed tax campaign agreement")
     if payload.mode == "file_override" and payload.require_qc_collected is False and current["_agreement"] and current["_agreement"].require_qc_collected:
         raise HTTPException(422, "The signed firm agreement requires QC collection; file terms can require a stricter condition, not waive it")
     row = PartnerFileCompensationVersion(intake_id=intake_id, company_id=link.company_id, version=payload.expected_version + 1,
