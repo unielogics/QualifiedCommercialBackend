@@ -16,6 +16,7 @@ from app.models.funding_program import FundingProgramCatalog
 from app.models.partner_workspace import (
     PartnerCollectionBinding,
     PartnerCompensationAgreement,
+    PartnerFileCompensationVersion,
     PartnerFileLink,
     PartnerFirmVault,
     PartnerLedgerEntry,
@@ -686,7 +687,15 @@ def ledger_totals(entries):
     return earned, paid
 
 
-async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=None):
+async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=None, proposed_terms=None):
+    from app.services.partner_file_compensation import (
+        as_terms,
+        context_matches,
+        eligible_terms,
+        financing_context,
+        pricing_signature,
+        pricing_snapshot,
+    )
     await require_workspace(db, user)
     stmt = select(Intake).where(intake_scope(user)).options(selectinload(Intake.bucket)).order_by(Intake.updated_at.desc(), Intake.id)
     if intake_id is not None:
@@ -702,15 +711,23 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
     from app.services import file_economics_projection as financing
     owners, contexts, policies = await financing.intake_contexts(db, intakes)
     ids = [row.id for row in intakes]
+    versions = (await db.scalars(select(PartnerFileCompensationVersion).where(PartnerFileCompensationVersion.intake_id.in_(ids))
+        .order_by(PartnerFileCompensationVersion.version.desc()).execution_options(populate_existing=True))).all() if ids else []
+    file_terms = {}
+    for version in versions:
+        file_terms.setdefault(version.intake_id, version)
     links = {row.intake_id: row for row in (await db.scalars(select(PartnerFileLink).where(PartnerFileLink.intake_id.in_(ids)))).all()} if ids else {}
     owner_ids = {row.broker_id for row in intakes} - {None}
     people = {row.id: row for row in (await db.scalars(select(User).where(User.id.in_(owner_ids)))).all()} if owner_ids else {}
     firms = {link.company_id for link in links.values()} | {row.referral_partner_company_id or getattr(people.get(row.broker_id), "referral_partner_company_id", None) for row in intakes}
     firms.discard(None)
-    all_agreements = (await db.scalars(select(PartnerCompensationAgreement).where(PartnerCompensationAgreement.company_id.in_(firms)))).all() if firms else []
+    all_agreements = (await db.scalars(select(PartnerCompensationAgreement).where(PartnerCompensationAgreement.company_id.in_(firms))
+        .execution_options(populate_existing=True))).all() if firms else []
     proof_ids = {row.signed_document_file_id for row in all_agreements}
-    proofs = {row.id: row for row in (await db.scalars(select(BucketFile).where(BucketFile.id.in_(proof_ids)))).all()} if proof_ids else {}
-    payables = (await db.scalars(select(PartnerPayable).where(PartnerPayable.intake_id.in_(ids)))).all() if ids else []
+    proofs = {row.id: row for row in (await db.scalars(select(BucketFile).where(BucketFile.id.in_(proof_ids))
+        .execution_options(populate_existing=True))).all()} if proof_ids else {}
+    payables = (await db.scalars(select(PartnerPayable).where(PartnerPayable.intake_id.in_(ids))
+        .execution_options(populate_existing=True))).all() if ids else []
     payable_ids = [row.id for row in payables]
     entries = (await db.scalars(select(PartnerLedgerEntry).where(PartnerLedgerEntry.payable_id.in_(payable_ids)).order_by(PartnerLedgerEntry.created_at))).all() if payable_ids else []
     collected = await collection_facts(db, [profile.id for profile in owners.values()])
@@ -723,24 +740,42 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
         if not firm:
             continue
         keys = contexts[profile.id].program_keys if profile and contexts[profile.id].program_keys else [item.get("program_key") or item.get("key") for item in funding_requests.requested_programs(intake)]
+        keys = sorted({key for key in keys if isinstance(key, str) and key})
         context = contexts[profile.id] if profile else financing.Context(program_keys=keys, policies=policies)
         display = financing.project(profile, context, identity=intake.id, program_keys=keys,
             requested_amount=funding_requests.intake_requested_amount(intake), requested_source="intake_request")
         projected = display["projected_fee_economics"]
         ref, active, unresolved = financing._current_identity(profile, context) if profile else (None, True, True)
         funding, facility = financing._funding(profile, context, ref, active, unresolved) if profile else (None, None)
+        financing_program = getattr(context.sheets.get(ref), "program_key", None) if ref else None
         contract_date = funding.actual_funding_date if funding else today()
         prior = [row for row in payables if row.intake_id == intake.id]
         # Once accrued/settled, retain its exact beneficiary and agreement;
         # a later rate version never rewrites an existing entitlement.
         historical = [row for row in prior if any(item.payable_id == row.id and item.kind == "earned" for item in entries)]
+        instruction = proposed_terms if proposed_terms is not None and intake_id == intake.id else file_terms.get(intake.id)
+        source_context = financing_context(funding, projected.get("financing_ref"))
+        instruction_valid = instruction is None or (instruction.company_id == firm and instruction.program_key in keys
+            and context_matches(instruction.source_context, source_context))
         candidates = [row for row in all_agreements if row.company_id == firm and row.program_key in keys and row.status in {"approved", "superseded"}
+            and (instruction is None or row.program_key == instruction.program_key)
             and row.effective_from <= contract_date and (row.effective_to is None or row.effective_to >= contract_date)]
-        agreement = next((row for row in all_agreements if historical and row.id == historical[0].agreement_id), None) if historical else candidates[0] if len(candidates) == 1 else None
+        default_agreement = candidates[0] if len(candidates) == 1 else None
+        agreement = next((row for row in all_agreements if historical and row.id == historical[0].agreement_id), None) if historical else default_agreement
         payable = next((row for row in prior if agreement and row.agreement_id == agreement.id), None)
         proof = proofs.get(agreement.signed_document_file_id) if agreement else None
         confirmed = bool(agreement and proof and proof.status == "uploaded" and not proof.deleted_at and
             (proof.content_hash or "").casefold() == agreement.signed_document_hash)
+        default_proof = proofs.get(default_agreement.signed_document_file_id) if default_agreement else None
+        default_confirmed = bool(default_agreement and default_proof and default_proof.status == "uploaded" and not default_proof.deleted_at
+            and (default_proof.content_hash or "").casefold() == default_agreement.signed_document_hash)
+        source = "file_override" if instruction and instruction.mode == "file_override" else "firm_default" if default_agreement else "unconfigured"
+        settings = instruction if instruction and instruction.mode == "file_override" else default_agreement if default_confirmed else None
+        working = pricing_snapshot(settings, source=source, version=instruction.version if instruction else 0,
+            program_key=instruction.program_key if instruction else default_agreement.program_key if default_agreement else None)
+        if working is not None:
+            working["require_qc_collected"] = bool(working["require_qc_collected"] or agreement and agreement.require_qc_collected)
+        working_terms = as_terms(working)
         cash_candidates = collected.get(profile.id, []) if profile else []
         package_matches = [cash for cash in cash_candidates if funding and funding.production_package_id is not None
             and str(funding.production_package_id) == cash.get("production_package_id")]
@@ -752,16 +787,29 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
             and latest_binding.source_fingerprint == collection_binding_fingerprint(funding, cash)), None)
         cash = binding_cash or (package_matches[0] if len(package_matches) == 1 and latest_binding is None else {})
         bound = bool(cash)
-        estimate = compensation_cents(agreement, principal=projected["basis_amount"],
-            qc_fees=projected["total_amount"] if projected["complete"] and projected["currency"] == "USD" else None) if confirmed else None
-        active_agreement = bool(agreement and agreement.status in {"approved", "superseded"} and agreement.effective_from <= contract_date
+        principal_basis = projected["basis_amount"]
+        qc_fee_basis = projected["total_amount"] if projected["complete"] and projected["currency"] == "USD" else None
+        estimate = compensation_cents(working_terms, principal=principal_basis, qc_fees=qc_fee_basis) if working_terms and instruction_valid else None
+        program_review = bool(funding and financing_program and agreement and agreement.program_key != financing_program)
+        active_agreement = bool(agreement and not program_review and agreement.status in {"approved", "superseded"} and agreement.effective_from <= contract_date
             and (agreement.effective_to is None or agreement.effective_to >= contract_date))
-        eligible = bool(confirmed and active_agreement and funding and (not agreement.require_qc_collected or bound and cash.get("complete"))
-            and (agreement.basis != "qc_collected_fees" or bound))
-        target = compensation_cents(agreement, principal=funding.actual_funded_amount,
-            qc_fees=cash.get("amount")) if eligible else None
         own_entries = [item for item in entries if payable and item.payable_id == payable.id]
         earned, paid = ledger_totals(own_entries)
+        applied_entries = [item for item in own_entries if item.compensation_snapshot] if historical else []
+        applied = max(applied_entries, key=lambda item: int(item.compensation_snapshot.get("applied_payable_version", 0))).compensation_snapshot if applied_entries else None
+        if applied is None and historical:
+            saved = payable.basis_snapshot or {}
+            applied = {"method": saved.get("method", agreement.method), "value": saved.get("value", str(agreement.value)),
+                "basis": saved.get("basis", agreement.basis), "require_qc_collected": saved.get("require_qc_collected", agreement.require_qc_collected),
+                "program_key": saved.get("program_key", agreement.program_key), "source": saved.get("source", "firm_default"),
+                "version": saved.get("version", 0)}
+        applied_terms = as_terms(applied) if applied else working_terms
+        eligibility = {"agreement": agreement, "confirmed": confirmed, "active_agreement": active_agreement,
+            "funding": funding, "bound": bound, "cash": cash}
+        working_target = compensation_cents(working_terms, principal=funding.actual_funded_amount,
+            qc_fees=cash.get("amount")) if instruction_valid and eligible_terms(working_terms, **eligibility) else None
+        target = compensation_cents(applied_terms, principal=funding.actual_funded_amount,
+            qc_fees=cash.get("amount")) if eligible_terms(applied_terms, **eligibility) else None
         # A first earned entitlement belongs to one exact financing cycle.
         # Corrected/new funding and changed programs cannot add a delta to an
         # old payable, even when the new dollar amount happens to be larger.
@@ -771,28 +819,37 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
             "facility_id": str(facility.id) if facility else None, "program_keys": sorted(set(keys))} if funding else None
         baseline = (payable.basis_snapshot or {}).get("funding_cycle") if payable else None
         cycle_changed = bool(historical and (baseline is None or baseline != cycle))
-        requires_review = bool(agreement and not confirmed or historical and (len(historical) != 1 or cycle_changed)
-            or earned and (not funding or agreement.status == "revoked" or agreement.require_qc_collected and not (bound and cash.get("complete"))
+        requires_review = bool(program_review or not instruction_valid or agreement and not confirmed or historical and (len(historical) != 1 or cycle_changed)
+            or earned and (not funding or agreement.status == "revoked" or (applied_terms.require_qc_collected or agreement.require_qc_collected) and not (bound and cash.get("complete"))
                 or target is not None and target < earned))
         if cycle_changed:
             target = None
-        if payable and historical:
-            estimate = payable.projected_cents
+            working_target = None
+        amendment = bool(historical and pricing_signature(working) != pricing_signature(applied))
         output.append({"id": payable.id if payable else None, "intake_id": intake.id,
             "business_name": intake.business_name or intake.full_name, "program_key": agreement.program_key if agreement else keys[0] if len(keys) == 1 else None,
             "agreement_id": agreement.id if agreement else None, "agreement_status": "needs_review" if requires_review else "approved" if confirmed else "pending_agreement",
-            "method": agreement.method if agreement else None, "value": float(agreement.value) if agreement else None,
-            "basis": agreement.basis if agreement else None, "projected_cents": estimate,
+            "method": settings.method if settings else None, "value": float(settings.value) if settings else None,
+            "basis": settings.basis if settings else None, "projected_cents": estimate,
+            "compensation_source": source, "compensation_terms_version": instruction.version if instruction else 0,
+            "requires_amendment": amendment, "earned_basis": applied if historical else None,
             "earned_cents": earned, "paid_cents": paid, "outstanding_cents": max(0, earned - paid),
             "requires_review": requires_review, "expected_version": payable.record_version if payable else 0,
             "beneficiary_company_id": payable.beneficiary_company_id if payable else firm,
             "origin_user_id": payable.origin_user_id if payable else link.origin_user_id if link else intake.source_user_id or intake.broker_id,
             "ledger": [{"id": item.id, "kind": item.kind, "amount_cents": item.amount_cents,
                 "occurred_on": item.occurred_on, "reference": item.reference,
-                "reason": item.reason if user.role in DESK else {"earned": "Earned under the approved agreement", "payment": "Payment recorded by QC", "payment_reversal": "Payment reversal recorded by QC", "earning_reversal": "Earnings correction recorded by QC"}.get(item.kind, "Review recorded")}
+                "terms_version": (item.compensation_snapshot or {}).get("version"),
+                "reason": item.reason if user.role in DESK else {"earned": "Earned under the approved agreement", "payment": "Payment recorded by QC", "payment_reversal": "Payment reversal recorded by QC", "earning_reversal": "Earnings correction recorded by QC", "terms_amended": "File compensation terms applied by QC"}.get(item.kind, "Review recorded")}
                 for item in own_entries if item.kind != "review"],
             "_target_cents": target, "_funding_id": str(funding.id) if funding else None,
-            "_collection": cash, "_agreement": agreement, "_funding_cycle": cycle})
+            "_collection": cash, "_agreement": agreement, "_funding_cycle": cycle,
+            "_working_pricing": working, "_applied_pricing": applied, "_working_target_cents": working_target,
+            "_financing_program": financing_program,
+            "_source_context": source_context, "_program_keys": keys, "_principal_basis": principal_basis, "_qc_fee_basis": qc_fee_basis,
+            "_proof_signature": {"expected": agreement.signed_document_hash, "actual": getattr(proof, "content_hash", None),
+                "status": getattr(proof, "status", None), "deleted": bool(getattr(proof, "deleted_at", None))} if agreement else None,
+            "_default_pricing": pricing_snapshot(default_agreement, source="firm_default", version=0, program_key=default_agreement.program_key) if default_agreement else None})
     known = [row["projected_cents"] for row in output if row["projected_cents"] is not None]
     summary = {"projected_cents": sum(known) if len(known) == len(output) else None,
         "known_projected_cents": sum(known), "unknown_count": len(output) - len(known),
@@ -849,10 +906,11 @@ async def lock_earnings_sources(db, intake_id):
 
 
 async def reconcile(db, user, intake_id, payload):
+    from app.services.partner_file_compensation import context_signature
     require_desk(user)
     intake = await lock_earnings_sources(db, intake_id)
     link = await file_link(db, intake, user, create=True)
-    digest = fingerprint({"intake_id": intake_id, "reason": payload.reason})
+    digest = fingerprint({"intake_id": intake_id, **payload.model_dump(exclude={"idempotency_key"})})
     existing = await db.scalar(select(PartnerLedgerEntry).join(PartnerPayable).where(
         PartnerPayable.intake_id == intake_id, PartnerLedgerEntry.idempotency_key == payload.idempotency_key))
     if existing:
@@ -870,6 +928,11 @@ async def reconcile(db, user, intake_id, payload):
     row = current["items"][0] if current["items"] else None
     if agreement.status not in {"approved", "superseded"} or not row or row["agreement_id"] != agreement.id or row["agreement_status"] != "approved":
         raise HTTPException(409, "The approved agreement changed. Review the current version")
+    if row["requires_amendment"] and not payload.apply_current_terms:
+        raise HTTPException(409, "Working file terms differ from recorded earnings. Review and explicitly apply the saved terms")
+    if payload.apply_current_terms and (payload.expected_terms_version != row["compensation_terms_version"]
+            or payload.expected_terms_context != context_signature(row)):
+        raise HTTPException(409, "File terms, financial evidence or recorded settlements changed. Review the amendment again")
     payable = await db.get(PartnerPayable, row["id"], with_for_update=True, populate_existing=True) if row["id"] else None
     if payable is None:
         payable = PartnerPayable(intake_id=intake_id, agreement_id=agreement.id,
@@ -877,20 +940,33 @@ async def reconcile(db, user, intake_id, payload):
             origin_user_id=link.origin_user_id, projected_cents=row["projected_cents"], basis_snapshot={}, record_version=1)
         db.add(payable)
         await db.flush()
-    # No automatic clawback: staff must explicitly record and explain reversals.
-    delta = max(0, (row["_target_cents"] or 0) - row["earned_cents"])
+    target = row["_working_target_cents"] if payload.apply_current_terms else row["_target_cents"]
+    if payload.apply_current_terms and target is None:
+        raise HTTPException(409, "Current signed eligibility, verified funding and required collection evidence must support the amendment")
+    if payload.apply_current_terms and target < row["paid_cents"]:
+        raise HTTPException(409, "Amended earnings cannot be below already-paid compensation. Record an actual payment reversal first")
+    # A PATCH never changes money. Only this explicit staff action may append
+    # a bounded correction; prior entries and the original cycle remain intact.
+    delta = (target or 0) - row["earned_cents"]
+    if not payload.apply_current_terms:
+        delta = max(0, delta)
     if not (payable.basis_snapshot or {}).get("earned_baseline"):
         payable.projected_cents = row["projected_cents"]
-        payable.basis_snapshot = json.loads(json.dumps({"agreement_id": str(agreement.id), "method": agreement.method, "basis": agreement.basis,
-            "value": str(agreement.value), "funding_confirmation_id": row["_funding_id"], "funding_cycle": row["_funding_cycle"],
+        payable.basis_snapshot = json.loads(json.dumps({**(row["_working_pricing"] or {}), "agreement_id": str(agreement.id),
+            "funding_confirmation_id": row["_funding_id"], "funding_cycle": row["_funding_cycle"],
             "earned_baseline": delta > 0, "collection": row["_collection"], "review_required": row["requires_review"]}, default=str))
-    entry = PartnerLedgerEntry(payable_id=payable.id, kind="earned" if delta else "review", amount_cents=delta,
+    kind = "earned" if delta > 0 else "earning_reversal" if delta < 0 else "terms_amended" if payload.apply_current_terms else "review"
+    entry = PartnerLedgerEntry(payable_id=payable.id, kind=kind, amount_cents=abs(delta),
         occurred_on=today(), reason=payload.reason, idempotency_key=payload.idempotency_key,
-        request_fingerprint=digest, created_by_user_id=user.id, created_at=now())
+        request_fingerprint=digest, created_by_user_id=user.id, created_at=now(),
+        compensation_snapshot={**row["_working_pricing"], "applied_payable_version": payable.record_version + 1}
+            if (delta > 0 or payload.apply_current_terms) and row["_working_pricing"] else None)
     db.add(entry)
     payable.record_version += 1
     audit(db, link.company_id, user, "earnings.reconciled", payable.id,
-        after={"entry_kind": entry.kind, "amount_cents": delta, "funding_confirmation_id": row["_funding_id"]})
+        after={"entry_kind": entry.kind, "amount_cents": abs(delta), "funding_confirmation_id": row["_funding_id"],
+            "terms": row["_working_pricing"] if delta > 0 or payload.apply_current_terms else None,
+            "explicit_amendment": payload.apply_current_terms, "reason": payload.reason})
     await db.flush()
     return {"payable_id": payable.id, "entry_id": entry.id, "earned_cents": row["earned_cents"] + delta,
         "expected_version": payable.record_version, "deduplicated": False}

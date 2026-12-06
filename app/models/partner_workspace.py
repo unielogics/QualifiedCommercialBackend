@@ -113,6 +113,30 @@ class PartnerLedgerEntry(Base):
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     created_by_user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    compensation_snapshot: Mapped[dict | None] = mapped_column(JSONB)
+
+
+class PartnerFileCompensationVersion(Base):
+    """Append-only staff pricing instructions, separate from money already earned."""
+    __tablename__ = "partner_file_compensation_versions"
+    __table_args__ = (UniqueConstraint("intake_id", "version", name="uq_partner_file_compensation_version"),
+        UniqueConstraint("intake_id", "idempotency_key", name="uq_partner_file_compensation_retry"))
+    id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    intake_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("public_underwriting_intakes.id", ondelete="RESTRICT"), nullable=False, index=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("referral_partner_companies.id", ondelete="RESTRICT"), nullable=False)
+    program_key: Mapped[str] = mapped_column(String(100), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(String(24), nullable=False)
+    method: Mapped[str | None] = mapped_column(String(12))
+    basis: Mapped[str | None] = mapped_column(String(32))
+    value: Mapped[Decimal | None] = mapped_column(Numeric(16, 4))
+    require_qc_collected: Mapped[bool | None] = mapped_column(Boolean)
+    source_context: Mapped[dict] = mapped_column(JSONB, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    created_by_user_id: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    idempotency_key: Mapped[uuid.UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
 class PartnerWorkspaceAudit(Base):

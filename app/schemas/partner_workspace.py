@@ -106,6 +106,55 @@ class AgreementCreate(Input):
 class Reconcile(Input):
     idempotency_key: UUID
     reason: str = Field(min_length=5, max_length=1000)
+    apply_current_terms: bool = False
+    expected_terms_version: int | None = Field(default=None, ge=0)
+    expected_terms_context: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def explicit_amendment(self):
+        if self.apply_current_terms and (self.expected_terms_version is None or self.expected_terms_context is None):
+            raise ValueError("Review the current file terms version and context before applying an amendment")
+        return self
+
+
+class FileCompensationPreview(Input):
+    expected_context: str = Field(pattern=r"^[a-f0-9]{64}$")
+    mode: Literal["file_override", "firm_default"]
+    program_key: str = Field(min_length=1, max_length=100)
+    method: Literal["fixed", "percent"] | None = None
+    basis: Literal["flat", "funded_principal", "qc_collected_fees"] | None = None
+    value: Decimal | None = Field(default=None, ge=0, le=100000000)
+    require_qc_collected: bool | None = None
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def numeric(cls, value):
+        if isinstance(value, bool):
+            raise ValueError("Enter a finite compensation amount")
+        return value
+
+    @model_validator(mode="after")
+    def terms(self):
+        if self.mode == "firm_default":
+            if any(value is not None for value in (self.method, self.basis, self.value, self.require_qc_collected)):
+                raise ValueError("Restore firm defaults without overriding their pricing fields")
+            return self
+        if None in (self.method, self.basis, self.value, self.require_qc_collected):
+            raise ValueError("Specify the method, value, financial basis and collection condition")
+        if not self.value.is_finite() or self.method == "percent" and self.value > 100:
+            raise ValueError("Enter a finite percentage from 0 to 100")
+        if (self.method == "fixed") != (self.basis == "flat"):
+            raise ValueError("Fixed compensation uses flat basis; percentage uses a financial basis")
+        precision = Decimal("0.01") if self.method == "fixed" else Decimal("0.0001")
+        if self.value != self.value.quantize(precision):
+            raise ValueError("Use cents for flat amounts and at most four decimals for percentages")
+        return self
+
+
+class FileCompensationWrite(FileCompensationPreview):
+    expected_version: int = Field(ge=0)
+    idempotency_key: UUID
+    reason: str = Field(min_length=5, max_length=2000)
 
 
 class CollectionBindingCreate(Input):
