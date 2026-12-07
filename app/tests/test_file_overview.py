@@ -108,7 +108,56 @@ async def test_summary_is_cross_page_and_lifecycle_counts_are_exclusive(db):
     assert result["requested_loan"]["known_count"] == 506 and result["requested_loan"]["average_amount"] == 100000
     assert result["potential_earnings"]["open_file_count"] == 502
     assert result["potential_earnings"]["total_amount"] == 502 * 4000
+    assert result["pipeline_earnings"] == result["potential_earnings"]
     assert await db.scalar(select(func.count()).select_from(ApplicationProfile)) == before
+
+
+async def test_pipeline_keeps_older_open_files_when_reporting_dates_change(db, monkeypatch):
+    old_active, active_bucket, _ = await add_file(db, fee_rows=[cost(value=10000)])
+    old_active.created_at = datetime(2026, 11, 5, tzinfo=UTC)
+    old_approved, _, _ = await add_file(db, profile_status="approved", fee_rows=[cost(value=2500)])
+    old_approved.created_at = datetime(2026, 10, 5, tzinfo=UTC)
+    await add_file(db, profile_status="closed_won", fee_rows=[cost(value=90000)])
+    for status in ("closed_won", "denied", "closed_lost"):
+        closed, _, _ = await add_file(db, profile_status=status, fee_rows=[cost(value=99999)])
+        closed.created_at = datetime(2026, 11, 5, tzinfo=UTC)
+    archived, _, _ = await add_file(db, archived=True, fee_rows=[cost(value=99999)])
+    archived.created_at = datetime(2026, 11, 5, tzinfo=UTC)
+    db.add(BucketRequestedDocument(bucket_id=active_bucket.id, name="Older open ask", required=True, status="requested"))
+    await db.commit()
+    db.expunge_all()
+    original = overview.projections.project
+    calls = []
+    def project_once(*args, **kwargs):
+        calls.append(kwargs["identity"])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(overview.projections, "project", project_once)
+    async with client_for(db) as client:
+        december = (await client.get("/admin/ai-underwriter-leads/overview", params=PARAMS)).json()
+        november = (await client.get("/admin/ai-underwriter-leads/overview", params={**PARAMS, "date_from": "2026-11-01", "date_to": "2026-11-30"})).json()
+        future = (await client.get("/admin/ai-underwriter-leads/overview", params={**PARAMS, "date_from": "2027-01-01", "date_to": "2027-01-31"})).json()
+    expected = {"total_amount": 12500, "known_subtotal": 12500, "known_count": 2,
+        "unknown_count": 0, "excluded_currency_count": 0, "open_file_count": 2, "currency": "USD"}
+    assert december["pipeline_earnings"] == november["pipeline_earnings"] == future["pipeline_earnings"] == expected
+    assert december["files"]["total"] == december["files"]["funded"] == 1
+    assert december["potential_earnings"]["total_amount"] == 0
+    assert november["potential_earnings"]["total_amount"] == 10000
+    assert november["missing_items"]["total"] == 1
+    assert december["missing_items"]["total"] == future["missing_items"]["total"] == 0
+    assert future["files"]["total"] == future["potential_earnings"]["total_amount"] == 0
+    assert len(calls) == 6 and len(set(calls)) == 2
+    assert not db.new and not db.dirty and not db.deleted
+
+
+async def test_undated_pipeline_retains_unknown_currency_and_known_zero_coverage(db):
+    for fee, currency in ((4000, "USD"), (0, "USD"), (None, "USD"), (6500, "EUR")):
+        row, _, _ = await add_file(db, fee_rows=[cost(value=fee)], currency=currency)
+        row.created_at = datetime(2025, 1, 5, tzinfo=UTC)
+    await db.commit()
+    result = await overview.read(db, period=overview.reporting_period(date(2026, 12, 1), date(2026, 12, 31)))
+    assert result.files.total == result.potential_earnings.total_amount == 0
+    assert result.pipeline_earnings.model_dump() == {"total_amount": None, "known_subtotal": 4000, "known_count": 2,
+        "unknown_count": 1, "excluded_currency_count": 1, "open_file_count": 4, "currency": "USD"}
 
 
 async def test_creation_interval_includes_last_local_day_but_not_next_midnight(db):
@@ -160,17 +209,22 @@ async def test_scope_filters_apply_before_all_statuses_and_ignore_ai_probability
     first.result_snapshot = {"probability_status": "Not eligible"}
     second, _, _ = await add_file(db, business_name="Needle company", broker_id=partner, variant="dealer_gatekeeper_v1", profile_status="denied")
     second.result_snapshot = {"probability_status": "Not eligible"}
+    old, _, _ = await add_file(db, business_name="Needle company", broker_id=partner, variant="dealer_gatekeeper_v1")
+    old.created_at = datetime(2025, 1, 5, tzinfo=UTC)
+    old.result_snapshot = {"probability_status": "Not eligible"}
     await add_file(db, business_name="Other company", broker_id=partner)
     await add_file(db, business_name="Needle company", broker_id=uuid4())
     await add_file(db, business_name="Needle company", broker_id=partner, variant="main_street_v1")
     await db.commit()
-    summaries = AsyncMock(return_value={first.id: {"state": "opportunity"}, second.id: {"state": "opportunity"}})
+    summaries = AsyncMock(return_value={first.id: {"state": "opportunity"}, second.id: {"state": "opportunity"}, old.id: {"state": "opportunity"}})
     monkeypatch.setattr("app.services.funding_opportunity_projection.summaries_for_intakes", summaries)
     async with client_for(db) as client:
         response = await client.get("/admin/ai-underwriter-leads/overview", params={**PARAMS, "q": "Needle", "variant_filter": "dealer", "partner_user_id": str(partner), "probability_status": "Not eligible", "opportunity_filter": "opportunity"})
     assert response.status_code == 200, response.text
     assert response.json()["files"] == {"total": 2, "active": 1, "approved": 0, "denied": 1, "closed": 0, "funded": 0, "archived": 0}
-    assert len(summaries.await_args.args[1]) == 2
+    assert response.json()["pipeline_earnings"]["open_file_count"] == 2
+    assert response.json()["pipeline_earnings"]["total_amount"] == 8000
+    assert len(summaries.await_args.args[1]) == 3
 
 
 async def test_saved_form_draft_stays_missing_and_published_slot_resolves_without_read_side_effects(db):
@@ -215,6 +269,7 @@ async def test_empty_and_all_unknown_cohorts_are_distinct_and_route_is_staff_sco
         assert empty.status_code == 200
         assert empty.json()["requested_loan"]["average_amount"] is None
         assert empty.json()["potential_earnings"]["total_amount"] == 0
+        assert empty.json()["pipeline_earnings"]["total_amount"] == 0
         assert empty.json()["files"]["total"] == 0
         assert (await client.get("/admin/ai-underwriter-leads/overview", params={**PARAMS, "date_to": "2026-02-30"})).status_code == 422
     row, _, _ = await add_file(db)

@@ -1,4 +1,4 @@
-"""Current Files metrics for an independently selected creation-date cohort."""
+"""Current Files metrics for the full pipeline and a selected creation-date cohort."""
 from datetime import date, datetime
 from typing import Literal
 
@@ -52,5 +52,6 @@ class FileOverviewRead(BaseModel):
     period: FileOverviewPeriod
     files: FileOverviewCounts
     requested_loan: FileOverviewRequests
+    pipeline_earnings: FileOverviewEarnings
     potential_earnings: FileOverviewEarnings
     missing_items: FileOverviewMissing
