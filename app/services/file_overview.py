@@ -1,4 +1,4 @@
-"""Read-only, cross-pagination Files overview. Dates select file creation, not an as-of ledger."""
+"""Read-only Files metrics: all-dates open pipeline and creation-date overview."""
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -69,22 +69,23 @@ def requested_currency(intake, profile, corrected):
     return "USD"
 
 
-async def load_cohort(db, *, period, q=None, variant_filter=None, partner_user_id=None,
+async def load_cohort(db, *, period=None, q=None, variant_filter=None, partner_user_id=None,
         probability_status=None, opportunity_filter="all"):
     # Resolve these shared predicates at call time, preserving the directory's
     # canonical lifecycle and search behavior without loading its UI row payload.
     import app.routers.dealer_ai_intake as core
     intake_columns = [Intake.id, Intake.bucket_id, Intake.variant, Intake.status, Intake.outcome_status,
-        Intake.foreclosure_rescue_status, Intake.intake_state, Intake.requested_loan_amount]
+        Intake.foreclosure_rescue_status, Intake.intake_state, Intake.requested_loan_amount, Intake.created_at]
     bucket_columns = [Bucket.id, Bucket.archived_at]
     review_options = []
     if probability_status and probability_status != "all":
         intake_columns += [Intake.loan_purpose, Intake.latest_review_id, Intake.result_snapshot]
         bucket_columns += [Bucket.bucket_type, Bucket.ai_context]
         review_options = [selectinload(Intake.latest_review).load_only(BucketAIReview.id, BucketAIReview.result, BucketAIReview.context_snapshot)]
-    stmt = select(Intake, core._staff_file_funded_clause().label("funded")).join(Bucket, Intake.bucket_id == Bucket.id).where(
-        Intake.created_at >= period.starts_at, Intake.created_at < period.ends_before).options(
+    stmt = select(Intake, core._staff_file_funded_clause().label("funded")).join(Bucket, Intake.bucket_id == Bucket.id).options(
         load_only(*intake_columns), selectinload(Intake.bucket).load_only(*bucket_columns), *review_options).order_by(Intake.updated_at.desc(), Intake.id)
+    if period is not None:
+        stmt = stmt.where(Intake.created_at >= period.starts_at, Intake.created_at < period.ends_before)
     if partner_user_id is not None:
         stmt = stmt.where(Intake.broker_id == partner_user_id)
     if variant_filter and variant_filter != "all":
@@ -118,25 +119,29 @@ async def drilldown_cohort(db, *, overview_status, **scope):
 
 async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         probability_status=None, opportunity_filter="all"):
-    rows, owners, _summaries = await load_cohort(db, period=period, q=q, variant_filter=variant_filter,
+    # One global cohort supplies the all-dates pipeline and the selected creation
+    # period. Project each open file only once, using shared batch contexts.
+    rows, owners, _summaries = await load_cohort(db, q=q, variant_filter=variant_filter,
         partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
+    period_ids = {intake.id for intake, _ in rows if in_period(intake.created_at, period)}
     counts = Counter()
-    request_sum, fee_sum = Decimal(0), Decimal(0)
-    requests, earnings = FileOverviewRequests(), FileOverviewEarnings()
+    request_sum, fee_sum, pipeline_fee_sum = Decimal(0), Decimal(0), Decimal(0)
+    requests, earnings, pipeline_earnings = FileOverviewRequests(), FileOverviewEarnings(), FileOverviewEarnings()
     open_rows = []
     for intake, funded in rows:
         profile = owners.get(intake.id)
         group = lifecycle(intake, profile=profile, funded=funded)
-        counts[group] += 1
-        corrected = funding_requests.current_for_profile(profile) if profile else None
-        amount = corrected if corrected is not None else funding_requests.intake_requested_amount(intake)
-        if amount is None:
-            requests.unknown_count += 1
-        elif requested_currency(intake, profile, corrected is not None) != "USD":
-            requests.excluded_currency_count += 1
-        else:
-            request_sum += amount
-            requests.known_count += 1
+        if intake.id in period_ids:
+            counts[group] += 1
+            corrected = funding_requests.current_for_profile(profile) if profile else None
+            amount = corrected if corrected is not None else funding_requests.intake_requested_amount(intake)
+            if amount is None:
+                requests.unknown_count += 1
+            elif requested_currency(intake, profile, corrected is not None) != "USD":
+                requests.excluded_currency_count += 1
+            else:
+                request_sum += amount
+                requests.known_count += 1
         if group not in {"active", "approved"}:
             continue
         open_rows.append(intake)
@@ -151,24 +156,38 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         display = projections.project(profile, contexts[profile.id] if profile else projections.Context(program_keys=keys, policies=policies),
             identity=intake.id, program_keys=keys, requested_amount=funding_requests.intake_requested_amount(intake), requested_source="intake_request")
         fees = display["projected_fee_economics"]
-        earnings.open_file_count += 1
-        if fees["currency"] != "USD":
-            earnings.excluded_currency_count += 1
-        elif not fees["complete"] or number(fees["total_amount"]) is None:
-            earnings.unknown_count += 1
-        else:
-            fee_sum += number(fees["total_amount"])
-            earnings.known_count += 1
+        pipeline_fee_sum += include_earnings(pipeline_earnings, fees)
+        if intake.id in period_ids:
+            fee_sum += include_earnings(earnings, fees)
     requests.total_amount = money(request_sum)
     requests.average_amount = money(request_sum / requests.known_count) if requests.known_count else None
-    earnings.known_subtotal = money(fee_sum)
-    earnings.total_amount = None if earnings.unknown_count or earnings.excluded_currency_count else money(fee_sum)
-    open_bucket_ids = [row.bucket_id for row in open_rows]
+    for summary, subtotal in ((earnings, fee_sum), (pipeline_earnings, pipeline_fee_sum)):
+        summary.known_subtotal = money(subtotal)
+        summary.total_amount = None if summary.unknown_count or summary.excluded_currency_count else money(subtotal)
+    open_bucket_ids = [row.bucket_id for row in open_rows if row.id in period_ids]
     missing = await missing_items(db, open_bucket_ids)
-    return FileOverviewRead(period=period, files=FileOverviewCounts(total=len(rows), **counts),
-        requested_loan=requests, potential_earnings=earnings,
+    return FileOverviewRead(period=period, files=FileOverviewCounts(total=len(period_ids), **counts),
+        requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings,
         missing_items=FileOverviewMissing(total=sum(missing.get(bucket_id, 0) for bucket_id in open_bucket_ids),
             files_with_missing=sum(bool(missing.get(bucket_id)) for bucket_id in open_bucket_ids), open_file_count=len(open_bucket_ids)))
+
+
+def in_period(created_at, period):
+    # Database timestamps are UTC. SQLite test/session reloads may omit tzinfo.
+    stamp = created_at.replace(tzinfo=UTC) if created_at.tzinfo is None else created_at
+    return period.starts_at <= stamp < period.ends_before
+
+
+def include_earnings(summary, fees):
+    summary.open_file_count += 1
+    if fees["currency"] != "USD":
+        summary.excluded_currency_count += 1
+    elif not fees["complete"] or number(fees["total_amount"]) is None:
+        summary.unknown_count += 1
+    else:
+        summary.known_count += 1
+        return number(fees["total_amount"])
+    return Decimal(0)
 
 
 async def missing_items(db, bucket_ids):
