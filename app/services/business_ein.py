@@ -83,7 +83,7 @@ def project(expected_business, manual_facts, sources, associations=None) -> Busi
         blocks = (
             (payload.get("business_identity"), ("legal_name",)),
             (payload.get("profile_facts"), ("legal_entity_name",)),
-            (payload.get("key_facts"), ("business_name", "entity_name")),
+            (payload.get("key_facts"), ("business_name", "entity_name", "entity")),
         )
         for block, name_keys in blocks:
             if not isinstance(block, dict):

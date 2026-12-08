@@ -284,3 +284,51 @@ def test_denied_source_cannot_conflict_with_a_second_matching_allowed_source():
     assert result.ein == EIN
     assert result.source == "file"
     assert result.conflict is False
+
+
+
+@pytest.mark.parametrize("ein_key", ["ein", "business_ein"])
+def test_legacy_key_facts_entity_supplies_an_explicit_matching_business_ein(ein_key):
+    payload = {"key_facts": {"entity": "EXAMPLE FABRICATION, L.L.C.", ein_key: EIN}}
+    result = project(BUSINESS, [], [source(payload)])
+    assert result.ein == EIN and result.source == "file" and not result.conflict
+
+
+@pytest.mark.parametrize("names", [
+    {"entity": BUSINESS, "business_name": "Other Fictional Business LLC"},
+    {"entity": "Other Fictional Business LLC", "business_name": BUSINESS},
+    {"entity": BUSINESS, "entity_name": "Other Fictional Business LLC"},
+    {"entity": "Other Fictional Business LLC", "entity_name": BUSINESS},
+])
+def test_legacy_key_facts_entity_requires_agreement_with_every_other_printed_business_name(names):
+    result = project(BUSINESS, [], [source({"key_facts": {**names, "ein": EIN}})])
+    assert result.ein is None and result.source is None and not result.conflict
+
+
+def test_legacy_key_facts_entity_does_not_supply_an_ein_for_another_business():
+    result = project(BUSINESS, [], [source({"key_facts": {"entity": "Other Fictional Business LLC", "ein": EIN}})])
+    assert result.ein is None and result.source is None
+
+
+@pytest.mark.parametrize("identifier_key", ["ssn", "itin", "tax_id"])
+def test_legacy_key_facts_entity_never_promotes_personal_or_generic_identifiers(identifier_key):
+    result = project(BUSINESS, [], [source({"key_facts": {"entity": BUSINESS, identifier_key: "123456789"}})])
+    assert result.ein is None and result.source is None
+
+
+@pytest.mark.parametrize("status", ["denied", "stale"])
+def test_legacy_key_facts_entity_preserves_source_association_exclusions(status):
+    item = source({"key_facts": {"entity": BUSINESS, "ein": EIN}})
+    result = project(BUSINESS, [], [item], associations={str(item[0].id): {"status": status}})
+    assert result.ein is None and result.source is None
+
+
+def test_legacy_key_facts_entity_does_not_override_a_manual_clear():
+    result = project(BUSINESS, [manual(None)], [source({"key_facts": {"entity": BUSINESS, "ein": EIN}})])
+    assert result.ein is None and result.source == "manual" and not result.conflict
+
+
+def test_legacy_key_facts_entity_accepts_consistent_names_after_normalization():
+    facts = {"entity": "EXAMPLE FABRICATION, L.L.C.", "business_name": BUSINESS, "entity_name": "Example Fabrication", "ein": EIN}
+    result = project(BUSINESS, [], [source({"key_facts": facts})])
+    assert result.ein == EIN and result.source == "file" and not result.conflict
