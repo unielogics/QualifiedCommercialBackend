@@ -175,6 +175,7 @@ from app.schemas.bucket import (
     BucketFileUploadInitResponse,
     BucketUploadComplete,
 )
+from app.schemas.business_ein import BusinessEinPatch, BusinessEinRead
 from app.schemas.client_application import (
     ClientApplicationFields,
     ClientApplicationPatch,
@@ -904,6 +905,27 @@ async def get_application_profile(
 ) -> ApplicationProfileRead:
     profile = await profiles.load_profile(db, profile_id, user, partner_scope=None)
     return await profiles.profile_read_for_actor(db, profile, user)
+
+
+@router.get("/{profile_id}/business-ein", response_model=BusinessEinRead)
+async def get_business_ein(
+    profile_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db),
+) -> BusinessEinRead:
+    from app.services import business_ein
+
+    return await business_ein.read(db, await profiles.load_profile(db, profile_id, user))
+
+
+@router.patch("/{profile_id}/business-ein", response_model=BusinessEinRead)
+async def patch_business_ein(
+    profile_id: UUID, payload: BusinessEinPatch, user: CurrentUser, db: AsyncSession = Depends(get_db),
+) -> BusinessEinRead:
+    _require_underwriting_actor(user)
+    from app.services import business_ein
+
+    result = await business_ein.save(db, await profiles.load_profile(db, profile_id, user), user, payload.ein)
+    await db.commit()
+    return result
 
 
 @router.get("/{profile_id}/use-of-funds", response_model=UseOfFundsRead)
