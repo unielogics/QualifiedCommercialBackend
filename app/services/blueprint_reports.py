@@ -189,9 +189,9 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
             else t("within", "dentro de")
         )
         summary = (
-            f"Your ${requested:,.0f} borrowing goal is {phrase} the conditional modeled capacity range of ${lower:,.0f} - ${upper:,.0f}. Review the supporting earnings and next actions with your accountant; lender review remains required."
+            f"Your ${requested:,.0f} borrowing goal is {phrase} the conditional modeled capacity range of ${lower:,.0f} - ${upper:,.0f}. Review the supporting financial figures and next actions with your accountant; lender review remains required."
             if not es
-            else f"Su objetivo de ${requested:,.0f} está {phrase}l rango condicional estimado de ${lower:,.0f} - ${upper:,.0f}. Revise las ganancias y próximos pasos con su contador; se requiere revisión del prestamista."
+            else f"Su objetivo de ${requested:,.0f} está {phrase}l rango condicional estimado de ${lower:,.0f} - ${upper:,.0f}. Revise las cifras financieras y próximos pasos con su contador; se requiere revisión del prestamista."
         )
     status = current.get("status", "needs_information")
     return {

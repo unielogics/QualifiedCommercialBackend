@@ -382,7 +382,7 @@ async def build_blueprint_program_report(db, answers: dict) -> dict:
             "application_path": "/business-funding-intake", "disclosures": [
                 "This is a planning illustration, not an offer, approval or credit decision.",
                 "Missing financial inputs or program configuration leave the affected range pending.",
-                "Known debt payments remain in the capacity calculation. No debt payoff or refinancing is assumed."]}
+                "Existing debt is treated under each program's selected rules. No debt payoff or refinancing is assumed."]}
 
 
 async def quote_program(db, program_key: str, requested_amount: float, annual_revenue: float | None = None) -> dict:
