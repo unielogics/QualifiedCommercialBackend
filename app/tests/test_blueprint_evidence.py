@@ -67,3 +67,22 @@ def test_missing_nsf_does_not_become_zero_and_contact_fields_are_separate():
     assert data["contact_suggestions"]["business_name"] == "Example Business"
     assert "email" not in data["suggested_answers"]
     assert data["contact_sources"]["email"]["requires_confirmation"]
+
+
+
+def test_plaid_partial_daily_history_never_supplies_a_full_month_daily_balance():
+    period = recent()[0]
+    data = bank_and_contact_suggestions([source([month(period, average_ledger_balance=1000,
+        balance_days_observed=3, negative_balance_dates=[])])], {})
+    row = data["suggested_answers"]["bank_months"][0]
+    assert row["complete_month"] is False
+    assert row["average_daily_balance"] is None and row["negative_balance_days"] is None
+
+
+def test_statement_bank_metrics_preserve_unknowns_and_confirmable_zero_counts():
+    file, analysis = source([month(recent()[0], total_withdrawals_and_debits=12000,
+        average_daily_balance=2000, negative_balance_dates=[], eligible_business_deposits=25000)])
+    analysis.analysis["key_facts"]["source"] = "statement"
+    result = bank_and_contact_suggestions([(file, analysis)], {})["suggested_answers"]["bank_months"][0]
+    assert result["withdrawals"] == 12000 and result["average_daily_balance"] == 2000
+    assert result["negative_balance_days"] == 0 and result["eligible_deposits"] == 25000

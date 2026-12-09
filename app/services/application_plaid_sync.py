@@ -111,6 +111,8 @@ def _month_facts(month: dict) -> dict:
         "beginning_balance": month.get("beginning_balance"),
         "ending_balance": month.get("ending_balance"),
         "average_ledger_balance": month.get("average_ledger_balance"),
+        "balance_days_observed": month.get("balance_days_observed"),
+        "negative_balance_dates": month.get("negative_balance_dates"),
         "low_daily_balance": month.get("low_daily_balance"),
         "nsf_or_overdraft_count": month.get("nsf_count"),
     }

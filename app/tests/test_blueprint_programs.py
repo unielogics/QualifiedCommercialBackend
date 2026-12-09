@@ -201,3 +201,106 @@ async def test_plaid_product_defaults_do_not_claim_an_unconfigured_provider_is_r
     db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)))
     result = await configuration_health(db)
     assert next(row for row in result["checks"] if row["key"] == "banking")["status"] == "warn"
+
+
+def bank_facts():
+    return {"bank_months": [dict(month=f"2026-{month:02}", deposits=40000, excluded_deposits=5000,
+        withdrawals=30000, average_daily_balance=6000, ending_balance=4000,
+        negative_balance_days=0, nsf_count=0) for month in (9, 10, 11)]}
+
+
+def bank_program(**changes):
+    row = program()
+    row["published_commercial_terms"]["analysis_config"].update(sizing_method="revenue_percentage",
+        revenue_basis="bank_deposits", revenue_multiplier=.4, debt_balance_treatment="none",
+        bank_lookback_months=3)
+    row["published_commercial_terms"]["analysis_config"].update(changes)
+    return row
+
+
+def test_bank_deposit_product_sizes_without_tax_profit_annual_revenue_or_debt():
+    result = analyze_program(bank_program(), bank_facts(), today=TODAY)
+    assert result["status"] == "preliminary" and result["scenarios"][0]["financing_amount"] == 168000
+    assert result["required_annual_earnings"] is None
+    assert result["input_requirements"]["tax_earnings"] is False
+    assert result["input_requirements"]["debt_payments"] is False
+    assert result["missing_information"] == []
+    assert "average_monthly_withdrawals" not in result["bank_metrics"]
+
+
+def test_raw_deposits_do_not_establish_eligible_deposit_base_without_exclusions():
+    answers = bank_facts()
+    for row in answers["bank_months"]:
+        row.pop("excluded_deposits")
+    result = analyze_program(bank_program(), answers, today=TODAY)
+    assert result["scenarios"] == [] and result["status"] == "needs_information"
+    assert any("non-revenue exclusions" in value for value in result["missing_information"])
+
+
+def test_only_enabled_bank_checks_require_values_and_enforce_their_limits():
+    answers = bank_facts()
+    answers["bank_months"][0].pop("withdrawals")
+    assert analyze_program(bank_program(), answers, today=TODAY)["scenarios"]
+    selected = bank_program(bank_checks=[dict(metric="average_monthly_withdrawals", maximum=50000)])
+    result = analyze_program(selected, answers, today=TODAY)
+    assert result["scenarios"] == []
+    assert result["bank_check_results"][0]["state"] == "unknown"
+    assert any("withdrawals" in value for value in result["missing_information"])
+    answers["bank_months"][0]["withdrawals"] = 100000
+    result = analyze_program(selected, answers, today=TODAY)
+    assert result["status"] == "manual_review" and result["scenarios"] == []
+    assert result["bank_check_results"][0]["state"] == "fail"
+    selected["published_commercial_terms"]["analysis_config"]["bank_checks"] = []
+    assert analyze_program(selected, answers, today=TODAY)["scenarios"]
+
+
+def test_bank_metrics_require_current_consecutive_nonduplicate_months():
+    from app.services.blueprint_bank_metrics import bank_metrics
+
+    values = bank_facts()
+    values["bank_months"][0]["month"] = "2026-08"
+    assert bank_metrics(values, 3, today=TODAY)[1]
+    values = bank_facts()
+    values["bank_months"].append(values["bank_months"][0])
+    assert bank_metrics(values, 3, today=TODAY)[1]
+
+
+def test_bank_daily_balance_weights_calendar_days_and_missing_counts_stay_unknown():
+    from app.services.blueprint_bank_metrics import bank_metrics
+
+    values = bank_facts()
+    values["bank_months"][0].update(average_daily_balance=1000, nsf_count=None)
+    result, missing = bank_metrics(values, 3, today=TODAY)
+    assert not missing
+    assert result["average_daily_balance"] == pytest.approx((1000*30+6000*31+6000*30)/91)
+    assert "nsf_or_overdraft_count" not in result
+    assert result["negative_balance_days"] == 0
+
+
+def test_bank_configuration_only_blocks_selected_capabilities_and_leaves_payment_quotes_available():
+    row = bank_program(bank_lookback_months=None, bank_checks=[dict(metric="negative_balance_days")])
+    readiness = program_readiness(row, today=TODAY)
+    assert readiness.capabilities["payment"] is True
+    assert readiness.capabilities["capacity"] is False
+    assert {"bank_period_missing", "bank_check_limits"} <= {item["code"] for item in readiness.issues}
+    quote = analyze_program(row, {"requested_amount": 50000}, quote_only=True, today=TODAY)
+    assert quote["scenarios"]
+
+
+def test_bank_configuration_rejects_duplicate_metrics_and_impossible_count_limits():
+    for changes in [dict(bank_checks=[dict(metric="negative_balance_days", maximum=-1)]),
+                    dict(bank_checks=[dict(metric="nsf_or_overdraft_count", maximum=1.5)]),
+                    dict(bank_checks=[dict(metric="average_daily_balance", minimum=10, maximum=5)]),
+                    dict(bank_checks=[dict(metric="average_monthly_deposits")]*2),
+                    dict(bank_lookback_months=0)]:
+        with pytest.raises(ValidationError):
+            FundingProgramAnalysisConfig(**changes)
+
+
+def test_bank_only_blueprint_action_plan_does_not_require_tax_or_debt_inputs():
+    from app.services.blueprint_reports import report_copy
+
+    result = analyze_program(bank_program(), {}, today=TODAY)
+    report = report_copy({}, {"program_results": [result]}, None, "en")
+    keys = {action["key"] for action in report["actions"]}
+    assert "bank" in keys and "tax" not in keys and "debt" not in keys

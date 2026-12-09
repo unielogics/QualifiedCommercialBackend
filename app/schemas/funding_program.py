@@ -76,6 +76,28 @@ class FundingProgramVersionRead(BaseModel):
     published_at: datetime | None = None
 
 
+class FundingProgramBankCheck(BaseModel):
+    """An explicitly enabled bank metric and its approved limits."""
+
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    metric: Literal["average_monthly_deposits", "annualized_eligible_deposits", "average_monthly_withdrawals",
+                    "average_daily_balance", "negative_balance_days", "nsf_or_overdraft_count", "average_ending_balance"]
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @model_validator(mode="after")
+    def ordered_limits(self):
+        if self.minimum is not None and self.maximum is not None and self.minimum > self.maximum:
+            raise ValueError("Bank-check minimum cannot exceed maximum")
+        if self.metric not in {"average_daily_balance", "average_ending_balance"}:
+            if any(value is not None and value < 0 for value in (self.minimum, self.maximum)):
+                raise ValueError("Deposit, withdrawal and event-count limits cannot be negative")
+        if self.metric in {"negative_balance_days", "nsf_or_overdraft_count"}:
+            if any(value is not None and value != int(value) for value in (self.minimum, self.maximum)):
+                raise ValueError("Bank event limits must be whole numbers")
+        return self
+
+
 class FundingProgramAnalysisConfig(BaseModel):
     """An approved calculation model, saved with its commercial-terms version.
 
@@ -101,6 +123,9 @@ class FundingProgramAnalysisConfig(BaseModel):
     sizing_method: Literal["dscr", "revenue_percentage", "dscr_and_revenue"] | None = None
     minimum_dscr: float | None = Field(default=None, ge=1, le=10)
     revenue_multiplier: float | None = Field(default=None, gt=0, le=10)
+    revenue_basis: Literal["reported_revenue", "bank_deposits"] | None = None
+    bank_lookback_months: int | None = Field(default=None, ge=1, le=12, strict=True)
+    bank_checks: list[FundingProgramBankCheck] = Field(default_factory=list, max_length=7)
     debt_balance_treatment: Literal["none", "subtract"] | None = None
     earnings_basis: Literal["reported_profit", "profit_plus_addbacks"] | None = None
     allowed_addbacks: list[Literal["interest", "depreciation", "amortization"]] = Field(default_factory=list)
@@ -108,6 +133,8 @@ class FundingProgramAnalysisConfig(BaseModel):
 
     @model_validator(mode="after")
     def ordered_calculation_ranges(self):
+        if len({check.metric for check in self.bank_checks}) != len(self.bank_checks):
+            raise ValueError("Choose each bank metric only once")
         for low, high in ((self.minimum_margin_pct, self.maximum_margin_pct),
                           (self.minimum_fee_pct, self.maximum_fee_pct),
                           (self.minimum_fixed_fee, self.maximum_fixed_fee)):

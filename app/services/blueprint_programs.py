@@ -127,6 +127,11 @@ def program_readiness(program, *, today: date | None = None) -> FundingProgramRe
         if config.sizing_method in {"dscr", "dscr_and_revenue"}:
             if config.minimum_dscr is None or config.earnings_basis is None:
                 issue("earnings_model", "Specify the program's minimum coverage and eligible earnings definition.", "Blueprint calculation", *sizing_caps)
+        bank_based = config.revenue_basis == "bank_deposits" and config.sizing_method in {"revenue_percentage", "dscr_and_revenue"}
+        if (bank_based or config.bank_checks) and config.bank_lookback_months is None:
+            issue("bank_period_missing", "Choose the approved bank-statement lookback period.", "Bank statement checks", *sizing_caps)
+        if any(check.minimum is None and check.maximum is None for check in config.bank_checks):
+            issue("bank_check_limits", "Set at least one approved limit for each enabled bank check; unchecked metrics are not required.", "Bank statement checks", *sizing_caps)
         if config.sizing_method in {"revenue_percentage", "dscr_and_revenue"}:
             if config.revenue_multiplier is None or config.debt_balance_treatment is None:
                 issue("revenue_model", "Specify the approved annual-revenue multiplier and existing-balance treatment.", "Blueprint calculation", *sizing_caps)
@@ -190,10 +195,27 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
               "status": "needs_information", "disclosures": [
                   "Conditional illustration of gross note principal; lender review and evidence are required.",
                   "Bank deposits are not business earnings. Proposed add-backs remain subject to program acceptance."]}
+    try:
+        config = _config(terms)
+    except ValidationError:
+        config = None
+    if config is not None:
+        uses_earnings = config.sizing_method in {"dscr", "dscr_and_revenue"}
+        uses_revenue = config.sizing_method in {"revenue_percentage", "dscr_and_revenue"}
+        bank_based = uses_revenue and config.revenue_basis == "bank_deposits"
+        result["input_requirements"] = {
+            "tax_earnings": uses_earnings or _value(_value(_value(program, "published_version"), "financial_limits"), "minimum_annual_ebitda") is not None,
+            "reported_revenue": uses_revenue and not bank_based,
+            "bank_statements": bank_based or bool(config.bank_checks),
+            "bank_lookback_months": config.bank_lookback_months,
+            "debt_payments": uses_earnings,
+            "debt_balances": uses_revenue and config.debt_balance_treatment == "subtract",
+        }
+        result["bank_metrics"] = {}
+        result["bank_check_results"] = []
     capability = "payment" if quote_only else "future_planning" if answers.get("scenario_basis") == "prospective" else "capacity"
     if not readiness.capabilities.get(capability):
         return result
-    config = _config(terms)
     if config.pricing_mode == "indexed":
         result["disclosures"].append("Indexed payments and total repayment assume the approved index stays unchanged; future rates and payments can change.")
     rates = _rates(config, terms)
@@ -204,7 +226,7 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
     profit = number(answers.get("tax_income"), negative=True)
     period = number(answers.get("period_months"))
     annual = profit if profit is not None and period == 12 else None
-    if annual is not None and config.earnings_basis == "profit_plus_addbacks":
+    if result["input_requirements"]["tax_earnings"] and annual is not None and config.earnings_basis == "profit_plus_addbacks":
         addbacks = [number(answers.get(key), negative=False) for key in config.allowed_addbacks]
         if any(value is None for value in addbacks):
             annual = None
@@ -212,6 +234,33 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
         else:
             annual += sum(addbacks)
     revenue = number(answers.get("annual_revenue"))
+    sizing_revenue = revenue
+    if not quote_only and (bank_based or config.bank_checks):
+        from app.services.blueprint_bank_metrics import BANK_METRIC_LABELS, bank_metrics
+
+        metrics, missing = bank_metrics(answers, config.bank_lookback_months,
+            today=today or datetime.now(ZoneInfo("America/New_York")).date())
+        selected_metrics = {check.metric for check in config.bank_checks} | ({"annualized_eligible_deposits"} if bank_based else set())
+        result["bank_metrics"] = {key: value for key, value in metrics.items() if key in selected_metrics or key in {"months", "period_start", "period_end"}}
+        result["missing_information"].extend(missing)
+        if bank_based:
+            sizing_revenue = metrics.get("annualized_eligible_deposits")
+            result["disclosures"].append("This program sizes from confirmed eligible business deposits annualized from its selected bank period. Deposits are not tax income or EBITDA.")
+            if sizing_revenue is None and not missing:
+                result["missing_information"].append("Confirm eligible business deposits or explicit non-revenue exclusions for each selected month; loan proceeds and transfers must not be counted as business revenue.")
+        for check in config.bank_checks:
+            value = metrics.get(check.metric)
+            state = "unknown" if value is None else "fail" if ((check.minimum is not None and value < check.minimum)
+                or (check.maximum is not None and value > check.maximum)) else "pass"
+            result["bank_check_results"].append({"metric": check.metric, "value": value,
+                "minimum": check.minimum, "maximum": check.maximum, "state": state})
+            if state == "unknown" and not missing:
+                result["missing_information"].append(f"Confirm {BANK_METRIC_LABELS[check.metric]} for every month in the selected bank period.")
+            elif state == "fail":
+                result["screening_reasons"].append(f"The selected {BANK_METRIC_LABELS[check.metric]} check needs review against this program's approved limits.")
+        if any(check["state"] == "fail" for check in result["bank_check_results"]):
+            result["status"] = "manual_review"
+            return result
     if not quote_only:
         financial_limits = _value(_value(program, "published_version"), "financial_limits")
         if _value(financial_limits, "minimum_annual_ebitda") is not None and annual is None:
@@ -222,7 +271,7 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
             if retained is None:
                 result["missing_information"].append("Complete existing debt payments or confirm there is no debt.")
         if config.sizing_method in {"revenue_percentage", "dscr_and_revenue"}:
-            if revenue is None or period != 12:
+            if not bank_based and (revenue is None or period != 12):
                 result["missing_information"].append("Provide annual revenue for a complete 12-month reporting period.")
             if config.debt_balance_treatment == "subtract" and balances is None:
                 result["missing_information"].append("Complete existing business debt balances or confirm there is no debt.")
@@ -230,7 +279,7 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
         result["missing_information"].append("Enter the gross financing amount to illustrate payments.")
 
     # Required earnings is available even if the owner's current profit is unknown.
-    if requested is not None and retained is not None and config.minimum_dscr is not None:
+    if uses_earnings and requested is not None and retained is not None and config.minimum_dscr is not None:
         financial_limits = _value(_value(program, "published_version"), "financial_limits")
         minimum_earnings = _value(financial_limits, "minimum_annual_ebitda", 0) or 0
         result["required_annual_earnings"] = {
@@ -254,7 +303,8 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
     if answers.get("credit_score") is None:
         context["credit_score"] = number(answers.get("estimated_credit_score"))
     evaluation = evaluate_rules(_value(_value(program, "published_version"), "rules"), context)
-    result["rule_state"], result["screening_reasons"] = evaluation.state, evaluation.reasons
+    result["rule_state"] = evaluation.state
+    result["screening_reasons"].extend(evaluation.reasons)
     if not quote_only and evaluation.state == "fail":
         result["status"] = "manual_review"
         return result
@@ -286,7 +336,7 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
                 budget = max(0, annual / config.minimum_dscr / 12 - retained)
                 limits.append(present_value(budget, rate, term))
             if config.sizing_method in {"revenue_percentage", "dscr_and_revenue"}:
-                limits.append(max(0, revenue * config.revenue_multiplier - (balances if config.debt_balance_treatment == "subtract" else 0)))
+                limits.append(max(0, sizing_revenue * config.revenue_multiplier - (balances if config.debt_balance_treatment == "subtract" else 0)))
             principal = max(0, min(limits))
         if principal < minimum or principal <= 0:
             continue

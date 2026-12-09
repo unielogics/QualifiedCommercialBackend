@@ -1,6 +1,7 @@
 """Owner-confirmed bank/contact suggestions from current source analyses."""
 from __future__ import annotations
 
+import calendar
 import hashlib
 import math
 import re
@@ -81,9 +82,29 @@ def bank_and_contact_suggestions(rows, answers):
             group["source_file_ids"].add(str(file.id))
             entry = {"month": month,
                      "deposits": _number(_value(raw, "total_deposits_and_credits", "total_deposits", "deposits")),
+                     "withdrawals": _number(_value(raw, "total_withdrawals_and_debits", "total_withdrawals", "withdrawals")),
+                     "average_daily_balance": _number(_value(raw, "average_daily_balance", "average_ledger_balance")),
+                     "negative_balance_days": _number(_value(raw, "negative_balance_days", "negative_days")),
+                     "eligible_deposits": _number(_value(raw, "eligible_business_deposits", "eligible_deposits")),
                      "beginning_balance": _number(raw.get("beginning_balance")),
                      "ending_balance": _number(raw.get("ending_balance")),
                      "nsf_count": _number(_value(raw, "nsf_or_overdraft_count", "nsf_count"))}
+            if facts.get("source") == "plaid_assets":
+                days = calendar.monthrange(int(month[:4]), int(month[5:]))[1]
+                complete = _number(raw.get("balance_days_observed")) == days
+                entry["complete_month"] = complete
+                if not complete:
+                    entry["average_daily_balance"] = None
+                    entry["negative_balance_days"] = None
+            if entry["negative_balance_days"] is None and isinstance(raw.get("negative_balance_dates"), list) and entry.get("complete_month") is not False:
+                dates = raw["negative_balance_dates"]
+                if all(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and day.startswith(month + "-") for day in dates):
+                    entry["negative_balance_days"] = len(set(dates))
+            for key in ("withdrawals", "eligible_deposits", "negative_balance_days"):
+                if entry[key] is not None and entry[key] < 0:
+                    entry[key] = None
+            if entry["eligible_deposits"] is not None and entry["deposits"] is not None and entry["eligible_deposits"] > entry["deposits"]:
+                entry["eligible_deposits"] = None
             if entry["deposits"] is not None and entry["deposits"] < 0:
                 entry["deposits"] = None
             if entry["nsf_count"] is not None and (entry["nsf_count"] < 0 or int(entry["nsf_count"]) != entry["nsf_count"]):
@@ -105,7 +126,7 @@ def bank_and_contact_suggestions(rows, answers):
         now = datetime.now(ZoneInfo("America/New_York"))
         current = f"{now.year:04d}-{now.month:02d}"
         months = [row for month, row in sorted(chosen["months"].items())
-                  if month < current and month not in chosen["conflicts"]][-6:]
+                  if month < current and month not in chosen["conflicts"]][-12:]
         if months:
             source = {"file_ids": sorted(chosen["source_file_ids"]), "bank_account_key": selected,
                       "requires_confirmation": True, "basis": "source-stated bank activity, not revenue or income"}
@@ -123,8 +144,9 @@ def bank_and_contact_suggestions(rows, answers):
             if coverage:
                 suggested["bank_statement_months"] = coverage
                 sources["bank_statement_months"] = source
-            if coverage == 6 and all(row["nsf_count"] is not None for row in months):
-                suggested["nsf_or_overdraft_count"] = sum(row["nsf_count"] for row in months)
+            recent_six = [row for row in months if row["month"] in sorted(present)[-6:]]
+            if coverage == 6 and all(row["nsf_count"] is not None for row in recent_six):
+                suggested["nsf_or_overdraft_count"] = sum(row["nsf_count"] for row in recent_six)
                 sources["nsf_or_overdraft_count"] = source
     return {"suggested_answers": suggested, "sources": sources, "bank_accounts": accounts,
             "selected_bank_account_key": selected if chosen else None,

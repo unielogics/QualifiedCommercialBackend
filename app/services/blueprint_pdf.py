@@ -258,11 +258,15 @@ def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: d
         source_label += " | " + str(period) + " " + t("months", "meses")
     if source_label:
         b.text(t("Return basis: ", "Base de la declaración: ") + source_label, 8, color=MUTED)
+    input_requirements = [row["input_requirements"] for row in report.get("program_results", []) if row.get("input_requirements")]
+    bank_only = bool(input_requirements) and all(row.get("bank_statements") and not row.get("tax_earnings") and not row.get("reported_revenue") for row in input_requirements)
     for key, label in [
         ("annual_revenue", t("Annual business revenue", "Ingresos anuales del negocio")),
         ("tax_income", t("Reported business income / loss", "Ganancia o pérdida declarada")),
         ("requested_amount", t("2027 borrowing objective", "Objetivo de financiamiento 2027")),
     ]:
+        if bank_only and key in {"annual_revenue", "tax_income"} and facts.get(key) is None:
+            continue
         value = money(facts.get(key))
         b.row(label, t("Pending", "Pendiente") if value == "Pending" else value)
     b.text(
@@ -308,82 +312,101 @@ def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: d
             color=MUTED,
             gap=5,
         )
+        bank = result.get("bank_metrics") or {}
+        if bank.get("months"):
+            b.text(t("Bank period: ", "Período bancario: ") + f"{bank.get('period_start')} - {bank.get('period_end')} ({bank['months']} " + t("months)", "meses)"), 8, color=MUTED, gap=6)
+            for metric, label in [
+                ("average_monthly_deposits", t("Average monthly deposits", "Depósitos mensuales promedio")),
+                ("annualized_eligible_deposits", t("Annualized eligible deposits", "Depósitos elegibles anualizados")),
+                ("average_monthly_withdrawals", t("Average monthly withdrawals", "Retiros mensuales promedio")),
+                ("average_daily_balance", t("Average daily balance", "Saldo diario promedio")),
+                ("average_ending_balance", t("Average ending balance", "Saldo final promedio")),
+                ("negative_balance_days", t("Negative-balance days", "Días con saldo negativo")),
+                ("nsf_or_overdraft_count", t("NSF / overdraft events", "Eventos NSF / sobregiro")),
+            ]:
+                if metric in bank:
+                    b.row(label, str(int(bank[metric])) if metric in {"negative_balance_days", "nsf_or_overdraft_count"} else money(bank[metric]))
         for reason in (result.get("missing_information") or result.get("screening_reasons") or [])[
             :2
         ]:
             b.text(reason, 8, color=MUTED, gap=5)
-    b.section(
-        3,
-        t(
-            "Lending adjustments and next-return planning",
-            "Ajustes crediticios y próxima declaración",
-        ),
-    )
-    for key, label in [
-        ("interest", t("Candidate interest adjustment", "Posible ajuste por intereses")),
-        ("depreciation", t("Candidate depreciation adjustment", "Posible ajuste por depreciación")),
-        ("amortization", t("Candidate amortization adjustment", "Posible ajuste por amortización")),
-    ]:
-        if facts.get(key) is not None:
-            b.row(label, money(facts[key]))
-    b.text(
-        t(
-            "Candidate adjustments require evidence and acceptance under each lender's policy. Filed results remain unchanged.",
-            "Los posibles ajustes requieren evidencia y aceptación según el prestamista. Los resultados declarados se conservan.",
-        ),
-        8,
-        color=MUTED,
-    )
-    b.ensure(92)
-    b.text(
-        str(report.get("forecast_year"))
-        + " | "
-        + t(
-            "Prospective plan for accountant review", "Plan prospectivo para revisión del contador"
-        ),
-        10,
-        True,
-        TEAL,
-    )
-    for program in results:
-        target = program.get("required_annual_earnings")
-        if isinstance(target, dict) and target.get("within_program_amount_limits") is False:
-            b.text(
-                t(
-                    "The requested goal is outside this program's published amount limits. Higher earnings do not remove that limit; review other program options with your team.",
-                    "El objetivo solicitado está fuera de los límites publicados de este programa. Mayores ganancias no eliminan ese límite; revise otras opciones con su equipo.",
-                )
-            )
-        elif isinstance(target, dict) and target.get("minimum") is not None:
-            b.text(
-                str(program.get("program_name") or program.get("program_key"))
-                + ": "
-                + t("required annual earnings ", "ganancias anuales requeridas ")
-                + money(target.get("minimum"))
-                + " - "
-                + money(target.get("maximum")),
-                9,
-            )
-    prospective = report.get("prospective")
-    if prospective:
-        for program in prospective.get("program_results", []):
-            amounts = [
-                r["financing_amount"]
-                for r in program.get("scenarios", [])
-                if isinstance(r.get("financing_amount"), (int, float))
-            ]
-            if amounts:
-                b.row(
-                    t("Conditional future capacity", "Capacidad futura condicional"),
-                    money(min(amounts)) + " - " + money(max(amounts)),
-                )
+    if bank_only:
+        b.section(3, t("Banking preparation and next steps", "Preparación bancaria y próximos pasos"))
+        b.text(t("Review the selected bank period, non-revenue exclusions and enabled bank checks with your accountant or funding team. Tax-profit changes do not change a bank-deposit sizing base.",
+                 "Revise el período bancario, las exclusiones no comerciales y las verificaciones seleccionadas con su contador o equipo financiero. Los cambios en ganancias fiscales no modifican una base de depósitos bancarios."), 9)
     else:
+        b.section(
+            3,
+            t(
+                "Lending adjustments and next-return planning",
+                "Ajustes crediticios y próxima declaración",
+            ),
+        )
+        for key, label in [
+            ("interest", t("Candidate interest adjustment", "Posible ajuste por intereses")),
+            ("depreciation", t("Candidate depreciation adjustment", "Posible ajuste por depreciación")),
+            ("amortization", t("Candidate amortization adjustment", "Posible ajuste por amortización")),
+        ]:
+            if facts.get(key) is not None:
+                b.row(label, money(facts[key]))
         b.text(
             t(
-                "Review a supportable future earnings target with your accountant to explore a conditional scenario. A projection cannot replace a required filed return.",
-                "Revise un objetivo de ganancias futuras justificable con su contador. Una proyección no sustituye una declaración presentada requerida.",
-            )
+                "Candidate adjustments require evidence and acceptance under each lender's policy. Filed results remain unchanged.",
+                "Los posibles ajustes requieren evidencia y aceptación según el prestamista. Los resultados declarados se conservan.",
+            ),
+            8,
+            color=MUTED,
         )
+        b.ensure(92)
+        b.text(
+            str(report.get("forecast_year"))
+            + " | "
+            + t(
+                "Prospective plan for accountant review", "Plan prospectivo para revisión del contador"
+            ),
+            10,
+            True,
+            TEAL,
+        )
+        for program in results:
+            target = program.get("required_annual_earnings")
+            if isinstance(target, dict) and target.get("within_program_amount_limits") is False:
+                b.text(
+                    t(
+                        "The requested goal is outside this program's published amount limits. Higher earnings do not remove that limit; review other program options with your team.",
+                        "El objetivo solicitado está fuera de los límites publicados de este programa. Mayores ganancias no eliminan ese límite; revise otras opciones con su equipo.",
+                    )
+                )
+            elif isinstance(target, dict) and target.get("minimum") is not None:
+                b.text(
+                    str(program.get("program_name") or program.get("program_key"))
+                    + ": "
+                    + t("required annual earnings ", "ganancias anuales requeridas ")
+                    + money(target.get("minimum"))
+                    + " - "
+                    + money(target.get("maximum")),
+                    9,
+                )
+        prospective = report.get("prospective")
+        if prospective:
+            for program in prospective.get("program_results", []):
+                amounts = [
+                    r["financing_amount"]
+                    for r in program.get("scenarios", [])
+                    if isinstance(r.get("financing_amount"), (int, float))
+                ]
+                if amounts:
+                    b.row(
+                        t("Conditional future capacity", "Capacidad futura condicional"),
+                        money(min(amounts)) + " - " + money(max(amounts)),
+                    )
+        else:
+            b.text(
+                t(
+                    "Review a supportable future earnings target with your accountant to explore a conditional scenario. A projection cannot replace a required filed return.",
+                    "Revise un objetivo de ganancias futuras justificable con su contador. Una proyección no sustituye una declaración presentada requerida.",
+                )
+            )
     b.section(
         4,
         t("Action plan and accountant discussion", "Plan de acción y conversación con su contador"),
