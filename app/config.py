@@ -5,7 +5,7 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,12 @@ class Settings(BaseSettings):
     # Database
     database_url: str = Field(default="postgresql+asyncpg://qc:qc@localhost:5432/qc")
     database_url_sync: str = Field(default="postgresql+psycopg://qc:qc@localhost:5432/qc")
+
+    # Manual synthetic-fixture testing only. Never accepts live keys or a custom API host.
+    middesk_sandbox_enabled: bool = False
+    middesk_sandbox_profile_ids: str = ""
+    middesk_sandbox_api_key: SecretStr = SecretStr("")
+    middesk_sandbox_webhook_secret: SecretStr = SecretStr("")
 
     # CORS
     cors_origins: str = (
