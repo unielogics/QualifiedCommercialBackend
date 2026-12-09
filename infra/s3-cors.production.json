@@ -13,7 +13,9 @@
       "AllowedOrigins": [
         "https://app.qualifiedcommercial.com",
         "https://rep.qualifiedcommercial.com",
-        "https://capital.qualifiedcommercial.com"
+        "https://capital.qualifiedcommercial.com",
+        "https://qualifiedcommercial.com",
+        "https://www.qualifiedcommercial.com"
       ],
       "ExposeHeaders": [
         "ETag",
