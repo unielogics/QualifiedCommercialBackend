@@ -254,3 +254,30 @@ def test_pdf_contains_company_support_and_dos_donts():
     assert "support@qualifiedcommercial.com" in text and "275 Huyler St" in text
     assert "Do's and don'ts" in text and "DON'T" in text
     assert "Don't count transfers" in text
+
+
+def test_future_earnings_target_does_not_imply_overriding_a_lender_amount_limit():
+    current = {
+        "program_results": [
+            {
+                "program_key": "limited",
+                "program_name": "Limited program",
+                "scenarios": [],
+                "required_annual_earnings": {
+                    "minimum": 987654,
+                    "maximum": 1234567,
+                    "within_program_amount_limits": False,
+                },
+            }
+        ]
+    }
+    report = service.report_copy({"requested_amount": 5000000}, current, None, "en")
+    doc = fitz.open(
+        stream=render_blueprint_pdf(
+            report, {"name": "Owner"}, "en", datetime(2026, 12, 9, tzinfo=UTC)
+        ),
+        filetype="pdf",
+    )
+    text = "\n".join(page.get_text() for page in doc)
+    assert "outside this program's published amount limits" in text
+    assert "$987,654" not in text and "$1,234,567" not in text

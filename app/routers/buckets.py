@@ -3789,7 +3789,32 @@ async def create_vendor_note(
 @router.get("/request/{token}", response_model=BucketRequestInfoRead)
 async def request_link_info(token: str, db: AsyncSession = Depends(get_db)) -> BucketRequestInfoRead:
     link = await _load_upload_link_or_404(db, token)
+    # Only public display context crosses the PIN gate. Both IDs must bind the
+    # intake to this exact room; a supporting link cannot inherit blueprint mode.
+    context = (await db.execute(
+        select(ApplicationProfile.communication_locale,
+               PublicUnderwritingIntake.preferred_language,
+               PublicUnderwritingIntake.intake_state["experience_mode"].astext)
+        .select_from(PublicUnderwritingIntake)
+        .outerjoin(ApplicationProfile, and_(
+            ApplicationProfile.intake_id == PublicUnderwritingIntake.id,
+            ApplicationProfile.primary_bucket_id == link.bucket_id))
+        .where(PublicUnderwritingIntake.bucket_id == link.bucket_id,
+               PublicUnderwritingIntake.bucket_upload_link_id == link.id,
+               PublicUnderwritingIntake.archived_at.is_(None))
+        .order_by(PublicUnderwritingIntake.created_at.desc()).limit(1)
+    )).first()
+    if context is not None:
+        profile_locale, intake_locale, experience_mode = context
+    else:
+        profile_locale = (await db.execute(select(ApplicationProfile.communication_locale)
+            .where(ApplicationProfile.primary_bucket_id == link.bucket_id)
+            .order_by(ApplicationProfile.created_at.desc()).limit(1))).scalar_one_or_none()
+        intake_locale, experience_mode = None, "application"
+    locale = profile_locale if profile_locale in {"en", "es"} else intake_locale
     return BucketRequestInfoRead(
+        locale=locale if locale in {"en", "es"} else "en",
+        experience_mode="blueprint" if experience_mode == "blueprint" else "application",
         bucket=BucketRequestBucketRead(name=link.bucket.name, client_name=link.bucket.client_name, purpose=link.bucket.purpose),
         recipient_name=link.recipient_name,
         recipient_email=link.recipient_email,

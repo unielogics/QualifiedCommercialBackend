@@ -347,7 +347,14 @@ def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: d
     )
     for program in results:
         target = program.get("required_annual_earnings")
-        if isinstance(target, dict) and target.get("minimum") is not None:
+        if isinstance(target, dict) and target.get("within_program_amount_limits") is False:
+            b.text(
+                t(
+                    "The requested goal is outside this program's published amount limits. Higher earnings do not remove that limit; review other program options with your team.",
+                    "El objetivo solicitado está fuera de los límites publicados de este programa. Mayores ganancias no eliminan ese límite; revise otras opciones con su equipo.",
+                )
+            )
+        elif isinstance(target, dict) and target.get("minimum") is not None:
             b.text(
                 str(program.get("program_name") or program.get("program_key"))
                 + ": "
