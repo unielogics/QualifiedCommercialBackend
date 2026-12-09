@@ -1,0 +1,133 @@
+"""Fixed-host, synthetic-input Middesk sandbox client. No production escape hatch."""
+
+import re
+from urllib.parse import quote
+from uuid import UUID
+
+import httpx
+
+from app.config import get_settings
+
+BASE_URL = "https://api-sandbox.middesk.com/v1"
+MAX_RESPONSE = 2_000_000
+ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+class MiddeskError(Exception):
+    def __init__(self, message: str, *, uncertain: bool = False):
+        super().__init__(message)
+        self.uncertain = uncertain
+
+
+def allowed_profile_ids() -> frozenset[UUID]:
+    values = get_settings().middesk_sandbox_profile_ids
+    try:
+        return frozenset(UUID(value.strip()) for value in values.split(",") if value.strip())
+    except ValueError:
+        return frozenset()
+
+
+def configuration_error() -> str | None:
+    settings = get_settings()
+    if not settings.middesk_sandbox_enabled:
+        return "Middesk sandbox is not enabled."
+    if not allowed_profile_ids():
+        return "A synthetic Middesk sandbox file must be designated."
+    key = settings.middesk_sandbox_api_key.get_secret_value()
+    if not re.fullmatch(r"mk_test_[A-Za-z0-9_-]{8,}", key):
+        return "A Middesk test API key is required. Production keys are not accepted."
+    if not settings.middesk_sandbox_webhook_secret.get_secret_value():
+        return "The Middesk sandbox webhook signing secret is required."
+    return None
+
+
+def fixture_payload(fixture: str, include_ein: bool, external_id: str) -> dict:
+    if fixture not in {"corporation", "ein_mismatch"} or not isinstance(include_ein, bool):
+        raise ValueError("Unsupported sandbox fixture")
+    if not re.fullmatch(r"qc-sandbox-[0-9a-f-]{36}", external_id):
+        raise ValueError("Invalid sandbox correlation")
+    # Official standard-sandbox trigger values. Never read a client profile.
+    payload = {
+        "name": "Corporation",
+        "addresses": [
+            {
+                "address_line1": "223 Grand St.",
+                "city": "New York",
+                "state": "NY",
+                "postal_code": "10013",
+            }
+        ],
+        "external_id": external_id,
+        "unique_external_id": external_id,
+        "orders": [{"product": "business_verification_verify"}],
+    }
+    if include_ein:
+        # 123456789 is the documented Not Found trigger. A non-trigger value
+        # uses the standard sandbox's successful default, never a client EIN.
+        payload["tin"] = {"tin": "110000099" if fixture == "ein_mismatch" else "111111111"}
+    return payload
+
+
+class MiddeskSandboxClient:
+    def __init__(self, *, transport: httpx.AsyncBaseTransport | None = None):
+        reason = configuration_error()
+        if reason:
+            raise MiddeskError(reason)
+        self.key = get_settings().middesk_sandbox_api_key.get_secret_value()
+        self.transport = transport
+
+    async def _request(self, method: str, path: str, *, payload: dict | None = None) -> dict:
+        try:
+            async with httpx.AsyncClient(
+                timeout=15, follow_redirects=False, trust_env=False, transport=self.transport
+            ) as client:
+                response = await client.request(
+                    method,
+                    BASE_URL + path,
+                    headers={"Authorization": f"Bearer {self.key}", "Accept": "application/json"},
+                    json=payload,
+                )
+        except (httpx.TimeoutException, httpx.TransportError):
+            raise MiddeskError(
+                "Middesk sandbox did not confirm the request. Refresh this run; do not submit it again.",
+                uncertain=method == "POST",
+            ) from None
+        if response.status_code >= 500 or response.status_code in {408, 409, 429}:
+            raise MiddeskError(
+                "Middesk sandbox is temporarily unavailable. Refresh this run to reconcile its status.",
+                uncertain=method == "POST",
+            )
+        if response.status_code not in {200, 201}:
+            raise MiddeskError(
+                "Middesk sandbox rejected the request. Check the sandbox account configuration."
+            )
+        if len(response.content) > MAX_RESPONSE:
+            raise MiddeskError(
+                "Middesk sandbox returned an oversized response.", uncertain=method == "POST"
+            )
+        try:
+            data = response.json()
+        except ValueError:
+            raise MiddeskError(
+                "Middesk sandbox returned an invalid response.", uncertain=method == "POST"
+            ) from None
+        if (
+            not isinstance(data, dict)
+            or data.get("object") != "business"
+            or not isinstance(data.get("id"), str)
+            or not ID_PATTERN.fullmatch(data["id"])
+        ):
+            raise MiddeskError(
+                "Middesk sandbox returned an invalid business response.", uncertain=method == "POST"
+            )
+        return data
+
+    async def create(self, fixture: str, include_ein: bool, external_id: str) -> dict:
+        return await self._request(
+            "POST", "/businesses", payload=fixture_payload(fixture, include_ein, external_id)
+        )
+
+    async def retrieve(self, business_id: str) -> dict:
+        if not ID_PATTERN.fullmatch(business_id):
+            raise MiddeskError("Invalid Middesk sandbox business reference.")
+        return await self._request("GET", "/businesses/" + quote(business_id, safe=""))

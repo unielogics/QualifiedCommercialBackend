@@ -1,0 +1,322 @@
+"""Exercise the sandbox provider boundary, signed receiver, and durable run flow."""
+
+import hashlib
+import hmac
+import json
+import os
+from types import SimpleNamespace
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.config import Settings
+from app.db import get_db
+from app.deps import get_current_user
+from app.enums import Role
+from app.models.middesk_sandbox import MiddeskSandboxEvent, MiddeskSandboxRun
+from app.models.user import User
+from app.routers import middesk_sandbox as routes
+from app.services import middesk_sandbox as research
+from app.services import middesk_sandbox_client as provider
+from scripts import middesk_sandbox_webhook as installer
+
+KEY = "mk_test_fixture_only"
+SECRET = "test-configuration-shared-signing-secret"
+DATABASE = "postgresql+asyncpg://qc:qc@127.0.0.1:55484/qc_middesk_sandbox"
+WEBHOOK = "/api/v1/webhooks/middesk/sandbox"
+
+
+@pytest.fixture
+def config(monkeypatch):
+    value = Settings(
+        _env_file=None,
+        middesk_sandbox_enabled=True,
+        middesk_sandbox_profile_ids=str(installer.FIXTURE_PROFILE_ID),
+        middesk_sandbox_api_key=KEY,
+        middesk_sandbox_webhook_secret=SECRET,
+    )
+    monkeypatch.setattr(provider, "get_settings", lambda: value)
+    monkeypatch.setattr(routes, "get_settings", lambda: value)
+    return value
+
+
+def app_with_routes():
+    app = FastAPI()
+    app.include_router(routes.router, prefix="/api/v1")
+    app.include_router(routes.webhook_router, prefix="/api/v1")
+    return app
+
+
+def signed(body: bytes) -> dict:
+    return {
+        "Content-Type": "application/json",
+        "X-Middesk-Signature-256": hmac.new(SECRET.encode(), body, hashlib.sha256).hexdigest(),
+    }
+
+
+async def test_ordinary_profiles_cannot_show_start_or_refresh_sandbox(config):
+    app = app_with_routes()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=Role.SUPER_ADMIN)
+    app.dependency_overrides[get_db] = lambda: None
+    path = f"/api/v1/application-profiles/{uuid4()}/middesk"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.get(path)).json() == {
+            "visible": False,
+            "enabled": False,
+            "disabled_reason": None,
+            "runs": [],
+        }
+        assert (
+            await client.post(
+                path + "/runs", json={"fixture": "corporation", "request_id": str(uuid4())}
+            )
+        ).status_code == 404
+        assert (await client.post(path + f"/runs/{uuid4()}/refresh")).status_code == 404
+        config.middesk_sandbox_profile_ids += ",bad-profile-id"
+        assert provider.allowed_profile_ids() == frozenset()
+        assert provider.configuration_error() is not None
+        assert (
+            await client.get(f"/api/v1/application-profiles/{installer.FIXTURE_PROFILE_ID}/middesk")
+        ).json()["visible"] is False
+
+
+async def test_signed_raw_body_and_ignored_event(config):
+    app = app_with_routes()
+    app.dependency_overrides[get_db] = lambda: None
+    raw = b'{ "object":"event", "id":"probe", "type":"qc.sandbox_probe" }'
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        assert (await client.post(WEBHOOK, content=raw)).status_code == 403
+        assert (
+            await client.post(WEBHOOK, content=raw + b"\n", headers=signed(raw))
+        ).status_code == 403
+        malformed = b'{"type":[]}'
+        assert (
+            await client.post(WEBHOOK, content=malformed, headers=signed(malformed))
+        ).status_code == 400
+        reply = await client.post(WEBHOOK, content=raw, headers=signed(raw))
+        assert reply.status_code == 200
+        assert reply.json() == {"received": True, "ignored": True}
+        config.middesk_sandbox_enabled = False
+        assert (await client.post(WEBHOOK, content=raw, headers=signed(raw))).status_code == 503
+
+
+async def test_only_sandbox_key_and_fixture_values_reach_provider(config):
+    payloads = []
+
+    def respond(request):
+        assert str(request.url) == "https://api-sandbox.middesk.com/v1/businesses"
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        payloads.append(json.loads(request.content))
+        return httpx.Response(201, json={"object": "business", "id": "fixture-id"})
+
+    client = provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
+    external_id = f"qc-sandbox-{uuid4()}"
+    await client.create("corporation", False, external_id)
+    await client.create("ein_mismatch", True, external_id)
+    assert payloads[0] == {
+        "name": "Corporation",
+        "addresses": [
+            {
+                "address_line1": "223 Grand St.",
+                "city": "New York",
+                "state": "NY",
+                "postal_code": "10013",
+            }
+        ],
+        "external_id": external_id,
+        "unique_external_id": external_id,
+        "orders": [{"product": "business_verification_verify"}],
+    }
+    assert payloads[1]["tin"] == {"tin": "110000099"}
+    config.middesk_sandbox_api_key = Settings(
+        _env_file=None, middesk_sandbox_api_key="mk_live_fixture"
+    ).middesk_sandbox_api_key
+    with pytest.raises(provider.MiddeskError, match="test API key"):
+        provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
+
+
+def test_stale_status_cannot_undo_completed_report():
+    stamp = research.now()
+    record = MiddeskSandboxRun(
+        status="completed",
+        external_id="fixture",
+        provider_business_id="id",
+        provider_updated_at=stamp,
+        refreshed_at=stamp,
+        include_ein=False,
+        findings=[],
+    )
+    research.apply_snapshot(
+        record,
+        {"id": "id", "status": "open", "external_id": "fixture", "updated_at": stamp.isoformat()},
+    )
+    assert record.status == "completed"
+
+
+def test_registration_probes_and_reuses_existing_sandbox_hook(monkeypatch):
+    import dotenv
+
+    callback = "https://fixture.example.test" + WEBHOOK
+    calls = []
+    created = []
+    monkeypatch.setattr(dotenv, "dotenv_values", lambda _: {})
+    monkeypatch.setenv("MIDDESK_SANDBOX_API_KEY", KEY)
+    monkeypatch.setenv("MIDDESK_SANDBOX_WEBHOOK_SECRET", SECRET)
+
+    def respond(request):
+        calls.append((request.method, request.url.host))
+        if request.url.host == "fixture.example.test":
+            assert "authorization" not in request.headers
+            signature = request.headers.get("x-middesk-signature-256")
+            if not signature:
+                return httpx.Response(403)
+            assert signature == signed(request.content)["X-Middesk-Signature-256"]
+            return httpx.Response(200, json={"received": True, "ignored": True})
+        assert request.url.host == "api-sandbox.middesk.com"
+        assert request.url.path == "/v1/webhooks"
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": created})
+        data = json.loads(request.content)
+        assert data["secret"] == SECRET
+        assert data["include"] == "identifiers"
+        assert data["enabled_events"] == list(installer.EVENTS)
+        created.append({"id": "hook", "url": data["url"], "enabled_events": data["enabled_events"]})
+        return httpx.Response(201, json={"id": "hook"})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(
+        installer.httpx,
+        "Client",
+        lambda **kw: client_type(transport=httpx.MockTransport(respond), **kw),
+    )
+    installer.register(callback)
+    installer.register(callback)
+    assert sum(call == ("POST", "api-sandbox.middesk.com") for call in calls) == 1
+    assert created[0]["url"] == callback
+
+
+@pytest.mark.skipif(
+    os.environ.get("QC_MIDDESK_LOCAL_PG_TEST") != "1",
+    reason="requires the seeded local sandbox database",
+)
+async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch):
+    engine = create_async_engine(DATABASE)
+    operator_id = uuid5(NAMESPACE_URL, "qc-middesk-sandbox/operator")
+    profile_id = uuid5(NAMESPACE_URL, "qc-middesk-sandbox/profile")
+    path = f"/api/v1/application-profiles/{profile_id}/middesk"
+    calls = []
+    status = "pending"
+    external_id = None
+    business_id = str(uuid4())
+
+    def respond(request):
+        nonlocal external_id
+        assert request.url.host == "api-sandbox.middesk.com"
+        calls.append(request.method)
+        if request.method == "POST":
+            external_id = json.loads(request.content)["external_id"]
+        return httpx.Response(
+            201 if request.method == "POST" else 200,
+            json={
+                "object": "business",
+                "id": business_id,
+                "external_id": external_id,
+                "status": status,
+                "updated_at": research.now().isoformat(),
+                "review": {
+                    "tasks": [
+                        {"key": "name", "category": "name", "status": "success"},
+                        {"key": "address", "category": "address", "status": "success"},
+                        {"key": "sos_active", "category": "sos", "status": "success"},
+                    ]
+                },
+            },
+        )
+
+    monkeypatch.setattr(
+        research,
+        "MiddeskSandboxClient",
+        lambda: provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond)),
+    )
+    try:
+        async with engine.connect() as connection, connection.begin() as rollback:
+            session = async_sessionmaker(
+                bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+            )
+            async with session() as db:
+                app = app_with_routes()
+                operator = await db.get(User, operator_id)
+                assert operator is not None, "Run the local sandbox seed first"
+                app.dependency_overrides[get_current_user] = lambda: operator
+                app.dependency_overrides[get_db] = lambda: db
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    opts = {
+                        "fixture": "corporation",
+                        "include_ein": False,
+                        "request_id": str(uuid4()),
+                    }
+                    assert (
+                        await client.post(
+                            path + "/runs", json={**opts, "legal_name": "Must never be accepted"}
+                        )
+                    ).status_code == 422
+                    first = await client.post(path + "/runs", json=opts)
+                    assert first.status_code == 200, first.text
+                    run = first.json()
+                    assert run["status"] == "pending"
+                    assert (await client.post(path + "/runs", json=opts)).json()["id"] == run["id"]
+                    assert (
+                        await client.post(path + "/runs", json={**opts, "request_id": str(uuid4())})
+                    ).status_code == 409
+                    raw = json.dumps(
+                        {
+                            "id": str(uuid4()),
+                            "type": "business.updated",
+                            "data": {
+                                "object": {
+                                    "id": business_id,
+                                    "external_id": external_id,
+                                }
+                            },
+                        }
+                    ).encode()
+                    for _ in range(2):
+                        assert (
+                            await client.post(WEBHOOK, content=raw, headers=signed(raw))
+                        ).status_code == 200
+                    inbox = (
+                        await db.scalars(
+                            select(MiddeskSandboxEvent).where(
+                                MiddeskSandboxEvent.provider_business_id == business_id
+                            )
+                        )
+                    ).one()
+                    assert inbox.status == "pending"
+                    status = "in_review"
+                    await research.process_event(db, inbox.id)
+                    await research.process_event(db, inbox.id)
+                    updated = await client.get(path)
+                    assert updated.json()["runs"][0]["status"] == "completed"
+                    assert calls == ["POST", "GET"]
+                    assert (
+                        await db.scalar(
+                            select(func.count())
+                            .select_from(MiddeskSandboxRun)
+                            .where(MiddeskSandboxRun.provider_business_id == business_id)
+                        )
+                    ) == 1
+                await db.close()
+            await rollback.rollback()
+    finally:
+        await engine.dispose()

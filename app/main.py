@@ -102,6 +102,7 @@ from app.routers import (
     merchant_offers,
     messages,
     meta,
+    middesk_sandbox,
     notifications,
     operating_plan,
     operator_files,
@@ -447,5 +448,7 @@ for r in [
     worksheets.router,  # /public/worksheets/{token} — no auth on any route
     worksheets.staff_router,  # the desk's live worksheet stream and cursor
     webhooks_router.router,
+    middesk_sandbox.router,
+    middesk_sandbox.webhook_router,
 ]:
     app.include_router(r, prefix=api_prefix, dependencies=[Depends(blueprint_capability_guard)])
