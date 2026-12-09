@@ -318,7 +318,11 @@ async def resume(db, email, request):
         await db.commit()
         origin = getattr(get_settings(), "resource_marketing_url", "https://qualifiedcommercial.com").rstrip("/")
         locale = str(intake.preferred_language or "en")
-        path = "/es/funding-playbook" if locale == "es" else "/funding-playbook"
+        locale_prefix = "/es" if locale == "es" else ""
+        # Legacy sessions must work while the public site is still being released.
+        page = ("/funding-playbook" if data.get("answers", {}).get("public_flow_version") == 2
+                else "/business-funding-check?goal=term_loan")
+        path = locale_prefix + page
         url = origin + path + "#blueprint=" + token
         draft = outbox.Draft(to=intake.email, subject="Your capital blueprint access" if locale != "es" else "Acceso a su plan de capital",
             body_text=("Continúe su plan guardado y agregue documentos cuando esté listo. Este enlace no incluye el PIN de su sala.\n\n" + url
