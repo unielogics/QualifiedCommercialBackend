@@ -27,25 +27,25 @@ def source(facts, content_hash="same", analysis_hash="same"):
 
 async def test_real_key_facts_shape_produces_source_bound_suggestions():
     file, analysis = source({"gross_receipts": 250000, "ordinary_business_income": 32000,
-                             "tax_year": 2025, "tax_form": "1120S", "depreciation": 5000})
+                             "tax_year": 2025, "tax_form": "1120s", "depreciation": 5000})
     db = Mock(execute=AsyncMock(return_value=results([(file, analysis)])))
     data = await reports.suggested_evidence(db, SimpleNamespace(bucket_id=uuid4(), intake_state={}))
     assert data["suggested_answers"] == {"annual_revenue": 250000, "tax_income": 32000,
-        "tax_year": 2025, "tax_form": "1120S", "depreciation": 5000}
+        "tax_year": 2025, "tax_form": "1120s", "depreciation": 5000}
     assert data["sources"]["annual_revenue"]["page"] == 1
     assert data["sources"]["tax_income"]["requires_confirmation"]
     assert data["selected_source_file_id"] == str(file.id)
 
 
 async def test_missing_fields_are_never_filled_from_a_different_return():
-    current = source({"gross_receipts": 250000, "tax_year": 2025})
-    older = source({"ordinary_business_income": 90000, "tax_year": 2024, "depreciation": 70000})
+    current = source({"gross_receipts": 250000, "tax_year": 2025, "tax_form": "1120S"})
+    older = source({"ordinary_business_income": 90000, "tax_year": 2024, "depreciation": 70000, "tax_form": "1120S"})
     db = Mock(execute=AsyncMock(return_value=results([current, older])))
     data = await reports.suggested_evidence(db, SimpleNamespace(bucket_id=uuid4(), intake_state={}))
     assert data["suggested_answers"]["tax_year"] == 2025
     assert "tax_income" not in data["suggested_answers"] and "depreciation" not in data["suggested_answers"]
-    assert data["selection_required"] is True
-    assert data["sources"]["tax_year"]["conflicting"] is True
+    assert data["selection_required"] is False
+    assert data["tax_evidence"]["status"] == "ready"
 
 
 async def test_superseded_file_analysis_cannot_supply_new_snapshot_numbers():

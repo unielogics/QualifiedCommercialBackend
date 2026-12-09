@@ -128,7 +128,7 @@ class Brief:
             for word in paragraph.split():
                 chunk = ""
                 for char in word:
-                    if fitz.get_text_length(chunk + char, fontname=font, fontsize=size) > 518:
+                    if fitz.get_text_length(chunk + char, fontname=font, fontsize=size) > 500:
                         words.append(chunk)
                         chunk = char
                     else:
@@ -137,7 +137,7 @@ class Brief:
             line = ""
             for word in words:
                 candidate = f"{line} {word}".strip()
-                if fitz.get_text_length(candidate, fontname=font, fontsize=size) > 518 and line:
+                if fitz.get_text_length(candidate, fontname=font, fontsize=size) > 500 and line:
                     lines.append(line)
                     line = word
                 else:
@@ -221,6 +221,89 @@ def _dos_donts(brief, number, *, bank_only=False):
             ),
         ]
     )
+
+
+def _accountant_worksheet(brief, worksheet, number):
+    """Render the data contract without squeezing long bilingual labels into rows."""
+    if not worksheet:
+        return False
+    b, t = brief, brief.t
+    b.section(number, t("Accountant worksheet", "Hoja para su contador"))
+    b.text(worksheet.get("summary"), 9)
+    states = {"pending": t("Pending", "Pendiente"), "conflict": t("Review", "Revisar"),
+              "confirmed": t("Confirmed input", "Dato confirmado"), "calculated": t("Calculated", "Calculado")}
+
+    def display(row, key="value"):
+        value = row.get(key)
+        if value is None:
+            return t("Pending", "Pendiente")
+        if row.get("unit") == "currency":
+            return money(value)
+        if row.get("unit") == "count":
+            return str(int(value))
+        return {"1120s": "1120-S", "schedule_c": "Schedule C"}.get(str(value), str(value))
+
+    for section in worksheet.get("sections", []):
+        b.ensure(60)
+        b.text(section.get("title"), 10, True, TEAL, gap=4)
+        b.text(section.get("period_label"), 8, color=MUTED, gap=7)
+        monthly = {}
+        for row in section.get("rows", []):
+            if section.get("key") == "bank_reconciliation" and not row["key"].startswith("total_"):
+                month = row["label"].split(" | ", 1)[0]
+                monthly.setdefault(month, []).append(row)
+                continue
+            b.text(str(row.get("label")) + ": " + display(row) + " | " + states.get(row.get("state"), ""), 8.8, gap=4)
+            if row.get("state") == "conflict" and "source_value" in row:
+                b.text(t("Selected source: ", "Fuente seleccionada: ") + display(row, "source_value"), 8, color=TEAL, gap=3)
+            for source in row.get("sources", []):
+                parts = [source.get("reference"), source.get("form")]
+                if source.get("page"):
+                    parts.append(t("page ", "página ") + str(source["page"]))
+                if source.get("line"):
+                    parts.append(t("line ", "línea ") + str(source["line"]))
+                b.text(" | ".join(str(part) for part in parts if part), 7.4, color=MUTED, gap=4)
+        if monthly:
+            b.text(t("Month | Gross deposits | Non-sales inflows | Eligible deposits", "Mes | Depósitos brutos | Entradas no comerciales | Depósitos elegibles"), 8, True, gap=5)
+            for month, rows in monthly.items():
+                b.text(month + " | " + " | ".join(display(row) for row in rows)
+                       + (" | " + t("Review", "Revisar") if any(row["state"] == "conflict" for row in rows) else ""), 8.5, gap=4)
+            if any(row.get("sources") for row in section.get("rows", [])):
+                b.text(t("Bank source 1: matched current analysis; values still require owner and accountant review.", "Fuente bancaria 1: análisis actual coincidente; las cifras requieren revisión del titular y contador."), 7.8, color=MUTED, gap=5)
+        for note in section.get("notes", []):
+            b.text(note, 8, color=MUTED, gap=7)
+    if worksheet.get("conflicts"):
+        b.text(t("Resolve before relying on the figures", "Resuelva antes de usar las cifras"), 10, True, TEAL, gap=5)
+        for issue in worksheet["conflicts"]:
+            b.text(str(issue.get("label")) + ": " + str(issue.get("detail")), 8.4, gap=5)
+    if worksheet.get("next_return_targets"):
+        b.ensure(65)
+        b.text(t("Hypothetical next-return earnings discussion", "Conversación hipotética sobre ganancias futuras"), 10, True, TEAL, gap=6)
+        numeric_targets = [target for target in worksheet["next_return_targets"] if target.get("target_earnings_min") is not None]
+        pending_count = worksheet.get("pending_program_count", len(worksheet["next_return_targets"]) - len(numeric_targets))
+        if pending_count:
+            b.text(str(pending_count) + t(" program(s) remain pending for this goal. No earnings target is invented where approved policy, amount limits or annual facts are missing. Review the program statuses in the conditional scenarios section.",
+                                        " programa(s) siguen pendientes para este objetivo. No se inventan objetivos cuando faltan políticas, límites o datos anuales. Revise los estados en la sección de escenarios condicionales."), 8.3, color=MUTED, gap=8)
+        for target in numeric_targets:
+            b.ensure(70)
+            b.text(str(target.get("program_name") or target.get("program_key")), 9, True, gap=4)
+            if target.get("target_earnings_min") is not None:
+                b.text(t("Required qualifying annual earnings: ", "Ganancias anuales elegibles requeridas: ")
+                       + money(target["target_earnings_min"]) + " - " + money(target["target_earnings_max"]), 8.7, gap=4)
+            if target.get("additional_earnings_needed_min") is not None:
+                b.text(t("Additional qualifying earnings versus current inputs: ", "Ganancias elegibles adicionales frente a datos actuales: ")
+                       + money(target["additional_earnings_needed_min"]) + " - " + money(target["additional_earnings_needed_max"]), 8.7, gap=4)
+            b.text(t("Policy ", "Política ") + str(target.get("criteria_version") or "-") + " | "
+                   + t("Terms ", "Términos ") + str(target.get("terms_version") or "-"), 7.6, color=MUTED, gap=4)
+            b.text(target.get("note"), 8, color=MUTED, gap=8)
+    b.text(t("Bring these questions to your accountant", "Lleve estas preguntas a su contador"), 10, True, TEAL, gap=6)
+    for prompt in worksheet.get("review_prompts", []):
+        b.ensure(55)
+        b.text(prompt.get("title"), 8.8, True, gap=3)
+        b.text(prompt.get("detail"), 8.3, gap=7)
+    for disclosure in worksheet.get("disclosures", []):
+        b.text(disclosure, 7.8, color=MUTED, gap=5)
+    return True
 
 
 def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: datetime) -> bytes:
@@ -407,16 +490,19 @@ def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: d
                     "Revise un objetivo de ganancias futuras justificable con su contador. Una proyección no sustituye una declaración presentada requerida.",
                 )
             )
+    has_worksheet = _accountant_worksheet(b, report.get("accountant_worksheet"), 4)
     b.section(
-        4,
+        5 if has_worksheet else 4,
         t("Action plan and accountant discussion", "Plan de acción y conversación con su contador"),
     )
     b.bullets(
         [a.get("label", "") if isinstance(a, dict) else str(a) for a in report.get("actions", [])]
     )
-    b.bullets(report.get("accountant_guide", []))
-    _dos_donts(b, 5, bank_only=bank_only)
-    b.section(6, t("Resources and support", "Recursos y asistencia"))
+    # The personalized worksheet already contains the accountant review guide.
+    if not has_worksheet:
+        b.bullets(report.get("accountant_guide", []))
+    _dos_donts(b, 6 if has_worksheet else 5, bank_only=bank_only)
+    b.section(7 if has_worksheet else 6, t("Resources and support", "Recursos y asistencia"))
     for item in report.get("resources", []):
         b.ensure(35)
         top = b.y - 10

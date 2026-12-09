@@ -46,7 +46,8 @@ def planning_year(answers: dict) -> int:
     )
 
 
-def report_copy(answers: dict, current: dict, prospective: dict | None, locale: str) -> dict:
+def report_copy(answers: dict, current: dict, prospective: dict | None, locale: str, *, evidence: dict | None = None) -> dict:
+    from app.services.blueprint_accountant import accountant_worksheet
     es = locale == "es"
 
     def t(en, spanish):
@@ -230,7 +231,12 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
             t("Separate business receipts from transfers and borrowed funds. Unselected metrics do not become requirements for this program.",
               "Separe los cobros comerciales de transferencias y fondos prestados. Las métricas no seleccionadas no son requisitos de este programa."),
         ],
+        "accountant_worksheet": accountant_worksheet(answers, current, evidence, locale=locale),
         "resources": [
+            {
+                "label": t("Download the funding blueprint workbook (English PDF)", "Descargue el cuaderno de preparación financiera (PDF en inglés)"),
+                "url": "https://qualifiedcommercial.com/resources/funding-blueprint.pdf",
+            },
             {
                 "label": t(
                     "Download the funding preparation guide (PDF)",
@@ -255,10 +261,27 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
         ],
         "disclosures": [
             t(
-                "Modeled capacity is educational and conditional. It is not approval, a credit decisión or an offer.",
-                "La capacidad estimada es educativa y condicional. No es aprobacion, decisión crediticia ni oferta.",
+                "Modeled capacity uses owner-confirmed assessment inputs and is educational and conditional. Source discrepancies require review; it is not verified underwriting EBITDA, approval, a credit decision or an offer.",
+                "La capacidad estimada usa datos confirmados por el titular y es educativa y condicional. Las diferencias con fuentes requieren revisión; no es EBITDA verificado, aprobación, decisión crediticia ni oferta.",
             )
         ],
+    }
+
+
+def prospective_answers(answers: dict) -> dict | None:
+    """The UI asks for hypothetical full-year profit, not a historical return edit."""
+    if answers.get("planned_tax_income") is None:
+        return None
+    return {
+        **answers,
+        "tax_income": answers["planned_tax_income"],
+        "tax_year": planning_year(answers),
+        "period_months": 12,
+        "scenario_basis": "prospective",
+        # Each forecast value needs its own explicit support. Current debts and
+        # selected bank constraints remain held constant for this illustration.
+        "annual_revenue": answers.get("planned_annual_revenue"),
+        **{key: answers.get("planned_" + key) for key in ("interest", "depreciation", "amortization")},
     }
 
 
@@ -279,18 +302,12 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
     answers = dict(draft.get("answers") or {})
     current = await build_blueprint_program_report(db, answers)
     prospective = None
-    if answers.get("planned_tax_income") is not None:
-        planned = {
-            **answers,
-            "tax_income": answers["planned_tax_income"],
-            "tax_year": planning_year(answers),
-            "scenario_basis": "prospective",
-        }
-        if answers.get("planned_annual_revenue") is not None:
-            planned["annual_revenue"] = answers["planned_annual_revenue"]
+    planned = prospective_answers(answers)
+    if planned is not None:
         prospective = await build_blueprint_program_report(db, planned)
         prospective = {**prospective, "conditional": True, "requires_accountant_review": True}
-    report = report_copy(answers, current, prospective, intake.preferred_language)
+    evidence = await suggested_evidence(db, intake)
+    report = report_copy(answers, current, prospective, intake.preferred_language, evidence=evidence)
     from pydantic import ValidationError
 
     from app.models.app_settings import AppSettings
@@ -493,122 +510,18 @@ async def suggested_evidence(db, intake):
             .order_by(BucketFile.created_at.desc(), BucketFileAnalysis.analyzed_at.desc())
         )
     ).all()
-    result, sources, files, seen = {}, {}, [], set()
-    aliases = {
-        "annual_revenue": (
-            "gross_receipts",
-            "gross_receipts_or_sales",
-            "annual_revenue",
-            "revenue",
-        ),
-        "tax_income": (
-            "ordinary_business_income",
-            "ordinary_business_income_loss",
-            "net_profit",
-            "taxable_income",
-            "net_income",
-        ),
-        "interest": ("interest", "interest_expense"),
-        "depreciation": ("depreciation", "depreciation_expense"),
-        "amortization": ("amortization",),
-        "tax_year": ("tax_year", "year"),
-        "tax_form": ("tax_form", "form", "form_type"),
-    }
-    import math
-
-    processing = False
-    selected_source = None
-    additional_sources = []
-    for file, analysis in rows:
-        if file.id in seen:
-            continue
-        seen.add(file.id)
-        files.append(
-            {
-                "id": str(file.id),
-                "file_name": file.file_name,
-                "status": analysis.status if analysis else "pending",
-            }
-        )
-        if analysis is None or analysis.status in {"pending", "queued", "running", "processing"}:
-            processing = True
-        if (
-            not analysis
-            or analysis.classification != "tax_return"
-            or analysis.status not in {"completed", "complete", "ready"}
-            or (file.content_hash and analysis.content_hash != file.content_hash)
-        ):
-            continue
-        data = analysis.analysis or {}
-        candidates = [data] + [
-            data[key]
-            for key in (
-                "key_facts",
-                "facts",
-                "financial_facts",
-                "financials",
-                "tax_return",
-                "extracted_facts",
-            )
-            if isinstance(data.get(key), dict)
-        ]
-        values, provenance = {}, {}
-        for target, keys in aliases.items():
-            for facts in candidates:
-                source_key = next((key for key in keys if facts.get(key) is not None), None)
-                if source_key is None:
-                    continue
-                raw = facts[source_key]
-                value = raw.get("value") if isinstance(raw, dict) else raw
-                if value is None:
-                    continue
-                if target == "tax_form":
-                    if not isinstance(value, str):
-                        continue
-                    value = value[:80]
-                elif (
-                    not isinstance(value, (int, float))
-                    or isinstance(value, bool)
-                    or not math.isfinite(value)
-                ):
-                    continue
-                citations = (data.get("fact_citations") or {}).get(source_key) or []
-                citation = citations[0] if citations and isinstance(citations[0], dict) else {}
-                values[target] = value
-                provenance[target] = {
-                    "file_id": str(file.id),
-                    "fact_key": source_key,
-                    "page": raw.get("page") if isinstance(raw, dict) else citation.get("page"),
-                    "line_label": citation.get("line_label"),
-                    "requires_confirmation": True,
-                }
-                break
-        if not any(key in values for key in ("annual_revenue", "tax_income")):
-            continue
-        if selected_source is None:
-            # One return supplies a suggestion set. Never fill its gaps from a different year/entity.
-            selected_source = str(file.id)
-            result.update(values)
-            sources.update(provenance)
-        else:
-            additional_sources.append(str(file.id))
-            for target in values.keys() & result.keys():
-                if result[target] != values[target]:
-                    sources[target]["conflicting"] = True
     from app.services.blueprint_evidence import bank_and_contact_suggestions
+    from app.services.blueprint_tax_evidence import tax_suggestions
 
-    bank = bank_and_contact_suggestions(
-        rows, ((intake.intake_state or {}).get("blueprint") or {}).get("answers") or {}
-    )
+    state = intake.intake_state or {}
+    answers = (state.get("blueprint") or {}).get("answers") or {}
+    contact = (state.get("blueprint") or {}).get("contact") or state.get("contact") or {}
+    tax = tax_suggestions(rows, answers, business_name=getattr(intake, "business_name", None) or contact.get("business_name") or answers.get("business_name"))
+    bank = bank_and_contact_suggestions(rows, answers)
     return {
-        **bank,
-        "suggested_answers": {**result, **bank["suggested_answers"]},
-        "sources": {**sources, **bank["sources"]},
-        "files": files,
-        "processing": processing,
-        "selected_source_file_id": selected_source,
-        "additional_tax_returns": additional_sources,
-        "selection_required": bool(additional_sources),
+        **tax, **bank,
+        "suggested_answers": {**tax["suggested_answers"], **bank["suggested_answers"]},
+        "sources": {**tax["sources"], **bank["sources"]},
     }
 
 
