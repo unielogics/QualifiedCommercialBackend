@@ -145,6 +145,13 @@ class Settings(BaseSettings):
     provider_secrets_kms_key_id: str = ""
     provider_secrets_encryption_key: str = ""
 
+    # Quidity credentials are deployment-managed and never sent to a frontend.
+    # Sandbox is the default. Sensitive snapshots use the existing private
+    # file-key/SSE-KMS storage (s3_bucket + buckets_kms_key_id), never a dev key.
+    quidity_partner_api_key: str = ""
+    quidity_partner_base_url: str = "https://portal.quidity.fund/api/partner/sandbox/v1"
+    quidity_public_enabled: bool = False
+
     # FRED (Federal Reserve Economic Data) — daily index pull
     # Get a key at https://fred.stlouisfed.org/docs/api/api_key.html
     fred_api_key: str = ""

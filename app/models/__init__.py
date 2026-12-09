@@ -15,6 +15,7 @@ from app.models.communication_dispatch import CommunicationDispatch  # noqa: F40
 from app.models.loan_economics import LoanFeePolicy, ServicingClientCredit  # noqa: F401
 from app.models.resource_assessment import ResourceAssessment  # noqa: F401
 from app.models.secure_ssn import SecureSsn, SecureSsnAccess  # noqa: F401
+from app.models.quidity_submission import QuiditySubmission  # noqa: F401
 from app.models.operator_attention import OperatorAttentionControl, OperatorAttentionEvent  # noqa: F401
 from app.models.document_file_version import DocumentFileVersion  # noqa: F401
 from app.models.admin_activity import AdminActivitySeen, AdminDigestState  # noqa: F401
