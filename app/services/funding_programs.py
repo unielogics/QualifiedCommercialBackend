@@ -613,6 +613,10 @@ async def admin_catalog(db: AsyncSession) -> list[FundingProgramCatalogItem]:
                 updated_at=row.updated_at,
             )
         )
+    from app.services.blueprint_programs import program_readiness
+
+    for item in result:
+        item.blueprint_readiness = program_readiness(item)
     return result
 
 
@@ -646,6 +650,7 @@ async def create_commercial_terms(
         pricing_basis=payload.pricing_basis,
         minimum_pricing=payload.minimum_pricing,
         maximum_pricing=payload.maximum_pricing,
+        analysis_config=payload.analysis_config.model_dump(mode="json") if payload.analysis_config else None,
         qc_fee_cap_percent=payload.qc_fee_cap_percent,
         qc_fee_default_percent=payload.qc_fee_default_percent,
         disclosures=[item.strip() for item in payload.disclosures if item.strip()],

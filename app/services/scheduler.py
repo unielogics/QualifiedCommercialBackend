@@ -187,6 +187,12 @@ def start_scheduler() -> None:
         id="resource_nurture", replace_existing=True, coalesce=True, max_instances=1,
     )
 
+    from app.services.blueprint_reports import drain_pending as drain_blueprints
+    scheduler.add_job(
+        _wrap(drain_blueprints), "interval", seconds=30,
+        id="blueprint_reports", replace_existing=True, coalesce=True, max_instances=1,
+    )
+
     from app.services.chatgpt_product_feed import drain_pending as drain_chatgpt_feed
 
     scheduler.add_job(

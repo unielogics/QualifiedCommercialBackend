@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -45,12 +46,34 @@ async def list_public_funding_programs(
     return await public_funding_programs.public_catalog(db)
 
 
+class PublicTermQuote(BaseModel):
+    program_key: str = Field(min_length=2, max_length=64)
+    requested_amount: float = Field(gt=0, le=1e12, allow_inf_nan=False)
+    annual_revenue: float | None = Field(default=None, ge=0, le=1e12, allow_inf_nan=False)
+
+
+@public_router.post("/term-quote")
+async def public_term_quote(payload: PublicTermQuote, db: AsyncSession = Depends(get_db)):
+    from app.services.blueprint_programs import quote_program
+
+    return await quote_program(db, payload.program_key, payload.requested_amount, payload.annual_revenue)
+
+
 @admin_router.get("", response_model=list[FundingProgramCatalogItem])
 async def list_admin_funding_programs(
     _: User = Depends(require_role(Role.SUPER_ADMIN)),
     db: AsyncSession = Depends(get_db),
 ) -> list[FundingProgramCatalogItem]:
     return await funding_programs.admin_catalog(db)
+
+
+@admin_router.get("/blueprint-health")
+async def blueprint_configuration_health(
+    _: User = Depends(require_role(Role.SUPER_ADMIN)), db: AsyncSession = Depends(get_db),
+):
+    from app.services.blueprint_programs import configuration_health
+
+    return await configuration_health(db)
 
 
 @admin_router.get("/{program_key}/baseline", response_model=FundingProgramBaselineRead)

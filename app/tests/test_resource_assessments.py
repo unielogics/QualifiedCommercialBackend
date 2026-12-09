@@ -37,6 +37,10 @@ def settings(monkeypatch):
     service._LAST_CAPTURE.clear()
     monkeypatch.setattr(service, "get_settings", lambda: SimpleNamespace(resource_token_secret="fictional-test-resource-secret",
         clerk_secret_key="", provider_secrets_encryption_key=""))
+    builder = AsyncMock(return_value={"version": "published_term_programs_v1", "scenarios": [],
+        "assumptions": {"source": "published_program_versions"}, "status": "needs_information"})
+    monkeypatch.setattr("app.services.blueprint_programs.build_blueprint_program_report", builder)
+    return builder
 
 
 def application(db):
@@ -124,7 +128,7 @@ async def test_capability_scope_expiry_and_email_are_enforced():
     assert error.value.status_code == 404
 
 
-async def test_handoff_exposes_only_capture_data_and_report_retains_adjustments(monkeypatch):
+async def test_handoff_exposes_only_capture_data_and_term_report_uses_published_rules(monkeypatch, settings):
     row = SimpleNamespace(goal="term_loan", locale="es", contact={"name": "Submitted"}, answers={}, attribution={},
                           assumptions={"term_months": 72}, report={})
     monkeypatch.setattr(service, "resolve", AsyncMock(return_value=row))
@@ -135,7 +139,8 @@ async def test_handoff_exposes_only_capture_data_and_report_retains_adjustments(
         assert result.headers["cache-control"] == "no-store"
         report = await client.post("/api/v1/public/resources/report", json={"resource_token": "a" * 97})
     assert report.status_code == 200
-    assert report.json()["report"]["assumptions"]["term_months"] == 72
+    assert report.json()["report"]["assumptions"] == {"source": "published_program_versions"}
+    settings.assert_awaited_once_with(db, {})
 
 
 async def test_actual_start_stops_every_pending_same_client_assessment():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -45,6 +45,7 @@ from app.routers import (
     arf,
     auth,
     billing,
+    blueprint_reports,
     brokers,
     buckets,
     business_capital,
@@ -110,6 +111,7 @@ from app.routers import (
     payments,
     prequal,
     production_packages,
+    public_blueprints,
     public_business_intake,
     public_links,
     public_payments,
@@ -155,6 +157,7 @@ from app.routers import (
     webhooks as webhooks_router,
 )
 from app.server_errors import server_error_response
+from app.services.blueprint_capabilities import guard as blueprint_capability_guard
 from app.services.marketing_permission_logs import protect_permission_logs
 
 settings = get_settings()
@@ -304,6 +307,9 @@ for r in [
     business_capital.public_router,
     mca_leads.router,
     public_resources.router,
+    public_blueprints.router,
+    blueprint_reports.router,
+    public_blueprints.staff_router,
     public_business_intake.router,
     resource_nurture_routes.router,
     arf.admin_router,
@@ -442,4 +448,4 @@ for r in [
     worksheets.staff_router,  # the desk's live worksheet stream and cursor
     webhooks_router.router,
 ]:
-    app.include_router(r, prefix=api_prefix)
+    app.include_router(r, prefix=api_prefix, dependencies=[Depends(blueprint_capability_guard)])

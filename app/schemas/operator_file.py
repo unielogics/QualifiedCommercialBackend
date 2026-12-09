@@ -25,6 +25,7 @@ UnifiedOrigin = Literal["console", "agent", "rep", "dealer", "ai_intake"]
 UnifiedSourceKind = Literal["deal", "loan", "intake", "bucket", "dealer"]
 UnifiedTone = Literal["ok", "warn", "bad", "mut", "acc", "gold", "pet"]
 UnderwritingLifecycleStatus = Literal[
+    "screening",
     "submitted",
     "collecting_docs",
     "in_underwriting",
@@ -120,6 +121,8 @@ class UnifiedActionDefinition(BaseModel):
 
 
 class UnifiedFileRow(BaseModel):
+    experience_mode: Literal["application", "blueprint"] = "application"
+    blueprint_revision: int | None = None
     id: str
     source_kind: UnifiedSourceKind
     source_id: UUID

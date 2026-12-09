@@ -93,7 +93,13 @@ async def resource_report(payload: ResourceReport, db: AsyncSession = Depends(ge
     capture = await service.resolve(db, payload.resource_token)
     try:
         assumptions = payload.assumptions if payload.assumptions is not None else capture.assumptions or None
-        report = calculate_funding_report(capture.goal, capture.answers, assumptions)
+        if capture.goal == "term_loan":
+            from app.services.blueprint_programs import build_blueprint_program_report
+
+            report = await build_blueprint_program_report(db, capture.answers)
+            assumptions = report["assumptions"]
+        else:
+            report = calculate_funding_report(capture.goal, capture.answers, assumptions)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     capture.assumptions = assumptions or {}

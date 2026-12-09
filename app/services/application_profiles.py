@@ -1001,6 +1001,7 @@ async def provision_profile_for_intake(
         intake_id=intake.id,
         client_id=intake.client_id,
         primary_bucket_id=intake.bucket_id,
+        underwriting_status="screening" if getattr(intake, "outcome_status", None) == "screening" else "collecting_docs",
         vertical=_vertical_for_intake(intake),
         funding_category=(intake.intake_state or {}).get("funding_intent")
         or intake.loan_purpose,

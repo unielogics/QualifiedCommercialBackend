@@ -3996,9 +3996,20 @@ async def _request_access_read(
         ))).scalar_one_or_none()
         if canonical is not None and link.can_use_ai_chat:
             capabilities = ["business_ai_review"]
-    if payment_documents_visible and secure_ssns.configured():
+    blueprint_mode = False
+    if profile is not None and profile.intake_id:
+        from app.models.public_underwriting_intake import PublicUnderwritingIntake
+        blueprint_intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+        blueprint_mode = bool(blueprint_intake and blueprint_intake.bucket_id == link.bucket_id
+            and blueprint_intake.bucket_upload_link_id == link.id
+            and (blueprint_intake.intake_state or {}).get("experience_mode") == "blueprint")
+        if blueprint_mode:
+            capabilities = ["blueprint", "documents", "business_banking"]
+            payment_documents_visible = False
+    if not blueprint_mode and payment_documents_visible and secure_ssns.configured():
         capabilities.append("secure_ssns")
     return BucketRequestAccessRead(
+        locale=profile.communication_locale if profile is not None and profile.communication_locale in {"en", "es"} else "en",
         capabilities=capabilities,
         room_kind=room_kind,
         bucket=BucketRequestBucketRead(name=link.bucket.name, client_name=link.bucket.client_name, purpose=link.bucket.purpose),
@@ -4012,6 +4023,7 @@ async def _request_access_read(
             _public_requested_document_read(d, file_reads)
             for d in current_requested_documents
             if (is_open_request(d) or d.status == "uploaded")
+            and (not blueprint_mode or not d.signature_kind)
             and (
                 payment_documents_visible
                 or d.signature_kind != "success_fee_agreement"

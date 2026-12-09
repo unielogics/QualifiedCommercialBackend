@@ -95,6 +95,9 @@ def validate_submission(values: ClientApplicationFields, vertical: str) -> None:
 
 def apply_application(intake, profile, link, client, values: ClientApplicationFields, *, submit: bool) -> None:
     """Keep the intake, CRM identity and room recipient on the same answers."""
+    if submit:
+        from app.services.blueprint_capabilities import require_capability
+        require_capability(intake, "application_submission")
     if not funding_need_editable(intake, profile) and values.funding_need != "merchant_cash_advance":
         raise HTTPException(403, "Ask your advisor to review a change from this MCA product.")
     if not requested_amount_editable(intake, profile):
@@ -143,6 +146,10 @@ def apply_application(intake, profile, link, client, values: ClientApplicationFi
             intake.asset_rows = assets
     if submit:
         state["client_application_submitted_at"] = datetime.now(UTC).isoformat()
+        if getattr(profile, "underwriting_status", None) == "screening":
+            from app.services.intake_lifecycle import sync_intake_from_underwriting
+            profile.underwriting_status = "submitted"
+            sync_intake_from_underwriting(intake, "submitted")
     intake.intake_state = state
     if client is not None:
         client.name = values.full_name[:160]

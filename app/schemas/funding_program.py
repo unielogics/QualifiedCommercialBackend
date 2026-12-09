@@ -76,6 +76,59 @@ class FundingProgramVersionRead(BaseModel):
     published_at: datetime | None = None
 
 
+class FundingProgramAnalysisConfig(BaseModel):
+    """An approved calculation model, saved with its commercial-terms version.
+
+    Fields are optional to permit partial drafts. The readiness evaluator, rather
+    than guessed defaults, decides which capabilities a published model enables.
+    """
+
+    model_config = {"extra": "forbid", "allow_inf_nan": False}
+    amortization: Literal["level_payment"] | None = None
+    pricing_mode: Literal["fixed", "indexed"] | None = None
+    index_name: str | None = Field(default=None, max_length=80)
+    index_rate_pct: float | None = Field(default=None, ge=0, le=100)
+    index_as_of: date | None = None
+    index_valid_through: date | None = None
+    minimum_margin_pct: float | None = Field(default=None, ge=0, le=100)
+    maximum_margin_pct: float | None = Field(default=None, ge=0, le=100)
+    fee_treatment: Literal["none", "deducted", "financed"] | None = None
+    fee_basis: Literal["gross_principal", "net_proceeds"] | None = None
+    minimum_fee_pct: float | None = Field(default=None, ge=0, lt=100)
+    maximum_fee_pct: float | None = Field(default=None, ge=0, lt=100)
+    minimum_fixed_fee: float | None = Field(default=None, ge=0)
+    maximum_fixed_fee: float | None = Field(default=None, ge=0)
+    sizing_method: Literal["dscr", "revenue_percentage", "dscr_and_revenue"] | None = None
+    minimum_dscr: float | None = Field(default=None, ge=1, le=10)
+    revenue_multiplier: float | None = Field(default=None, gt=0, le=10)
+    debt_balance_treatment: Literal["none", "subtract"] | None = None
+    earnings_basis: Literal["reported_profit", "profit_plus_addbacks"] | None = None
+    allowed_addbacks: list[Literal["interest", "depreciation", "amortization"]] = Field(default_factory=list)
+    policy_source: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def ordered_calculation_ranges(self):
+        for low, high in ((self.minimum_margin_pct, self.maximum_margin_pct),
+                          (self.minimum_fee_pct, self.maximum_fee_pct),
+                          (self.minimum_fixed_fee, self.maximum_fixed_fee)):
+            if low is not None and high is not None and low > high:
+                raise ValueError("Calculation minimum cannot exceed maximum")
+        if self.index_as_of and self.index_valid_through and self.index_as_of > self.index_valid_through:
+            raise ValueError("Index validity cannot end before its observation date")
+        if self.fee_treatment == "none" and any(value not in (None, 0) for value in (self.minimum_fee_pct, self.maximum_fee_pct, self.minimum_fixed_fee, self.maximum_fixed_fee)):
+            raise ValueError("A no-fee model cannot include a positive fee")
+        return self
+
+
+class FundingProgramReadiness(BaseModel):
+    status: Literal["ready", "partial", "blocked", "not_applicable"]
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+    issues: list[dict] = Field(default_factory=list)
+    criteria_version: int | None = None
+    terms_version: int | None = None
+    checked_at: datetime | None = None
+
+
 class FundingProgramCommercialTermsRead(BaseModel):
     id: UUID
     version: int
@@ -87,6 +140,7 @@ class FundingProgramCommercialTermsRead(BaseModel):
     pricing_basis: Literal["apr", "interest_rate", "factor_rate", "file_specific"] | None = None
     minimum_pricing: float | None = None
     maximum_pricing: float | None = None
+    analysis_config: FundingProgramAnalysisConfig | None = None
     qc_fee_cap_percent: float | None = None
     qc_fee_default_percent: float | None = None
     disclosures: list[str] = Field(default_factory=list)
@@ -106,6 +160,7 @@ class FundingProgramCommercialTermsCreate(BaseModel):
     pricing_basis: Literal["apr", "interest_rate", "factor_rate", "file_specific"] | None = None
     minimum_pricing: float | None = Field(default=None, ge=0)
     maximum_pricing: float | None = Field(default=None, ge=0)
+    analysis_config: FundingProgramAnalysisConfig | None = None
     qc_fee_cap_percent: float | None = Field(default=None, ge=0, le=100)
     qc_fee_default_percent: float | None = Field(default=None, ge=0, le=100)
     disclosures: list[str] = Field(default_factory=list, max_length=20)
@@ -140,6 +195,7 @@ class FundingProgramCatalogItem(BaseModel):
     draft_versions: list[FundingProgramVersionRead] = Field(default_factory=list)
     published_commercial_terms: FundingProgramCommercialTermsRead | None = None
     draft_commercial_terms: list[FundingProgramCommercialTermsRead] = Field(default_factory=list)
+    blueprint_readiness: FundingProgramReadiness | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -152,6 +208,7 @@ class PublicFundingProgramCatalogItem(BaseModel):
     display_order: int
     verticals: list[Literal["real_estate", "dealer", "main_street", "mca"]]
     commercial_terms: FundingProgramCommercialTermsRead | None = None
+    blueprint_readiness: FundingProgramReadiness | None = None
 
     @model_validator(mode="before")
     @classmethod

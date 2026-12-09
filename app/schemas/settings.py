@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 # --- Section: doc checklists ---------------------------------------------
 
@@ -423,6 +423,21 @@ class AutoReviewSettings(BaseModel):
     daily_total_limit: int = Field(default=100, ge=1, le=5000)
 
 
+class BlueprintBrandingSettings(BaseModel):
+    """Public firm contact details snapshotted into each personalized blueprint."""
+
+    company_name: str = Field(default="Qualified Commercial LLC", min_length=2, max_length=160)
+    address_line1: str = Field(default="275 Huyler St", min_length=2, max_length=180)
+    address_line2: str = Field(default="Hackensack, NJ 07606", min_length=2, max_length=180)
+    support_email: EmailStr = "support@qualifiedcommercial.com"
+    support_phone: str = Field(default="+18623841951", max_length=50)
+
+    @field_validator("company_name", "address_line1", "address_line2", "support_phone", mode="before")
+    @classmethod
+    def trim_branding_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
 class AppSettingsData(BaseModel):
     """Full settings blob. Each section has sensible defaults so a bare table
     row still produces usable values for the UI."""
@@ -442,6 +457,7 @@ class AppSettingsData(BaseModel):
     security: SecuritySettings = Field(default_factory=SecuritySettings)
     simulator: SimulatorSettings = Field(default_factory=SimulatorSettings)
     letterhead: LetterheadSettings = Field(default_factory=LetterheadSettings)
+    blueprint_branding: BlueprintBrandingSettings = Field(default_factory=BlueprintBrandingSettings)
     email_footer: EmailFooterSettings = Field(default_factory=EmailFooterSettings)
     prequal_auto_approval: PrequalAutoApprovalSettings = Field(
         default_factory=PrequalAutoApprovalSettings
@@ -478,6 +494,7 @@ class AppSettingsUpdate(BaseModel):
     security: SecuritySettings | None = None
     simulator: SimulatorSettings | None = None
     letterhead: LetterheadSettings | None = None
+    blueprint_branding: BlueprintBrandingSettings | None = None
     prequal_auto_approval: PrequalAutoApprovalSettings | None = None
     property_intelligence: PropertyIntelligenceSettings | None = None
     dscr_pricing: DscrPricingSettings | None = None
