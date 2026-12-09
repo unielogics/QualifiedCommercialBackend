@@ -134,6 +134,7 @@ REAL_ESTATE_LADDER = [
     ("ready_for_lending", "Ready for lending"),
 ]
 APPLICATION_LADDER = [
+    ("screening", "Screening"),
     ("applicant_intake", "Applicant intake"),
     ("verification", "Verification"),
     ("financial_profile", "Financial profile"),
@@ -149,6 +150,7 @@ FUNDING_LADDER = [
     ("funded", "Funded"),
 ]
 PIPELINE_LIFECYCLE = [
+    "screening",
     "submitted",
     "collecting_docs",
     "in_underwriting",
@@ -159,6 +161,7 @@ PIPELINE_LIFECYCLE = [
     "denied",
 ]
 OPEN_PIPELINE_LIFECYCLE = [
+    "screening",
     "submitted",
     "collecting_docs",
     "in_underwriting",
@@ -205,6 +208,7 @@ INTAKE_STATUS_TO_UNDERWRITING = {
     "denied": "denied",
 }
 WORKING_STAGE_TO_UNDERWRITING = {
+    "screening": "screening",
     "lead": "collecting_docs",
     "contacted": "collecting_docs",
     "verified": "collecting_docs",
@@ -785,7 +789,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
     for intake, bucket, client, partner in pairs:
         vertical = _variant_vertical(intake.variant)
         origin = "dealer" if intake.broker_id else "ai_intake"
-        working_key = INTAKE_STATUS_TO_WORKING.get(intake.status, "applicant_intake")
+        working_key = "screening" if intake.outcome_status == "screening" else INTAKE_STATUS_TO_WORKING.get(intake.status, "applicant_intake")
         working = _working_stage(vertical, working_key)
         loan = loan_map.get(intake.promoted_loan_id)
         funding = _funding_stage(str(loan.stage)) if loan else None
@@ -795,6 +799,8 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
         rows.append(
             UnifiedFileRow(
                 id=f"intake:{intake.id}",
+                experience_mode="blueprint" if (intake.intake_state or {}).get("experience_mode") == "blueprint" else "application",
+                blueprint_revision=((intake.intake_state or {}).get("blueprint") or {}).get("revision"),
                 source_kind="intake",
                 source_id=intake.id,
                 ref=_source_ref("QC-I", intake.id),

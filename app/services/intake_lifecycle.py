@@ -26,6 +26,7 @@ TERMINAL_UNDERWRITING_STATUSES = ("closed_lost", "denied")
 TERMINAL_FORECLOSURE_STATUSES = ("declined", "withdrawn_expired")
 
 UNDERWRITING_TO_INTAKE_STATUS = {
+    "screening": "collecting",
     "submitted": "collecting",
     "collecting_docs": "reviewing",
     "in_underwriting": "reviewed",
@@ -37,6 +38,7 @@ UNDERWRITING_TO_INTAKE_STATUS = {
 }
 
 UNDERWRITING_TO_INTAKE_OUTCOME = {
+    "screening": "screening",
     "submitted": "submitted",
     "collecting_docs": "submitted",
     "in_underwriting": "submitted",

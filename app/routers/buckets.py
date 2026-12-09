@@ -3789,7 +3789,32 @@ async def create_vendor_note(
 @router.get("/request/{token}", response_model=BucketRequestInfoRead)
 async def request_link_info(token: str, db: AsyncSession = Depends(get_db)) -> BucketRequestInfoRead:
     link = await _load_upload_link_or_404(db, token)
+    # Only public display context crosses the PIN gate. Both IDs must bind the
+    # intake to this exact room; a supporting link cannot inherit blueprint mode.
+    context = (await db.execute(
+        select(ApplicationProfile.communication_locale,
+               PublicUnderwritingIntake.preferred_language,
+               PublicUnderwritingIntake.intake_state["experience_mode"].astext)
+        .select_from(PublicUnderwritingIntake)
+        .outerjoin(ApplicationProfile, and_(
+            ApplicationProfile.intake_id == PublicUnderwritingIntake.id,
+            ApplicationProfile.primary_bucket_id == link.bucket_id))
+        .where(PublicUnderwritingIntake.bucket_id == link.bucket_id,
+               PublicUnderwritingIntake.bucket_upload_link_id == link.id,
+               PublicUnderwritingIntake.archived_at.is_(None))
+        .order_by(PublicUnderwritingIntake.created_at.desc()).limit(1)
+    )).first()
+    if context is not None:
+        profile_locale, intake_locale, experience_mode = context
+    else:
+        profile_locale = (await db.execute(select(ApplicationProfile.communication_locale)
+            .where(ApplicationProfile.primary_bucket_id == link.bucket_id)
+            .order_by(ApplicationProfile.created_at.desc()).limit(1))).scalar_one_or_none()
+        intake_locale, experience_mode = None, "application"
+    locale = profile_locale if profile_locale in {"en", "es"} else intake_locale
     return BucketRequestInfoRead(
+        locale=locale if locale in {"en", "es"} else "en",
+        experience_mode="blueprint" if experience_mode == "blueprint" else "application",
         bucket=BucketRequestBucketRead(name=link.bucket.name, client_name=link.bucket.client_name, purpose=link.bucket.purpose),
         recipient_name=link.recipient_name,
         recipient_email=link.recipient_email,
@@ -3996,9 +4021,20 @@ async def _request_access_read(
         ))).scalar_one_or_none()
         if canonical is not None and link.can_use_ai_chat:
             capabilities = ["business_ai_review"]
-    if payment_documents_visible and secure_ssns.configured():
+    blueprint_mode = False
+    if profile is not None and profile.intake_id:
+        from app.models.public_underwriting_intake import PublicUnderwritingIntake
+        blueprint_intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+        blueprint_mode = bool(blueprint_intake and blueprint_intake.bucket_id == link.bucket_id
+            and blueprint_intake.bucket_upload_link_id == link.id
+            and (blueprint_intake.intake_state or {}).get("experience_mode") == "blueprint")
+        if blueprint_mode:
+            capabilities = ["blueprint", "documents", "business_banking"]
+            payment_documents_visible = False
+    if not blueprint_mode and payment_documents_visible and secure_ssns.configured():
         capabilities.append("secure_ssns")
     return BucketRequestAccessRead(
+        locale=profile.communication_locale if profile is not None and profile.communication_locale in {"en", "es"} else "en",
         capabilities=capabilities,
         room_kind=room_kind,
         bucket=BucketRequestBucketRead(name=link.bucket.name, client_name=link.bucket.client_name, purpose=link.bucket.purpose),
@@ -4012,6 +4048,7 @@ async def _request_access_read(
             _public_requested_document_read(d, file_reads)
             for d in current_requested_documents
             if (is_open_request(d) or d.status == "uploaded")
+            and (not blueprint_mode or not d.signature_kind)
             and (
                 payment_documents_visible
                 or d.signature_kind != "success_fee_agreement"

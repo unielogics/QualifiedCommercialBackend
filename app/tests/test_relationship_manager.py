@@ -406,7 +406,7 @@ def test_the_migration_chain_has_one_head():
     from alembic.script import ScriptDirectory
 
     heads = ScriptDirectory.from_config(Config("alembic.ini")).get_heads()
-    assert heads == ["0312_tax_partner_network"]
+    assert heads == ["0314_blueprint_reports"]
     assert all(len(head) <= 32 for head in heads)
 
 

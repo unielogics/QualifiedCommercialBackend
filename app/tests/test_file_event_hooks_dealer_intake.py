@@ -75,7 +75,7 @@ def test_the_outcome_hook_fires_only_on_a_change_and_names_the_outcome_in_plain_
     src = inspect.getsource(intake_router.update_lead_outcome_status)
     assert "previous_outcome = intake.outcome_status" in src
     assert "if payload.outcome_status != previous_outcome:" in src
-    assert intake_router._OUTCOME_EVENT_TITLES == {"closed": "File closed", "denied": "File denied", "submitted": "File reopened"}
+    assert intake_router._OUTCOME_EVENT_TITLES == {"closed": "File closed", "denied": "File denied", "submitted": "File reopened", "screening": "File opened for Screening"}
 
 
 def test_the_chat_hooks_watch_only_the_client_thread_and_use_a_local_import():
@@ -269,7 +269,7 @@ async def _outcome(previous: str, new: str):
 
 
 async def test_closing_denying_and_reopening_a_file_are_told_to_the_client_in_plain_words():
-    for previous, new, title in (("submitted", "closed", "File closed"), ("submitted", "denied", "File denied"), ("denied", "submitted", "File reopened")):
+    for previous, new, title in (("submitted", "closed", "File closed"), ("submitted", "denied", "File denied"), ("denied", "submitted", "File reopened"), ("submitted", "screening", "File opened for Screening")):
         emit, user, intake = await _outcome(previous, new)
         emit.assert_awaited_once()
         kwargs = emit.await_args.kwargs

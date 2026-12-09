@@ -147,7 +147,12 @@ async def capture(db, payload, request) -> dict[str, Any]:
     if len(_LAST_CAPTURE) > 10000:
         _LAST_CAPTURE.clear()
     _LAST_CAPTURE[ip] = now_monotonic
-    report = calculate_funding_report(payload.goal, payload.answers)
+    if payload.goal == "term_loan":
+        from app.services.blueprint_programs import build_blueprint_program_report
+
+        report = await build_blueprint_program_report(db, payload.answers)
+    else:
+        report = calculate_funding_report(payload.goal, payload.answers)
     capability = token_for(identifier)
     client = (await db.execute(select(Client).where(func.lower(Client.email) == email)
                               .order_by(Client.created_at.desc()).limit(1))).scalar_one_or_none()

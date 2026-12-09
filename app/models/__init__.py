@@ -1,11 +1,11 @@
 # ruff: noqa: I001
-"""ORM models — single import surface so Alembic autogenerate sees everything."""
+"""ORM models â€” single import surface so Alembic autogenerate sees everything."""
 
 from app.capital_partners import (
-    models as capital_partners_models,  # noqa: F401  (Capital Partners — isolated cp_* tables)
+    models as capital_partners_models,  # noqa: F401  (Capital Partners â€” isolated cp_* tables)
 )
 from app.dealer_os import (
-    models as dealer_os_models,  # noqa: F401  (Dealer OS — isolated dos_* tables)
+    models as dealer_os_models,  # noqa: F401  (Dealer OS â€” isolated dos_* tables)
 )
 from app.models.activity import Activity  # noqa: F401
 from app.models.servicing_contract import ServicingContract  # noqa: F401
@@ -280,3 +280,5 @@ from app.models import partner_workspace  # noqa: F401
 from app.models import tax_partner_application  # noqa: F401
 from app.models import tax_partner_network  # noqa: F401
 from app.capital_partners.loan_models import CpLoanAccess, CpLoanFile  # noqa: F401
+
+from app.models.blueprint import BlueprintSnapshot, BlueprintDelivery  # noqa: F401

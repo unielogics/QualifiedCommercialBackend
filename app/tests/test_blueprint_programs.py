@@ -1,0 +1,203 @@
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from pydantic import ValidationError
+
+from app.schemas.funding_program import FundingProgramAnalysisConfig
+from app.services.blueprint_programs import (
+    analyze_program,
+    blueprint_branding_health,
+    build_blueprint_program_report,
+    program_readiness,
+)
+from app.services.funding_resource_calculations import payment, present_value
+
+TODAY = date(2026, 12, 9)
+
+
+def program(**changes):
+    terms = dict(status="published", version=4, minimum_amount=10_000, maximum_amount=350_000,
+        minimum_term_months=36, maximum_term_months=60, pricing_basis="interest_rate",
+        minimum_pricing=10, maximum_pricing=15, source_reference="Approved lender sheet",
+        effective_date=date(2026, 10, 1), analysis_config=dict(amortization="level_payment", pricing_mode="fixed",
+        fee_treatment="deducted", fee_basis="gross_principal", minimum_fee_pct=5, maximum_fee_pct=6,
+        minimum_fixed_fee=100, maximum_fixed_fee=200, sizing_method="dscr", minimum_dscr=1.2,
+        earnings_basis="reported_profit", policy_source="Approved capacity policy"))
+    row = dict(program_key="ez_term", name="Example term program", status="active",
+        scopes=[SimpleNamespace(vertical="main_street", is_active=True, intake_variants=[], intent_keys=[],
+            industry_keys=[], naics_prefixes=[], excluded_naics_prefixes=[], required_fact_keys=[])],
+        published_version=dict(status="published", version=3, rules={"fit": {"field": "annual_revenue", "op": "gte", "value": 100000}}),
+        published_commercial_terms=terms)
+    row.update(changes)
+    return row
+
+
+def facts(**changes):
+    return dict(requested_amount=100000, annual_revenue=250000, tax_income=90000,
+                period_months=12, debts=[dict(type="other", payment=2000, balance=30000, frequency="monthly")], **changes)
+
+
+def test_readiness_is_configuration_only_and_missing_income_does_not_change_it():
+    row = program()
+    assert program_readiness(row, today=TODAY).status == "ready"
+    missing = analyze_program(row, {}, today=TODAY)
+    assert missing["readiness"]["status"] == "ready"
+    assert missing["status"] == "needs_information" and missing["scenarios"] == []
+    assert program_readiness(row, today=TODAY).status == "ready"
+
+
+def test_published_terms_without_explicit_model_never_use_fallback_rates():
+    row = program()
+    row["published_commercial_terms"]["analysis_config"] = None
+    report = analyze_program(row, facts(), today=TODAY)
+    assert report["readiness"]["status"] == "partial"
+    assert report["scenarios"] == []
+    assert any(issue["code"] == "analysis_missing" for issue in report["readiness"]["issues"])
+
+
+def test_capacity_subtracts_retained_debt_then_amortizes_using_exact_policy():
+    result = analyze_program(program(), facts(), today=TODAY)
+    conservative = result["scenarios"][0]
+    monthly_capacity = 90000 / 1.2 / 12 - 2000
+    expected = present_value(monthly_capacity, 15, 36)
+    assert conservative["financing_amount"] == pytest.approx(expected, abs=0.01)
+    assert conservative["monthly_payment"] == pytest.approx(monthly_capacity, abs=0.01)
+    assert conservative["net_cash"] == pytest.approx(expected * .94 - 200, abs=0.01)
+    target = result["required_annual_earnings"]
+    assert target["minimum"] == pytest.approx((payment(100000, 10, 60) + 2000) * 12 * 1.2, abs=.01)
+
+
+def test_explicit_scalar_zero_debt_differs_from_unknown_and_still_gives_income_target():
+    values = facts()
+    values.pop("debts")
+    values["current_monthly_debt_payments"] = 0
+    values["tax_income"] = None
+    missing_income = analyze_program(program(), values, today=TODAY)
+    assert missing_income["scenarios"] == []
+    assert missing_income["required_annual_earnings"]["minimum"] > 0
+    values.pop("current_monthly_debt_payments")
+    unknown_debt = analyze_program(program(), values, today=TODAY)
+    assert unknown_debt["required_annual_earnings"] is None
+
+
+def test_financed_fee_on_net_proceeds_uses_gross_note_for_payment():
+    row = program()
+    row["published_commercial_terms"]["analysis_config"].update(fee_treatment="financed", fee_basis="net_proceeds")
+    quote = analyze_program(row, {"requested_amount": 100000}, quote_only=True, today=TODAY)
+    upper = quote["scenarios"][1]
+    assert upper["financing_amount"] == 100000
+    assert upper["net_cash"] == pytest.approx((100000 - 100) / 1.05, abs=.01)
+    assert upper["monthly_payment"] == pytest.approx(payment(100000, 10, 60), abs=.01)
+
+
+def test_index_observation_must_be_valid_today_and_is_used_with_approved_margin():
+    row = program()
+    config = row["published_commercial_terms"]["analysis_config"]
+    config.update(pricing_mode="indexed", index_name="Prime", index_rate_pct=7.25,
+        index_as_of="2026-12-01", index_valid_through="2026-12-31", minimum_margin_pct=6.5, maximum_margin_pct=7.5)
+    quote = analyze_program(row, {"requested_amount": 50000}, quote_only=True, today=TODAY)
+    assert [item["annual_rate_pct"] for item in quote["scenarios"]] == [14.75, 13.75]
+    config["index_valid_through"] = "2026-12-08"
+    expired = analyze_program(row, {"requested_amount": 50000}, quote_only=True, today=TODAY)
+    assert expired["scenarios"] == []
+    assert any(item["code"] == "index_unavailable" for item in expired["readiness"]["issues"])
+
+
+def test_revenue_limit_and_balance_subtraction_are_program_specific():
+    row = program()
+    row["published_commercial_terms"]["analysis_config"].update(sizing_method="revenue_percentage", revenue_multiplier=.4, debt_balance_treatment="subtract")
+    assert all(item["financing_amount"] == 70000 for item in analyze_program(row, facts(), today=TODAY)["scenarios"])
+    del row["published_commercial_terms"]["analysis_config"]["debt_balance_treatment"]
+    assert analyze_program(row, facts(), today=TODAY)["scenarios"] == []
+
+
+def test_program_addbacks_require_explicit_values_and_cannot_be_silently_assumed():
+    row = program()
+    row["published_commercial_terms"]["analysis_config"].update(earnings_basis="profit_plus_addbacks", allowed_addbacks=["depreciation"])
+    assert analyze_program(row, facts(), today=TODAY)["scenarios"] == []
+    assert analyze_program(row, {**facts(), "depreciation": 0}, today=TODAY)["scenarios"]
+
+
+def test_unsupported_legacy_rules_block_analysis_instead_of_becoming_permanent_unknown():
+    row = program()
+    row["published_version"]["rules"] = {"fit": {"field": "invented_metric", "op": "gte", "value": 1}}
+    result = analyze_program(row, facts(), today=TODAY)
+    assert result["readiness"]["status"] == "blocked" and result["scenarios"] == []
+
+
+def test_apr_is_not_substituted_for_note_interest_and_no_fee_is_explicit():
+    row = program()
+    row["published_commercial_terms"]["pricing_basis"] = "apr"
+    assert analyze_program(row, facts(), today=TODAY)["scenarios"] == []
+    with pytest.raises(ValidationError):
+        FundingProgramAnalysisConfig(fee_treatment="none", minimum_fee_pct=2)
+
+
+def test_no_fee_policy_cannot_silently_exclude_the_configured_qc_fee():
+    row = program()
+    row["published_commercial_terms"]["qc_fee_default_percent"] = 2
+    row["published_commercial_terms"]["analysis_config"].update(fee_treatment="none", minimum_fee_pct=0, maximum_fee_pct=0, minimum_fixed_fee=0, maximum_fixed_fee=0)
+    result = analyze_program(row, facts(), today=TODAY)
+    assert result["scenarios"] == []
+    assert any(issue["code"] == "fee_conflict" for issue in result["readiness"]["issues"])
+
+
+def test_revenue_sizing_still_requires_earnings_when_published_minimum_demands_them():
+    row = program()
+    row["published_version"]["financial_limits"] = {"minimum_annual_ebitda": 50000}
+    row["published_commercial_terms"]["analysis_config"].update(sizing_method="revenue_percentage", revenue_multiplier=.4, debt_balance_treatment="none")
+    assert analyze_program(row, {**facts(), "tax_income": None}, today=TODAY)["scenarios"] == []
+    assert analyze_program(row, {**facts(), "tax_income": 49000}, today=TODAY)["scenarios"] == []
+    assert analyze_program(row, {**facts(), "tax_income": 50000}, today=TODAY)["scenarios"]
+
+
+@pytest.mark.parametrize("basis", ["current", "prospective"])
+def test_partial_period_never_becomes_annual_earnings_in_any_scenario(basis):
+    result = analyze_program(program(), {**facts(), "period_months": 6, "scenario_basis": basis}, today=TODAY)
+    assert result["scenarios"] == []
+    assert result["status"] == "needs_information"
+
+
+@pytest.mark.asyncio
+async def test_report_versions_and_program_specific_results_are_returned(monkeypatch):
+    monkeypatch.setattr("app.services.funding_programs.admin_catalog", AsyncMock(return_value=[program()]))
+    report = await build_blueprint_program_report(SimpleNamespace(), facts())
+    assert report["version"] == "published_term_programs_v1"
+    assert report["scenarios"][0]["terms_version"] == 4
+    assert report["program_results"][0]["criteria_version"] == 3
+    assert "annual_rates_pct" not in report["assumptions"]
+
+
+def test_pdf_branding_uses_verified_company_defaults_and_warns_when_phone_is_cleared():
+    from app.schemas.settings import AppSettingsData, AppSettingsUpdate
+
+    branding = AppSettingsData().blueprint_branding
+    assert branding.company_name == "Qualified Commercial LLC"
+    assert branding.address_line1 == "275 Huyler St"
+    assert branding.address_line2 == "Hackensack, NJ 07606"
+    assert str(branding.support_email) == "support@qualifiedcommercial.com"
+    assert branding.support_phone == "+18623841951"
+    assert blueprint_branding_health(None, logo_available=True)["status"] == "ok"
+    patch = AppSettingsUpdate(blueprint_branding={"support_phone": ""})
+    assert blueprint_branding_health(patch.blueprint_branding.model_dump(mode="json"), logo_available=True)["status"] == "warn"
+    assert blueprint_branding_health(None, logo_available=False)["status"] == "fail"
+    assert blueprint_branding_health({"support_email": "invalid"}, logo_available=True)["status"] == "fail"
+
+
+@pytest.mark.asyncio
+async def test_plaid_product_defaults_do_not_claim_an_unconfigured_provider_is_ready(monkeypatch):
+    from app.services.blueprint_programs import configuration_health
+
+    monkeypatch.setattr("app.services.funding_programs.admin_catalog", AsyncMock(return_value=[]))
+    monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(
+        s3_bucket="private-test-bucket", resource_token_secret="test-resource-secret", clerk_secret_key="test-encryption",
+        provider_secrets_encryption_key="", ses_from_address="support@example.com", gmail_service_account_path="", gmail_delegated_user="",
+        sms_provider="aws", sms_origination_number="+12125550123", sms_production=True, bedrock_enabled=True))
+    monkeypatch.setattr("app.dealer_os.services.plaid_client.enabled", lambda: False)
+    monkeypatch.setattr("app.dealer_os.services.plaid_client.products", lambda: ["assets"])
+    monkeypatch.setattr("app.dealer_os.services.plaid_client.environment", lambda: "production")
+    db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)))
+    result = await configuration_health(db)
+    assert next(row for row in result["checks"] if row["key"] == "banking")["status"] == "warn"

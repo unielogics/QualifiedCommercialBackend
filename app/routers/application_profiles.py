@@ -4202,8 +4202,10 @@ async def _application_room_state(
     from app.dealer_os.services import application_precall
     from app.models.booking_notification import BookingNotification
 
-    await application_precall.on_progress(db, profile)
     intake = await db.get(PublicUnderwritingIntake, profile.intake_id) if profile.intake_id else None
+    blueprint_mode = bool(intake and (intake.intake_state or {}).get("experience_mode") == "blueprint")
+    if not blueprint_mode:
+        await application_precall.on_progress(db, profile)
     client = await db.get(Client, profile.client_id) if profile.client_id else None
     owner_rows = await profiles.owner_rows(db, profile)
     verification = await profiles.verification_state(db, profile)
@@ -4242,8 +4244,11 @@ async def _application_room_state(
         pass
     else:
         payment_agreements_visible = True
-    readiness_snapshot = await capital_readiness.advisory_current_snapshot(db, profile)
+    readiness_snapshot = None if blueprint_mode else await capital_readiness.advisory_current_snapshot(db, profile)
     return ApplicationRoomState(
+        mode="blueprint" if blueprint_mode else "application",
+        lifecycle=profile.underwriting_status,
+        blueprint_revision=((intake.intake_state or {}).get("blueprint") or {}).get("revision") if blueprint_mode else None,
         profile_id=profile.id,
         business_name=_business_label(profile, intake, client),
         room_url=_room_url(link),
@@ -4257,22 +4262,22 @@ async def _application_room_state(
             if readiness_snapshot is not None
             else None
         ),
-        capabilities=["documents", "ownership", "owner_credit", "business_banking", "agreements"]
+        capabilities=(["documents", "business_banking", "blueprint"] if blueprint_mode else ["documents", "ownership", "owner_credit", "business_banking", "agreements"]
         + (["application"] if intake and (intake.intake_state or {}).get("application_completion") == "client" else [])
         + (["business_ai_review"] if intake and intake.variant == "main_street_v1"
            and (intake.intake_state or {}).get("funding_goal") == "term_loan"
-           and intake.bucket_upload_link_id == link.id and link.can_use_ai_chat else []),
+           and intake.bucket_upload_link_id == link.id and link.can_use_ai_chat else [])),
         owners=await profiles.owner_reads_current(db, profile, owners=owner_rows, include_credit_risk=False),
         verification=verification,
         precall=room_precall,
         banking=banking,
         evidence_banking_summary=evidence_banking_summary,
-        signable=await _application_room_signables(
+        signable=[] if blueprint_mode else await _application_room_signables(
             db,
             link.bucket_id,
             include_payment_agreements=payment_agreements_visible,
         ),
-        merchant_offer=await _room_merchant_offer_summary(db, profile),
+        merchant_offer=None if blueprint_mode else await _room_merchant_offer_summary(db, profile),
     )
 
 

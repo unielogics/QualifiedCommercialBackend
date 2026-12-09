@@ -1138,12 +1138,13 @@ class BrokerLeadCreate(AdminLeadCreate):
 
 
 class OutcomeStatusUpdate(BaseModel):
-    outcome_status: Literal["submitted", "closed", "denied"]
+    outcome_status: Literal["screening", "submitted", "closed", "denied"]
 
 
 # What the file's timeline says when the firm's decision changes — the new
 # outcome in plain words, never the reason.
 _OUTCOME_EVENT_TITLES: dict[str, str] = {
+    "screening": "File opened for Screening",
     "closed": "File closed",
     "denied": "File denied",
     "submitted": "File reopened",
@@ -5338,6 +5339,8 @@ async def _load_public_intake(db: AsyncSession, token: str, *, allow_pending_sig
     ).scalar_one_or_none()
     if intake is None or intake.bucket.archived_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Dealer AI intake not found")
+    if (intake.intake_state or {}).get("experience_mode") == "blueprint":
+        raise HTTPException(status.HTTP_403_FORBIDDEN, {"code": "blueprint_route_required", "message": "Continue in your saved capital blueprint."})
     if not allow_pending_signing:
         await _enforce_production_gate(db, intake)
     return intake

@@ -304,6 +304,8 @@ class BucketRequestBucketRead(BaseModel):
 
 
 class BucketRequestInfoRead(BaseModel):
+    locale: Literal["en", "es"] = "en"
+    experience_mode: Literal["application", "blueprint"] = "application"
     bucket: BucketRequestBucketRead
     recipient_name: str
     recipient_email: str | None
@@ -376,6 +378,7 @@ class BucketRequestUploadedFileRead(ORMModel):
 
 
 class BucketRequestAccessRead(BaseModel):
+    locale: Literal["en", "es"] = "en"
     # The generic upload room serves three distinct backends.  Returning the
     # resolved kind after the PIN gate keeps the browser from probing the
     # other two backends and treating their expected 404s as feature errors.

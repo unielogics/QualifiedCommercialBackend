@@ -118,6 +118,9 @@ class FundingProgramCommercialTerms(TimestampMixin, Base):
     pricing_basis: Mapped[str | None] = mapped_column(String(32))
     minimum_pricing: Mapped[float | None] = mapped_column(Numeric(10, 4))
     maximum_pricing: Mapped[float | None] = mapped_column(Numeric(10, 4))
+    # Explicit, versioned calculation policy. Null means no public sizing model;
+    # publication alone must never activate illustrative fallback assumptions.
+    analysis_config: Mapped[dict | None] = mapped_column(JSONB)
     qc_fee_cap_percent: Mapped[float | None] = mapped_column(Numeric(7, 4))
     qc_fee_default_percent: Mapped[float | None] = mapped_column(Numeric(7, 4))
     disclosures: Mapped[list] = mapped_column(

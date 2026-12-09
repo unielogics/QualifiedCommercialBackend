@@ -18,6 +18,7 @@ from app.schemas.requirement_review import DocumentReviewCheck
 ApplicationSourceKind = Literal["deal", "loan", "intake", "dealer"]
 ApplicationVertical = Literal["real_estate", "main_street", "dealer", "mca"]
 UnderwritingLifecycleStatus = Literal[
+    "screening",
     "submitted",
     "collecting_docs",
     "in_underwriting",
@@ -1232,6 +1233,9 @@ class ApplicationRoomMerchantOfferSummary(BaseModel):
 
 
 class ApplicationRoomState(BaseModel):
+    mode: Literal["application", "blueprint"] = "application"
+    lifecycle: UnderwritingLifecycleStatus | None = None
+    blueprint_revision: int | None = None
     profile_id: UUID
     business_name: str
     room_url: str
