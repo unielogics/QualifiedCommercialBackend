@@ -40,7 +40,11 @@ def token_for(intake, *, nonce=None):
 
 
 def _stamp(payload):
-    return hashlib.sha256(json.dumps(payload.model_dump(mode="json"), sort_keys=True).encode()).hexdigest()
+    record = payload.model_dump(mode="json")
+    # Old clients omitted this field and always requested delivery. Keep their retry stamp valid.
+    if record.get("email_delivery_requested") is True:
+        record.pop("email_delivery_requested")
+    return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 
 def _reject_revision(data, expected):
@@ -166,7 +170,8 @@ async def start(db, payload, request):
     choices = {"email_marketing_consent": payload.email_marketing_consent,
                "lending_updates_consent": payload.lending_updates_consent,
                **onboarding_consent.choices_record(payload, email=email)}
-    data = {"version": 1, "revision": 1, "current_step": 1, "answers": payload.answers,
+    first_step = 4 if payload.answers.get("public_flow_version") == 2 else 1
+    data = {"version": 1, "revision": 1, "current_step": first_step, "answers": payload.answers,
             "start_stamp": _stamp(payload), "owns_client_contact": owns_client,
             "created_at": now.isoformat(), "updated_at": now.isoformat(),
             "token_nonce": secrets.token_hex(16), "token_expires_at": (now + timedelta(days=TOKEN_DAYS)).isoformat()}
@@ -181,7 +186,7 @@ async def start(db, payload, request):
                             "lead_type": "main_street", "signup_attribution": resource_assessments.safe_attribution(payload.attribution),
                             "legal_acceptance": {"terms_accepted": True, "privacy_accepted": True,
                                 "terms_version": core.TERMS_VERSION, "privacy_version": core.PRIVACY_VERSION,
-                                "blueprint_delivery_requested": True, "credit_pull_authorized": False,
+                                "blueprint_delivery_requested": payload.email_delivery_requested, "credit_pull_authorized": False,
                                 **choices, **core._request_audit(request)}})
     intake.token_hash = hashlib.sha256(token_for(intake).encode()).hexdigest()
     db.add(intake)
@@ -230,6 +235,29 @@ async def save_authorized(db, intake, profile, link, payload):
     for key in ("has_term_loans", "more_than_two_mcas"):
         if key in answers and answers[key] is not None and not isinstance(answers[key], bool):
             raise HTTPException(422, f"{key} must be yes, no, or unknown.")
+    from app.services.blueprint_evidence import STATEMENT_ANSWER_KEYS, statement_backed_answers
+
+    chosen_account = answers.get("bank_account_key")
+    if chosen_account is not None and not isinstance(chosen_account, str):
+        raise HTTPException(422, "Choose a business account from the bank source.")
+    if chosen_account != data.get("answers", {}).get("bank_account_key") and "bank_months" not in payload.answers:
+        for key in STATEMENT_ANSWER_KEYS:
+            answers.pop(key, None)
+    if any(payload.answers.get(key) is not None for key in STATEMENT_ANSWER_KEYS):
+        from app.services.blueprint_reports import suggested_evidence
+
+        evidence = await suggested_evidence(db, intake, answers=answers)
+        # A single linked account may have been selected implicitly in older UI versions.
+        if not chosen_account and evidence.get("selected_bank_account_key"):
+            answers["bank_account_key"] = evidence["selected_bank_account_key"]
+        if "bank_months" in payload.answers and not payload.answers["bank_months"]:
+            raise HTTPException(422, "Confirm the extracted bank statement figures from your source.")
+        confirmed = statement_backed_answers(answers, evidence)
+        if any(payload.answers.get(key) is not None and key not in confirmed for key in STATEMENT_ANSWER_KEYS):
+            raise HTTPException(422, "Confirm the current bank figures from a linked account or uploaded statement PDF.")
+    if "bank_months" in payload.answers and payload.answers["bank_months"] is None:
+        for key in STATEMENT_ANSWER_KEYS:
+            answers.pop(key, None)
     data.update(answers=answers, revision=data.get("revision", 1) + 1, updated_at=datetime.now(UTC).isoformat())
     if payload.current_step is not None:
         data["current_step"] = payload.current_step
@@ -290,10 +318,11 @@ async def resume(db, email, request):
         await db.commit()
         origin = getattr(get_settings(), "resource_marketing_url", "https://qualifiedcommercial.com").rstrip("/")
         locale = str(intake.preferred_language or "en")
-        path = "/es/business-funding-check?goal=term_loan" if locale == "es" else "/business-funding-check?goal=term_loan"
+        path = "/es/funding-playbook" if locale == "es" else "/funding-playbook"
         url = origin + path + "#blueprint=" + token
         draft = outbox.Draft(to=intake.email, subject="Your capital blueprint access" if locale != "es" else "Acceso a su plan de capital",
-            body_text=("Continue your saved blueprint and add documents when ready. Your room PIN is not included.\n\n" + url),
+            body_text=("Continúe su plan guardado y agregue documentos cuando esté listo. Este enlace no incluye el PIN de su sala.\n\n" + url
+                       if locale == "es" else "Continue your saved playbook and add documents when ready. Your room PIN is not included.\n\n" + url),
             artifact_locale=locale, secrets=(token,))
         await outbox.deliver_email(db, draft, context="blueprint_resume", template_key="blueprint_resume",
                                   subject=outbox.Subject(client_id=intake.client_id, intake_id=intake.id), durable_handoff=True)

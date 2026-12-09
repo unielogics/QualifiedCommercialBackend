@@ -66,7 +66,8 @@ def test_delivery_requires_valid_contact_and_explicit_choices(changes):
         payload(**changes)
 
 
-async def test_start_creates_normal_screening_file_once_without_application_event(monkeypatch):
+@pytest.mark.parametrize("version, expected_step, email_choice", [(1, 1, True), (2, 4, False)])
+async def test_start_creates_normal_screening_file_once_without_application_event(monkeypatch, version, expected_step, email_choice):
     from app.routers import dealer_ai_intake as core
     profile = SimpleNamespace(id=uuid4(), underwriting_status="collecting_docs")
     provision = AsyncMock(return_value=profile)
@@ -80,6 +81,8 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     db = Mock(get=AsyncMock(return_value=None), flush=AsyncMock(), commit=AsyncMock(),
               execute=AsyncMock(side_effect=[result(), result(), result(), result()]))
     data = payload()
+    if version == 2:
+        data = payload(answers={**data.answers, "public_flow_version": version}, email_delivery_requested=email_choice)
     response = await service.start(db, data, request())
     intake = next(c.args[0] for c in db.add.call_args_list if isinstance(c.args[0], PublicUnderwritingIntake))
     assert intake.variant == "main_street_v1" and intake.status == "collecting"
@@ -89,6 +92,8 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     assert intake.intake_state["legal_acceptance"]["credit_pull_authorized"] is False
     assert response["blueprint_token"] == service.token_for(intake)
     assert response["room_pin_setup_required"] is True
+    assert response["current_step"] == expected_step
+    assert intake.intake_state["legal_acceptance"]["blueprint_delivery_requested"] is email_choice
     assert response["answers"]["has_term_loans"] is None
     assert all(getattr(c.args[0], "kind", "") != "application_submitted" for c in db.add.call_args_list)
     sms.assert_not_awaited()
@@ -231,3 +236,22 @@ def test_direct_submission_service_cannot_bypass_blueprint_mode():
         apply_application(intake, profile, link, None, None, submit=True)
     assert error.value.status_code == 403
     assert profile.underwriting_status == "screening"
+
+
+async def test_saved_bank_rows_must_match_the_current_selected_source(monkeypatch):
+    intake, profile, link = session()
+    rows = [{"month": "2026-11", "deposits": 30000, "complete_month": True}]
+    lookup = AsyncMock(return_value={"suggested_answers": {"bank_months": rows}, "selected_bank_account_key": "selected"})
+    monkeypatch.setattr("app.services.blueprint_reports.suggested_evidence", lookup)
+    db = Mock(commit=AsyncMock())
+    request_args = dict(blueprint_token="a" * 97, expected_revision=2)
+    fabricated = [{**rows[0], "deposits": 99999}]
+    with pytest.raises(HTTPException) as mismatched:
+        await service.save_authorized(db, intake, profile, link, Save(**request_args,
+            answers={"bank_months": fabricated, "bank_account_key": "selected"}))
+    assert mismatched.value.status_code == 422
+    db.commit.assert_not_awaited()
+    saved = await service.save_authorized(db, intake, profile, link, Save(**request_args,
+        answers={"bank_months": rows, "bank_account_key": "selected"}))
+    assert saved["answers"]["bank_months"] == rows
+    assert lookup.await_args.kwargs["answers"]["bank_account_key"] == "selected"

@@ -51,6 +51,7 @@ class Start(BaseModel):
     locale: Literal["en", "es"] = "en"
     privacy_acknowledged: Literal[True]
     terms_accepted: Literal[True]
+    email_delivery_requested: bool = Field(default=True, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
     lending_updates_consent: bool = Field(default=False, strict=True)
     sms_transactional_consent: bool = Field(default=False, strict=True)
@@ -66,6 +67,11 @@ class Start(BaseModel):
             for key in ("has_term_loans", "more_than_two_mcas"):
                 if key in value and value[key] is not None and not isinstance(value[key], bool):
                     raise ValueError(f"{key} must be yes, no, or unknown.")
+            if value.get("public_flow_version") == 2:
+                from app.services.blueprint_evidence import STATEMENT_ANSWER_KEYS
+
+                if any(value.get(key) is not None for key in STATEMENT_ANSWER_KEYS):
+                    raise ValueError("Connect a business account or upload bank statement PDFs to supply bank figures.")
         return validate_json_object(value)
 
 

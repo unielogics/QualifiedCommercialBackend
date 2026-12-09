@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.dealer_os.services import client_room
 from app.models.blueprint import BlueprintDelivery
-from app.models.bucket import BucketShare
+from app.models.bucket import BucketFile, BucketRequestedDocument, BucketShare
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.services import blueprint_reports as reports
 from app.services import blueprint_sessions as sessions
@@ -60,6 +60,7 @@ class ReferralAccess(Access):
 
 class UploadInit(Access):
     file_name: str = Field(min_length=1, max_length=255)
+    document_kind: Literal["bank_statement", "tax_return"] | None = None
     content_type: str = Field(default="application/pdf", max_length=160)
     size_bytes: int = Field(ge=1, le=40 * 1024 * 1024)
     idempotency_key: UUID
@@ -125,22 +126,46 @@ async def evidence(payload: Access, db: AsyncSession = Depends(get_db)):
     return await reports.suggested_evidence(db, intake)
 
 
+_PLAYBOOK_DOCUMENTS = {"bank_statement": "bank_statements", "tax_return": "business_tax_return"}
+_PLAYBOOK_UPLOADS = {"Blueprint bank-statement upload", "Blueprint tax-return upload"}
+
+
 @router.post("/upload-init")
 async def upload_init(payload: UploadInit, request: Request, db: AsyncSession = Depends(get_db)):
     import app.routers.dealer_ai_intake as core
 
-    intake, _, _ = await _owner(db, payload.blueprint_token)
+    intake, _, link = await sessions.authorize(db, payload.blueprint_token)
+    # A scoped blueprint token can supply a new document before PIN setup.
+    # Reading source analysis, downloading and sharing still use _owner.
+    if payload.document_kind is None:
+        client_room.require_passcode_setup(link)
+    if payload.document_kind == "bank_statement" and payload.content_type != "application/pdf":
+        raise HTTPException(422, "Upload a business bank statement PDF")
     if payload.content_type not in {"application/pdf", "image/jpeg", "image/png", "image/heic"}:
         raise HTTPException(422, "Upload a PDF or a supported return image")
+
+    doc = None
+    if payload.document_kind is not None:
+        doc = (await db.execute(select(BucketRequestedDocument).where(
+            BucketRequestedDocument.bucket_id == intake.bucket_id,
+            BucketRequestedDocument.requirement_key == _PLAYBOOK_DOCUMENTS[payload.document_kind],
+            BucketRequestedDocument.status != "not_applicable",
+        ).limit(1))).scalar_one_or_none()
+        if doc is None:
+            raise HTTPException(409, "The document request is unavailable. Refresh your playbook and retry.")
+    label = "Blueprint bank-statement upload" if payload.document_kind == "bank_statement" else "Blueprint tax-return upload"
     return await core._start_upload(
         db,
         intake,
-        core.DealerFileUploadInit(**payload.model_dump(exclude={"blueprint_token"})),
+        core.DealerFileUploadInit(
+            **payload.model_dump(exclude={"blueprint_token", "document_kind"}),
+            requested_document_id=doc.id if doc is not None else None,
+        ),
         request,
         actor_name=intake.full_name,
         actor_email=intake.email,
         source_kind="client_room",
-        source_detail="Blueprint tax-return upload",
+        source_detail=label,
     )
 
 
@@ -151,7 +176,13 @@ async def upload_complete(
     import app.routers.dealer_ai_intake as core
     from app.schemas.bucket import BucketFileRead
 
-    intake, _, _ = await _owner(db, payload.blueprint_token)
+    intake, _, link = await sessions.authorize(db, payload.blueprint_token)
+    pre_pin = client_room.passcode_needs_setup(link)
+    if pre_pin:
+        pending = await db.get(BucketFile, payload.file_id)
+        if (pending is None or pending.bucket_id != intake.bucket_id or pending.upload_link_id != link.id
+                or pending.source_detail not in _PLAYBOOK_UPLOADS or pending.requested_document_id is None):
+            raise HTTPException(404, "Upload not found in this playbook")
     file = await core._complete_upload(
         db,
         intake,
@@ -160,6 +191,8 @@ async def upload_complete(
         actor_name=intake.full_name,
         actor_email=intake.email,
     )
+    if pre_pin:
+        return {"id": str(file.id), "status": file.status}
     return BucketFileRead.model_validate(file)
 
 
