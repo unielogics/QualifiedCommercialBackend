@@ -1,9 +1,15 @@
 """Render clearly fictitious EN/ES review samples and reusable preparation PDFs."""
+import argparse
 from datetime import UTC, datetime
 from pathlib import Path
-import argparse
+
 import fitz
-from app.services.blueprint_pdf import DEFAULT_BRANDING, render_blueprint_pdf, render_preparation_guide
+
+from app.services.blueprint_pdf import (
+    DEFAULT_BRANDING,
+    render_blueprint_pdf,
+    render_preparation_guide,
+)
 from app.services.blueprint_reports import report_copy
 
 parser=argparse.ArgumentParser()

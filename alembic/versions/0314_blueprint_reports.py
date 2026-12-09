@@ -2,6 +2,7 @@
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import JSONB, UUID
+
 from alembic import op
 
 revision = "0314_blueprint_reports"
