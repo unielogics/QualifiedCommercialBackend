@@ -185,22 +185,22 @@ class Brief:
         return payload
 
 
-def _dos_donts(brief, number):
+def _dos_donts(brief, number, *, bank_only=False):
     brief.section(number, brief.t("Do's and don'ts", "Qué hacer y qué evitar"))
     brief.text(brief.t("DO", "QUÉ HACER"), 8, True, TEAL, gap=6)
     brief.bullets(
         [
             brief.t(
-                "Keep complete returns, schedules and supporting records for the same business and period.",
-                "Conserve declaraciones, anexos y comprobantes completos del mismo negocio y período.",
+                "Keep complete bank statements and supporting deposit records for the selected account and period." if bank_only else "Keep complete returns, schedules and supporting records for the same business and period.",
+                "Conserve estados bancarios completos y comprobantes de depósitos de la cuenta y período seleccionados." if bank_only else "Conserve declaraciones, anexos y comprobantes completos del mismo negocio y período.",
             ),
             brief.t(
                 "Reconcile sales, deposits and existing loan/MCA payments before reviewing capacity.",
                 "Concilie ventas, depósitos y pagos de préstamos o MCA antes de revisar su capacidad.",
             ),
             brief.t(
-                "Ask your accountant to substantiate candidate adjustments and supportable future earnings.",
-                "Pida a su contador que respalde los posibles ajustes y las ganancias futuras justificables.",
+                "Review deposit exclusions and the selected bank checks with your accountant or funding team." if bank_only else "Ask your accountant to substantiate candidate adjustments and supportable future earnings.",
+                "Revise las exclusiones de depósitos y las verificaciones bancarias con su contador o equipo financiero." if bank_only else "Pida a su contador que respalde los posibles ajustes y las ganancias futuras justificables.",
             ),
         ]
     )
@@ -415,7 +415,7 @@ def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: d
         [a.get("label", "") if isinstance(a, dict) else str(a) for a in report.get("actions", [])]
     )
     b.bullets(report.get("accountant_guide", []))
-    _dos_donts(b, 5)
+    _dos_donts(b, 5, bank_only=bank_only)
     b.section(6, t("Resources and support", "Recursos y asistencia"))
     for item in report.get("resources", []):
         b.ensure(35)
