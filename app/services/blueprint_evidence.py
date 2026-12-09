@@ -86,6 +86,7 @@ def bank_and_contact_suggestions(rows, answers):
                      "average_daily_balance": _number(_value(raw, "average_daily_balance", "average_ledger_balance")),
                      "negative_balance_days": _number(_value(raw, "negative_balance_days", "negative_days")),
                      "eligible_deposits": _number(_value(raw, "eligible_business_deposits", "eligible_deposits")),
+                     "excluded_deposits": _number(_value(raw, "excluded_deposits", "non_sales_inflows", "non_revenue_deposits")),
                      "beginning_balance": _number(raw.get("beginning_balance")),
                      "ending_balance": _number(raw.get("ending_balance")),
                      "nsf_count": _number(_value(raw, "nsf_or_overdraft_count", "nsf_count"))}
@@ -105,7 +106,7 @@ def bank_and_contact_suggestions(rows, answers):
                 dates = raw["negative_balance_dates"]
                 if all(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and day.startswith(month + "-") for day in dates):
                     entry["negative_balance_days"] = len(set(dates))
-            for key in ("withdrawals", "eligible_deposits", "negative_balance_days"):
+            for key in ("withdrawals", "eligible_deposits", "excluded_deposits", "negative_balance_days"):
                 if entry[key] is not None and entry[key] < 0:
                     entry[key] = None
             if entry["eligible_deposits"] is not None and entry["deposits"] is not None and entry["eligible_deposits"] > entry["deposits"]:

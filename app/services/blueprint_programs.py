@@ -195,6 +195,10 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
               "status": "needs_information", "disclosures": [
                   "Conditional illustration of gross note principal; lender review and evidence are required.",
                   "Bank deposits are not business earnings. Proposed add-backs remain subject to program acceptance."]}
+    result["published_amount_limits"] = {
+        "minimum": number(_value(terms, "minimum_amount")),
+        "maximum": number(_value(terms, "maximum_amount")),
+    }
     try:
         config = _config(terms)
     except ValidationError:
@@ -233,6 +237,20 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
             result["missing_information"].append("Confirm each program-allowed add-back, including explicit zero amounts.")
         else:
             annual += sum(addbacks)
+    # Educational bridge from confirmed inputs only, under this exact approved
+    # policy. It does not accept a source or establish underwriting EBITDA.
+    if uses_earnings:
+        allowed = list(config.allowed_addbacks) if config.earnings_basis == "profit_plus_addbacks" else []
+        result["earnings_bridge"] = {
+            "basis": config.earnings_basis,
+            "reported_profit": profit,
+            "period_months": period,
+            "allowed_addbacks": allowed,
+            "confirmed_addbacks": {key: number(answers.get(key), negative=False) for key in allowed},
+            "qualifying_annual_earnings": money(annual) if annual is not None else None,
+            "continuing_monthly_debt_payments": retained,
+            "source_acceptance": "owner_confirmed_assessment_only",
+        }
     revenue = number(answers.get("annual_revenue"))
     sizing_revenue = revenue
     if not quote_only and (bank_based or config.bank_checks):

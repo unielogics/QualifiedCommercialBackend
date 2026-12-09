@@ -83,7 +83,8 @@ def bank_metrics(answers: dict, months: int | None, *, today: date) -> tuple[dic
         excluded = number(row.get("excluded_deposits"))
         if adjusted is None and total is not None and excluded is not None and excluded <= total:
             adjusted = total - excluded
-        if adjusted is None or (total is not None and adjusted > total):
+        if (adjusted is None or (total is not None and adjusted > total)
+                or total is not None and excluded is not None and adjusted is not None and abs(total - excluded - adjusted) > 0.01):
             break
         eligible.append(adjusted)
     if len(eligible) == months:
