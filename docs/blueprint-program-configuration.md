@@ -81,3 +81,12 @@ are known. An amount outside published limits is flagged accordingly.
 the existing audited settings API. Each PDF snapshots its branding. The actual
 QC logo is bundled at `app/assets/qc-icon.svg`; no placeholder phone is generated.
 Configuration health reports missing/invalid branding without changing saved PDFs.
+
+
+## Product-specific bank inputs
+
+Calculation versions can choose `revenue_basis: bank_deposits` with `sizing_method: revenue_percentage` (or combine it with DSCR). This uses eligible business deposits annualized from `bank_lookback_months` complete, consecutive closed calendar months of the selected operating account. It does not require reported tax earnings unless the program also enables DSCR or publishes an earnings minimum. Raw deposits require confirmed eligible amounts or explicit exclusions for non-revenue inflows; transfers and borrowed funds must not silently become revenue, EBITDA or tax profit.
+
+`bank_checks` contains only the metrics selected by staff. Each enabled check has an approved minimum, maximum or both. Supported metrics are average monthly deposits/withdrawals, annualized eligible business deposits, calendar-day-weighted average daily balance, average ending balance, negative-balance days and NSF/overdraft counts. Unselected metrics do not request data or block a range. A missing selected metric keeps the range pending; an out-of-limit metric goes to manual review. An unset bound is different from an explicit zero. Incomplete checks may be saved as drafts; readiness shows why capacity remains pending. Payment-only quotes do not require bank evidence.
+
+These choices version with the existing commercial-terms JSON configuration. No data migration or production policy defaults are introduced. Published eligibility checks remain separate and are never disabled by a calculation toggle. Staff should align those checks with the evidence the product actually uses.

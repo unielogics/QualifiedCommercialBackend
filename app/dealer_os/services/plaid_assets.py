@@ -181,6 +181,7 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                         "month": month_key,
                         "total_deposits": deposits,
                         "total_withdrawals": withdrawals,
+                        "balance_days_observed": len({observed for observed, _ in balances}),
                         "beginning_balance": balance_values[0] if balance_values else None,
                         "ending_balance": balance_values[-1] if balance_values else None,
                         "average_ledger_balance": (

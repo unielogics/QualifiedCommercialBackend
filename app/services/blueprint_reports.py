@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 
@@ -61,6 +62,10 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
             readiness = dict(row.get("readiness") or {})
             readiness.pop("issues", None)
             row["readiness"] = readiness
+            if not es:
+                row["screening_reasons"] = [
+                    "A published eligibility check still needs confirmed information." if re.search(r"\b[a-z_]+ (?:gte|lte|eq|gt|lt|present)\b", str(reason)) else reason
+                    for reason in row.get("screening_reasons", [])]
             if es:
                 row["screening_reasons"] = (
                     ["Confirme los datos pendientes con su equipo de financiamiento."]
@@ -81,7 +86,11 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
     current, prospective = client_view(current), client_view(prospective)
     missing = list(current.get("missing_information") or [])
     actions = []
-    if answers.get("tax_income") is None or answers.get("annual_revenue") is None:
+    requirements = [row["input_requirements"] for row in current.get("program_results", []) if row.get("input_requirements")]
+    needs_tax = any(row.get("tax_earnings") for row in requirements) if requirements else True
+    needs_reported_revenue = any(row.get("reported_revenue") for row in requirements) if requirements else True
+    needs_bank = any(row.get("bank_statements") for row in requirements)
+    if (needs_tax and answers.get("tax_income") is None) or (needs_reported_revenue and answers.get("annual_revenue") is None):
         actions.append(
             {
                 "key": "tax",
@@ -91,6 +100,10 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
                 ),
             }
         )
+    if needs_bank and (not answers.get("bank_months") or any("bank" in item.casefold() or "deposit" in item.casefold() for item in missing)):
+        actions.append({"key": "bank", "label": t(
+            "Add or confirm the bank-statement months and the checks selected for your program. Tax returns are only needed by programs that use tax earnings.",
+            "Agregue o confirme los meses bancarios y las verificaciones seleccionadas. Solo los programas que usan ganancias fiscales necesitan declaraciones.")})
     if answers.get("has_term_loans") is None:
         actions.append(
             {
@@ -121,6 +134,7 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
         answers.get("debts") is None
         and answers.get("no_debt") is not True
         and not scalar_debt_known
+        and (not requirements or any(row.get("debt_payments") or row.get("debt_balances") for row in requirements))
     ):
         actions.append(
             {
@@ -135,8 +149,8 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
         {
             "key": "accountant",
             "label": t(
-                "Review the next-return plan with your accountant.",
-                "Revise el plan de su próxima declaración con su contador.",
+                "Review the next-return plan with your accountant." if needs_tax else "Review the selected bank analysis with your accountant or funding team.",
+                "Revise el plan de su próxima declaración con su contador." if needs_tax else "Revise el análisis bancario seleccionado con su contador o equipo financiero.",
             ),
         }
     )
@@ -210,6 +224,11 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
                 "Review supportable earnings targets for the next unfiled return. Filed facts remain unchanged and proposed tax treatment requires professional review.",
                 "Revise objetivos de ganancias justificables para la próxima declaración. Los datos declarados se conservan y el tratamiento fiscal propuesto requiere revisión profesional.",
             ),
+        ] if needs_tax else [
+            t("Review the selected bank-statement period, deposit exclusions, withdrawals and balance checks with your accountant or funding team.",
+              "Revise el período bancario, las exclusiones de depósitos, retiros y saldos con su contador o equipo financiero."),
+            t("Separate business receipts from transfers and borrowed funds. Unselected metrics do not become requirements for this program.",
+              "Separe los cobros comerciales de transferencias y fondos prestados. Las métricas no seleccionadas no son requisitos de este programa."),
         ],
         "resources": [
             {
