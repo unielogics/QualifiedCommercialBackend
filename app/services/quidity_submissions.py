@@ -22,7 +22,7 @@ from app.models.bucket import Bucket
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.quidity_submission import QuiditySubmission
-from app.schemas.quidity_submission import QuidityApplication
+from app.schemas.quidity_submission import QuidityApplication, QuidityCapture
 from app.services import application_profiles, quidity_client, secure_ssns
 
 CONSENT_VERSION = "quidity-two-year-submission-v1"
@@ -58,8 +58,10 @@ async def decrypt(profile_id: UUID, submission_id: UUID, encrypted: bytes) -> di
 def can_correct(row) -> bool:
     return bool(
         row
-        and row.status == "needs_attention"
-        and row.error_code == "validation_error"
+        and (
+            row.status == "pending_completion"
+            or (row.status == "needs_attention" and row.error_code == "validation_error")
+        )
         and not row.reference_id
     )
 
@@ -79,11 +81,61 @@ def summary(row) -> dict | None:
         "attempts": row.attempts,
         "missing_required": readiness.get("missing_required", []),
         "recommended": readiness.get("recommended", []),
+        "vendor_missing_fields": readiness.get("vendor_missing_fields", []),
+        "can_submit": readiness.get("ready") is True and row.status != "submitted",
         "can_correct": can_correct(row),
         "can_retry": not row.reference_id
         and not can_correct(row)
         and row.status in {"retry_pending", "needs_attention"},
     }
+
+
+def vendor_projection(payload):
+    """No internal ownership answer, reference token or credit estimate is sent to Quidity."""
+    body = {key: payload.get(key) for key in ("business", "contact", "loan", "owners")}
+    body["owners"] = [
+        {
+            key: value
+            for key, value in owner.items()
+            if key
+            in {
+                "first_name",
+                "last_name",
+                "ownership_percentage",
+                "date_of_birth",
+                "ssn",
+                "email",
+                "phone",
+                "home_address",
+            }
+        }
+        for owner in (body.get("owners") or [])
+    ]
+    try:
+        application = QuidityApplication.model_validate(body)
+    except ValidationError as exc:
+        fields = list(
+            dict.fromkeys(
+                ".".join(str(part) for part in item["loc"]) or "owners" for item in exc.errors()
+            )
+        )
+        messages = ["Quidity needs " + path.replace(".", " / ") + "." for path in fields]
+        if len(body["owners"]) > 3:
+            messages = [
+                "Quidity accepts up to three owners. Staff must review the full ownership allocation; no owner was omitted.",
+                *[text for text in messages if text != "Quidity needs owners."],
+            ]
+        return None, {
+            "ready": False,
+            "vendor_missing_fields": fields,
+            "missing_required": messages,
+            "recommended": [],
+        }
+    return {
+        **application.wire(),
+        "product": "two_year_term_loan",
+        "external_reference_id": payload.get("external_reference_id"),
+    }, {"ready": True, "vendor_missing_fields": [], "missing_required": [], "recommended": []}
 
 
 async def latest(db, profile_id):
@@ -120,6 +172,8 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
         "external_reference_id": "QC-" + str(profile.id),
     }
     fingerprint = hashlib.sha256(canonical(payload)).hexdigest()
+    _, readiness = vendor_projection(payload)
+    status = "queued" if readiness["ready"] else "pending_completion"
     if current is not None:
         if current.payload_hash == fingerprint:
             return current
@@ -133,8 +187,12 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
         current.encrypted_payload = await encrypt(profile.id, current.id, payload)
         current.idempotency_key = str(uuid4())
         current.payload_hash = fingerprint
-        current.status, current.error_code, current.error = "queued", None, None
-        current.next_attempt_at, current.claim_token = datetime.now(UTC), None
+        current.status, current.error_code, current.error = status, None, None
+        current.readiness = readiness
+        current.next_attempt_at, current.claim_token = (
+            datetime.now(UTC) if readiness["ready"] else None,
+            None,
+        )
         current.attempts = 0
         current.consent = consent_record(source, actor_id, audit)
         activity(
@@ -152,16 +210,16 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
         payload_hash=fingerprint,
         encrypted_payload=await encrypt(profile.id, identifier, payload),
         consent=consent_record(source, actor_id, audit),
-        status="queued",
+        status=status,
         attempts=0,
-        next_attempt_at=datetime.now(UTC),
-        readiness={},
+        next_attempt_at=datetime.now(UTC) if readiness["ready"] else None,
+        readiness=readiness,
     )
     db.add(row)
     activity(
         db,
         profile,
-        "queued",
+        status,
         submission_id=str(row.id),
         environment=row.environment,
         consent_version=CONSENT_VERSION,
@@ -191,6 +249,8 @@ async def retry(db, profile):
         raise HTTPException(
             422, "Complete the application and confirm authorization before submitting."
         )
+    if row.status == "pending_completion":
+        return row
     if can_correct(row):
         raise HTTPException(409, "Review and correct the application before submitting again.")
     if row.status in {"submitted", "sending", "queued"}:
@@ -252,10 +312,12 @@ async def dispatch(submission_id):
         identifier, profile_id = row.id, row.profile_id
         encrypted, key, environment = row.encrypted_payload, row.idempotency_key, row.environment
         await db.commit()
-    failure, result = None, None
+    failure, result, completion = None, None, None
     try:
         payload = await decrypt(profile_id, identifier, encrypted)
-        result = await quidity_client.create_application(payload, key, environment)
+        outbound, completion = vendor_projection(payload)
+        if outbound is not None:
+            result = await quidity_client.create_application(outbound, key, environment)
     except quidity_client.QuidityError as exc:
         failure = exc
     except (HTTPException, InvalidTag, ValueError, UnicodeError, KeyError):
@@ -271,7 +333,10 @@ async def dispatch(submission_id):
         )
         if row is None:
             return
-        if failure is None:
+        if failure is None and result is None:
+            row.status, row.readiness, row.next_attempt_at = "pending_completion", completion, None
+            row.error_code, row.error = None, None
+        elif failure is None:
             data = result["data"]
             row.status, row.reference_id = "submitted", data["reference_id"]
             row.request_id = result.get("request_id")
@@ -356,7 +421,7 @@ async def record_public_owners(db, profile, application):
 
 async def draft_for_profile(db, profile):
     from app.dealer_os.models import DealerBusiness
-    from app.services import business_ein
+    from app.services import business_ein, business_profile
 
     client = await db.get(Client, profile.client_id) if profile.client_id else None
     bucket = await db.get(Bucket, profile.primary_bucket_id) if profile.primary_bucket_id else None
@@ -366,15 +431,17 @@ async def draft_for_profile(db, profile):
     dealer = await db.get(DealerBusiness, profile.dealer_id) if profile.dealer_id else None
     ein = await business_ein.read(db, profile)
     rows = await application_profiles.owner_rows(db, profile)
+    rows = sorted(rows, key=lambda owner: not bool(owner.is_primary))
+    declared = business_profile.of_intake(intake) if intake else {}
     facts = ((intake.intake_state or {}).get("small_business_loan_facts") or {}) if intake else {}
     contact_name = getattr(intake, "full_name", None) or getattr(client, "name", "") or ""
     names = contact_name.split(None, 1)
     phone = getattr(intake, "phone", None) or getattr(client, "phone", "") or ""
     address = {
-        "line1": getattr(dealer, "address", "") or "",
-        "city": getattr(dealer, "city", "") or "",
-        "state": getattr(dealer, "state", "") or facts.get("state", ""),
-        "zip": getattr(dealer, "zip", "") or "",
+        "line1": declared.get("street") or getattr(dealer, "address", "") or "",
+        "city": declared.get("city") or getattr(dealer, "city", "") or "",
+        "state": declared.get("state") or getattr(dealer, "state", "") or facts.get("state", ""),
+        "zip": declared.get("zip") or getattr(dealer, "zip", "") or "",
     }
     from app.services import funding_requests
 
@@ -382,6 +449,8 @@ async def draft_for_profile(db, profile):
         getattr(intake, "requested_loan_amount", None) if intake else None
     )
     return {
+        "_ein_conflict": bool(ein.conflict),
+        "_ein_explicitly_cleared": ein.source == "manual" and ein.ein is None and not ein.conflict,
         "business": {
             "legal_name": getattr(dealer, "legal_name", None)
             or getattr(intake, "business_name", None)
@@ -390,8 +459,8 @@ async def draft_for_profile(db, profile):
             "tax_id": ein.ein if not ein.conflict and ein.ein else "",
             "entity_type": profile.entity_type or "",
             "address": address,
-            "phone": getattr(dealer, "phone", None) or phone,
-            "email": getattr(dealer, "email", None) or getattr(client, "email", "") or "",
+            "phone": declared.get("business_phone") or getattr(dealer, "phone", None) or "",
+            "email": getattr(dealer, "email", None) or "",
             "phone_type": "mobile",
         },
         "contact": {
@@ -406,6 +475,7 @@ async def draft_for_profile(db, profile):
         },
         "owners": [
             {
+                "owner_id": str(o.id),
                 "first_name": o.first_name,
                 "last_name": o.last_name,
                 "ownership_percentage": float(o.ownership_pct) if o.ownership_pct else None,
@@ -420,37 +490,62 @@ async def draft_for_profile(db, profile):
                     "zip": o.zip or "",
                 },
             }
-            for o in rows[:3]
+            for o in rows[:25]
         ],
+        "sole_twenty_percent_owner": None,
     }
 
 
 async def state(db, profile):
+    from app.services import quidity_prefill
+
     row = await latest(db, profile.id)
-    draft = None
+    saved = None
     if row is not None:
         try:
             encrypted = await db.scalar(
                 select(QuiditySubmission.encrypted_payload).where(QuiditySubmission.id == row.id)
             )
             saved = await decrypt(profile.id, row.id, encrypted)
-            draft = {key: saved[key] for key in ("business", "contact", "loan", "owners")}
-            draft["business"]["tax_id"] = ""
-            for owner in draft["owners"]:
-                owner["ssn"] = ""
         except (HTTPException, InvalidTag, ValueError, KeyError):
             pass
-    if draft is None:
-        draft = await draft_for_profile(db, profile)
+    result = await quidity_prefill.derive(
+        db, profile, await draft_for_profile(db, profile), row=row, saved=saved
+    )
+    quidity_prefill.attach_references(profile, result)
+    draft = result.draft
+    validation = quidity_prefill.capture_fields(draft)
     try:
-        QuidityApplication.model_validate(draft)
+        capture = QuidityCapture.model_validate(validation)
         missing = []
+        actual = quidity_prefill.resolve_references(profile, capture, result).wire()
     except ValidationError as exc:
-        missing = [".".join(str(x) for x in e["loc"]) for e in exc.errors()]
+        missing = [".".join(str(x) for x in e["loc"]) or "owners" for e in exc.errors()]
+        actual = validation
+    _, readiness = vendor_projection(actual)
     return {
         "configured": quidity_client.configured() and secure_ssns.configured(),
         "environment": row.environment if row else quidity_client.environment(),
         "submission": summary(row),
         "draft": draft,
         "missing_fields": missing,
+        "vendor_missing_fields": readiness["vendor_missing_fields"],
+        "sources": result.sources,
+        "conflicts": result.conflicts,
     }
+
+
+async def resolve_capture(db, profile, application):
+    from app.services import quidity_prefill
+
+    row = await latest(db, profile.id)
+    saved = None
+    if row is not None:
+        encrypted = await db.scalar(
+            select(QuiditySubmission.encrypted_payload).where(QuiditySubmission.id == row.id)
+        )
+        saved = await decrypt(profile.id, row.id, encrypted)
+    result = await quidity_prefill.derive(
+        db, profile, await draft_for_profile(db, profile), row=row, saved=saved
+    )
+    return quidity_prefill.resolve_references(profile, application, result)

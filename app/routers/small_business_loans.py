@@ -36,7 +36,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.routers.quidity_reviews import naics_codes
 from app.schemas.quidity_review import ReviewRequest
-from app.schemas.quidity_submission import QuidityApplication, SafeValidationRoute
+from app.schemas.quidity_submission import QuidityCapture, SafeValidationRoute
 from app.services import (
     application_profiles,
     funding_programs,
@@ -63,7 +63,7 @@ class LoanReviewRequest(ReviewRequest):
     monthly_revenue: float | None = Field(default=None, ge=0, le=1e13)
     average_daily_balance: float | None = Field(default=None, ge=-1e13, le=1e13)
     years_in_business: float | None = Field(default=None, ge=0, le=200)
-    quidity_application: QuidityApplication | None = None
+    quidity_application: QuidityCapture | None = None
     quidity_consent: Literal[True] | None = None
 
     @model_validator(mode="after")
@@ -81,6 +81,10 @@ class LoanReviewRequest(ReviewRequest):
             if self.quidity_application is None or self.quidity_consent is not True:
                 raise ValueError(
                     "Complete the Quidity application and authorize its submission for the Fast Working Capital Loan."
+                )
+            if any(owner.ssn_ref for owner in self.quidity_application.owners):
+                raise ValueError(
+                    "Saved identity references are available only on an authenticated existing file."
                 )
             if self.quidity_application.loan.amount_requested != self.requested_amount:
                 raise ValueError("The Quidity amount must match the requested loan amount.")

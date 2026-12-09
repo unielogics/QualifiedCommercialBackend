@@ -1,6 +1,6 @@
 # Quidity two-year term-loan integration
 
-Implemented locally after explicit authorization for the public form and underwriting action to collect, encrypt and transmit owners' SSNs, dates of birth and home addresses to Quidity. Nothing in this branch is deployed. Public automation ships disabled until its coordinated release is configured.
+The public form is the primary application flow; the underwriting action reuses the current application and its matching uploaded evidence. Runtime configuration controls the target environment and coordinated public rollout.
 
 ## Contract and scope
 
@@ -8,7 +8,9 @@ The documented API accepts `two_year_term_loan`, $5,001–$250,000, annual reven
 
 The public scope is `/small-business-loans/fast-working-capital-loan` (including Spanish and comparisons selecting it), using its existing internal-file creation. Jumbo, EZ, secured refinancing and the separate `/programs/quidity-working-capital` request are not automatic Quidity entry points. The guarded underwriting action can explicitly submit another eligible existing internal file to the same vendor product.
 
-Schema: `app/schemas/quidity_submission.py`. A frontend may provide only `business`, `contact`, `loan`, `owners` in `quidity_application`, plus distinct `quidity_consent: true`. The backend owns `product`, `external_reference_id` and `Idempotency-Key`.
+Schema: `app/schemas/quidity_submission.py`. `QuidityCapture` stores the internal application: business, contact, loan, up to 25 named owners, and the explicit `sole_twenty_percent_owner` answer. All positive ownership shares must total exactly 100%; the primary owner has no minimum share. The primary SSN/DOB are required, while secondary SSNs/DOBs may be collected separately. No owner is omitted or assigned a fabricated remainder. The public form sends distinct `quidity_consent: true`; the backend owns product, external reference and idempotency keys.
+
+`QuidityApplication` remains the separate vendor contract: 1–3 owners, with SSN/DOB required for every included owner. Captures that the vendor cannot yet receive are saved encrypted as `pending_completion`, with explicit missing-field reasons and zero external attempts. They can be reopened and completed. Internal capture is never described as successful vendor submission. Internal ownership answers and credit estimates are excluded from the outbound vendor body.
 
 ## Configuration
 
@@ -27,7 +29,9 @@ Coordinated release order: deploy migration/backend with the public flag false; 
 
 ## Underwriting action
 
-`GET /api/v1/application-profiles/{profile_id}/quidity` requires a super admin or underwriter plus the existing file-access guard. It returns `configured`, `environment`, a safe delivery summary, `draft` and `missing_fields` paths. Initial drafts use the canonical file EIN source, current requested amount, current owners and known dealer business address/contact. Saved snapshots never expose SSNs or their original EIN through this endpoint. Responses use `Cache-Control: no-store`.
+`GET /api/v1/application-profiles/{profile_id}/quidity` requires a super admin or underwriter plus the existing file-access guard. It returns configuration, delivery summary, current draft, capture/vendor missing-field paths, per-field provenance and conflicts. Current canonical amount, owner shares and business edits precede older encrypted captures. It reuses the existing guarded business-EIN read convention, so a trusted EIN is populated rather than requested twice. A conflicting or explicitly cleared current EIN is not replaced by an old snapshot.
+
+Owner SSNs are never returned. The view supplies only masked last four digits and short-lived, profile/environment/person/source-bound opaque `ssn_ref` values. Manual submission resolves those references server-side against the current exact source; expired, cross-owner, cross-file or changed-source references are refused. Current completed uploaded analyses must match exact current source bytes/version and permitted file ownership. Contract SSN reuse additionally requires the business/EIN, named owner and an independent matching shareholder last-four source. Conflicting sources are surfaced without selecting a value. Clearly marked synthetic sandbox deliveries and cross-environment snapshots are excluded from genuine application prefill.
 
 `POST` to the same path accepts `{ "application": { "business": {}, "contact": {}, "loan": {}, "owners": [] }, "consent": true }` for a new or explicitly correctable application, or `{}` to retry the saved immutable request. The response has the same shape as GET. Only a definitive vendor validation rejection unlocks correction (`can_correct`); timeout retries preserve the same payload/key (`can_retry`). Backend-generated product/reference fields cannot be supplied by the caller.
 
@@ -39,7 +43,9 @@ For the new public form, SSNs, owner dates of birth and home addresses remain ex
 
 Each saved request has a stable canonical payload, UUID idempotency key and `QC-<profile UUID>` external reference. Network failures, 429, temporary server errors and `request_in_progress` retry the exact request. Concurrent sends use a database row lease and claim token; lost responses are replayed with the same provider key. Eight automatic attempts lead to `needs_attention` rather than endless retries. Validation rejection can be explicitly corrected with a new key only when no remote reference was accepted; ambiguous timeouts never permit payload changes. Duplicate conflicts require reconciliation rather than creating a new file.
 
-States: `queued`, `sending`, `submitted`, `retry_pending`, `needs_attention`. `submitted` means Quidity accepted the application, not that credit was approved or underwriting began. Keep the vendor reference, environment, request ID, provider status and missing/recommended document categories attached to the internal file.
+States: `pending_completion`, `queued`, `sending`, `submitted`, `retry_pending`, `needs_attention`. `submitted` means Quidity accepted the application, not that credit was approved or underwriting began. Keep the vendor reference, environment, request ID, provider status and missing/recommended document categories attached to the internal file. Already attempted delivery payloads remain frozen for safe retries; deriving a fresh view never rewrites a saved vendor request.
+
+Business and home address entry can use the existing `/api/v1/public/address/autocomplete` and `/resolve` proxy, or the authenticated property-intelligence address endpoints. No new provider or browser-exposed credential is required.
 
 Supporting-document forwarding is not connected. Quidity requires at least one bank statement to begin underwriting and expects three months, owners' driver's licenses and a voided business check. The accepted application may remain `pending_info_docs`. Automatic forwarding requires a separate explicit selection/category/month mapping and file-access checks; ordinary existing internal attachments are not sent indiscriminately.
 

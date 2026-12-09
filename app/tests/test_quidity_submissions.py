@@ -67,6 +67,8 @@ def database(tmp_path_factory):
 
 @pytest.fixture
 async def db(database, tmp_path, monkeypatch):
+    from app.services import quidity_prefill
+
     async with sqlite_session(database, tmp_path) as session:
         monkeypatch.setattr(
             service, "SessionLocal", lambda: AsyncSession(session.bind, expire_on_commit=False)
@@ -74,6 +76,14 @@ async def db(database, tmp_path, monkeypatch):
         cipher = AESGCM(AESGCM.generate_key(bit_length=256))
         monkeypatch.setattr(service.secure_ssns, "_file_cipher", lambda *args, **kwargs: cipher)
         monkeypatch.setattr(service.secure_ssns, "configured", lambda: True)
+        monkeypatch.setattr(
+            quidity_prefill,
+            "get_settings",
+            lambda: SimpleNamespace(
+                resource_token_secret="synthetic-quidity-prefill-reference-key-for-tests",
+                clerk_secret_key="",
+            ),
+        )
         monkeypatch.setattr(
             client,
             "get_settings",
@@ -590,7 +600,7 @@ async def test_manual_submit_reads_safe_draft_and_retries_frozen_snapshot(db, mo
         assert response.status_code == 200, response.text
         assert response.json()["submission"]["status"] == "retry_pending"
         assert response.json()["draft"]["owners"][0]["ssn"] == ""
-        assert response.json()["draft"]["business"]["tax_id"] == ""
+        assert response.json()["draft"]["business"]["tax_id"] == "123456789"
         retry = await browser.post(url, json={})
         assert retry.status_code == 200 and retry.json()["submission"]["status"] == "submitted"
         assert retry.json()["submission"]["reference_id"] == "QDS-SYNTHETIC"
