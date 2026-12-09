@@ -79,7 +79,7 @@ async def test_room_report_cannot_skip_initial_pin_choice(monkeypatch):
 
 async def test_pdf_replay_metadata_describes_stored_bytes(monkeypatch):
     from app.services import payment_authorization as storage
-    intake = SimpleNamespace(id=uuid4(), bucket_id=uuid4(), full_name="Owner", email="owner@example.com")
+    intake = SimpleNamespace(id=uuid4(), bucket_id=uuid4(), full_name="Owner", email="owner@example.com", intake_state={})
     row = SimpleNamespace(id=uuid4(), intake_id=uuid4(), report={}, contact={}, locale="en",
                           created_at=datetime.now(UTC), input_fingerprint="fingerprint")
     settings = SimpleNamespace(buckets_s3_prefix="private", s3_bucket="bucket")
@@ -100,3 +100,63 @@ async def test_pdf_replay_metadata_describes_stored_bytes(monkeypatch):
 def test_known_scalar_debt_is_not_repeated_as_a_missing_task(amount):
     report = reports.report_copy({"current_monthly_debt_payments": amount}, {"status": "needs_information"}, None, "en")
     assert "debt" not in {action["key"] for action in report["actions"]}
+
+
+async def test_typed_bank_upload_before_pin_uses_the_right_request_and_hides_file_details(monkeypatch):
+    from app.routers import dealer_ai_intake
+
+    intake = SimpleNamespace(bucket_id=uuid4(), full_name="Owner", email="owner@example.com")
+    link = SimpleNamespace(id=uuid4(), passcode_set_by_client_at=None)
+    document = SimpleNamespace(id=uuid4())
+    monkeypatch.setattr(routes.sessions, "authorize", AsyncMock(return_value=(intake, Mock(), link)))
+    uploaded = SimpleNamespace(id=uuid4(), status="uploaded", bucket_id=intake.bucket_id,
+        upload_link_id=link.id, requested_document_id=document.id, source_detail="Blueprint bank-statement upload")
+    initiate = AsyncMock(return_value={"file_id": uploaded.id, "upload_url": "https://example.invalid"})
+    monkeypatch.setattr(dealer_ai_intake, "_start_upload", initiate)
+    monkeypatch.setattr(dealer_ai_intake, "_complete_upload", AsyncMock(return_value=uploaded))
+    db = Mock(get=AsyncMock(return_value=uploaded), execute=AsyncMock(return_value=results(value=document)))
+    fields = dict(blueprint_token="x" * 97, file_name="statement.pdf", size_bytes=100, idempotency_key=uuid4())
+    with pytest.raises(HTTPException) as bad_media:
+        await routes.upload_init(routes.UploadInit(**fields, document_kind="bank_statement", content_type="image/png"), Mock(), db)
+    assert bad_media.value.status_code == 422
+    await routes.upload_init(routes.UploadInit(**fields, document_kind="bank_statement"), Mock(), db)
+    assert initiate.await_args.args[2].requested_document_id == document.id
+    complete = routes.UploadComplete(blueprint_token=fields["blueprint_token"], file_id=uploaded.id)
+    assert await routes.upload_complete(complete, Mock(), db) == {"id": str(uploaded.id), "status": "uploaded"}
+    uploaded.upload_link_id = uuid4()
+    with pytest.raises(HTTPException) as different_link:
+        await routes.upload_complete(complete, Mock(), db)
+    assert different_link.value.status_code == 404
+    with pytest.raises(HTTPException):
+        await routes.evidence(routes.Access(blueprint_token=fields["blueprint_token"]), db)
+
+
+def test_playbook_interactive_report_does_not_contain_program_results():
+    row = SimpleNamespace(id=uuid4(), locale="en", pdf_status="ready", pdf_file_id=None, report={
+        "facts": {"requested_amount": 100000}, "summary": "Example Term can support $80,000",
+        "current": {"scenarios": []}, "goal_comparison": {"minimum": 80000}, "prospective": {},
+        "program_results": [{"program_name": "Example Term"}], "missing_information": ["Example Term rule"],
+        "accountant_worksheet": {"sections": [], "next_return_targets": [{"program_name": "Example Term"}], "planning_note": "Example Term is pending"},
+    })
+    interactive = reports.snapshot_read(row)["report"]
+    assert "Example Term" not in str(interactive)
+    assert interactive["facts"]["requested_amount"] == 100000
+    assert row.report["program_results"] and row.report["accountant_worksheet"]["next_return_targets"]
+
+
+async def test_denied_pdf_email_still_saves_the_private_pdf(monkeypatch):
+    from app.services import payment_authorization as storage
+
+    intake = SimpleNamespace(id=uuid4(), bucket_id=uuid4(), full_name="Owner", email="owner@example.com",
+        intake_state={"legal_acceptance": {"blueprint_delivery_requested": False}})
+    row = SimpleNamespace(id=uuid4(), intake_id=intake.id, report={}, contact={}, locale="en",
+        created_at=datetime.now(UTC), input_fingerprint="pdf-fingerprint")
+    existing_file = SimpleNamespace(id=uuid4())
+    monkeypatch.setattr(reports, "get_settings", lambda: SimpleNamespace(buckets_s3_prefix="private"))
+    monkeypatch.setattr(reports, "render_blueprint_pdf", lambda *args: b"pdf")
+    monkeypatch.setattr(storage, "put_private_s3_object", lambda **kwargs: {"created": True})
+    db = Mock(get=AsyncMock(return_value=intake), execute=AsyncMock(return_value=results(value=existing_file)))
+    await reports._make_pdf(db, row)
+    assert row.pdf_status == "ready" and row.pdf_file_id == existing_file.id
+    assert db.execute.await_count == 1
+    db.add.assert_not_called()

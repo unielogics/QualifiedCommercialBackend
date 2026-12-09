@@ -369,10 +369,30 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
     return result
 
 
-async def build_blueprint_program_report(db, answers: dict) -> dict:
+PLAYBOOK_PROGRAM_KEYS = (
+    "small_business_ez_term",
+    "small_business_fast_working_capital",
+    "small_business_jumbo_term",
+    "sba_7a",
+    "sba_504",
+)
+
+
+def published_playbook_programs(programs):
+    """Use only named programs with a complete published capacity model."""
+    by_key = {_value(program, "program_key"): program for program in programs}
+    return [
+        by_key[key] for key in PLAYBOOK_PROGRAM_KEYS
+        if key in by_key and program_readiness(by_key[key]).capabilities["capacity"]
+    ]
+
+
+async def build_blueprint_program_report(db, answers: dict, *, playbook_only: bool = False) -> dict:
     from app.services import funding_programs
 
     programs = await funding_programs.admin_catalog(db)
+    if playbook_only:
+        programs = published_playbook_programs(programs)
     rows = [analyze_program(program, answers) for program in programs
             if program_readiness(program).status != "not_applicable"]
     scenarios = [{**scenario, "key": f"{row['program_key']}:{scenario['key']}",

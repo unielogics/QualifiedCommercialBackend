@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -223,303 +225,496 @@ def _dos_donts(brief, number, *, bank_only=False):
     )
 
 
-def _accountant_worksheet(brief, worksheet, number):
-    """Render the data contract without squeezing long bilingual labels into rows."""
-    if not worksheet:
-        return False
-    b, t = brief, brief.t
-    b.section(number, t("Accountant worksheet", "Hoja para su contador"))
-    b.text(worksheet.get("summary"), 9)
-    states = {"pending": t("Pending", "Pendiente"), "conflict": t("Review", "Revisar"),
-              "confirmed": t("Confirmed input", "Dato confirmado"), "calculated": t("Calculated", "Calculado")}
+PALE = (0.94, 0.965, 0.96)
+MINT = (0.88, 0.94, 0.92)
+ROSE = (0.985, 0.94, 0.935)
+WHITE = (1, 1, 1)
 
-    def display(row, key="value"):
-        value = row.get(key)
+
+def _numeric(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+class Editorial:
+    """Editorial page system matching the supplied Funding Blueprint playbook."""
+
+    def __init__(self, locale, branding, date, reference):
+        self.es = locale == "es"
+        self.brand = {**DEFAULT_BRANDING, **(branding or {})}
+        self.date, self.reference = date, reference
+        self.doc = fitz.open()
+        self.logo = fitz.open(stream=_logo_pdf(), filetype="pdf")
+        self.page, self.y, self.title = None, 0, ""
+        base = Path(__file__).resolve().parents[1] / "assets" / "fonts"
+        self.face_files = {key: base / name for key, name in (
+            ("body", "NotoSans-Regular.ttf"), ("bold", "NotoSans-Bold.ttf"),
+            ("serif", "NotoSerifDisplay-Regular.ttf"))}
+        self.faces = {key: fitz.Font(fontfile=str(path)) if path.is_file() else fitz.Font(fontname={
+            "body": "helv", "bold": "hebo", "serif": "tiro"}[key]) for key, path in self.face_files.items()}
+        self.font_names = {key: "QC" + key if path.is_file() else {
+            "body": "helv", "bold": "hebo", "serif": "tiro"}[key] for key, path in self.face_files.items()}
+
+    def t(self, en, es):
+        return es if self.es else en
+
+    def wrap(self, text, width, size, face="body"):
+        text = str(text or "").replace("—", "-").replace("–", "-").replace("’", "'")
+        lines = []
+        for paragraph in text.splitlines() or [""]:
+            line = ""
+            for word in paragraph.split():
+                if self.faces[face].text_length(word, fontsize=size) > width:
+                    chunks, chunk = [], ""
+                    for char in word:
+                        if self.faces[face].text_length(chunk + char, fontsize=size) > width:
+                            chunks.append(chunk)
+                            chunk = char
+                        else:
+                            chunk += char
+                    words = chunks + [chunk]
+                else:
+                    words = [word]
+                for part in words:
+                    candidate = (line + " " + part).strip()
+                    if line and self.faces[face].text_length(candidate, fontsize=size) > width:
+                        lines.append(line)
+                        line = part
+                    else:
+                        line = candidate
+            lines.append(line)
+        return lines
+
+    def draw(self, text, x, y, width=524, size=9.2, face="body", color=INK, leading=1.4):
+        lines = self.wrap(text, width, size, face)
+        for index, line in enumerate(lines):
+            self.page.insert_text((x, y + size + index * size * leading), line,
+                                  fontsize=size, fontname=self.font_names[face], color=color)
+        return len(lines) * size * leading
+
+    def new_page(self, title="", kicker="", subtitle="", *, cover=False):
+        self.page = self.doc.new_page(width=612, height=792)
+        for key, path in self.face_files.items():
+            if path.is_file():
+                self.page.insert_font(fontname=self.font_names[key], fontfile=str(path))
+        self.page.show_pdf_page(fitz.Rect(44, 28, 74, 58), self.logo, 0)
+        self.draw("QUALIFIED COMMERCIAL", 84, 29, 260, 8.8, "bold", NAVY)
+        self.draw(self.t("BUSINESS FINANCING READINESS", "PREPARACIÓN FINANCIERA EMPRESARIAL"), 84, 43, 300, 6.3, color=MUTED)
+        if not cover:
+            self.draw(self.t("FUNDING BLUEPRINT", "PLAN DE FINANCIAMIENTO"), 390, 34, 178, 7.1, color=MUTED)
+            self.page.draw_line((44, 70), (568, 70), color=LINE, width=0.6)
+            self.draw(kicker.upper(), 44, 88, size=7.8, face="bold", color=TEAL)
+            self.y = 108 + self.draw(title, 44, 108, size=25, face="serif", color=NAVY, leading=1.13)
+            if subtitle:
+                self.y += 9
+                self.y += self.draw(subtitle, 44, self.y, size=9.1, color=MUTED)
+            self.y += 21
+        else:
+            self.y = 116
+        self.title = title
+
+    def ensure(self, height):
+        if self.y + height > 700:
+            self.new_page(self.title, self.t("CONTINUED", "CONTINUACIÓN"))
+
+    def paragraph(self, text, *, size=9.2, face="body", color=INK, gap=10):
+        height = len(self.wrap(text, 524, size, face)) * size * 1.4
+        self.ensure(height + gap)
+        self.y += self.draw(text, 44, self.y, size=size, face=face, color=color) + gap
+
+    def label(self, text):
+        self.paragraph(str(text).upper(), size=8, face="bold", color=TEAL, gap=9)
+
+    def callout(self, title, text, *, fill=PALE):
+        height = 36 + len(self.wrap(text, 492, 9)) * 12.6
+        self.ensure(height + 14)
+        self.page.draw_rect(fitz.Rect(44, self.y, 568, self.y + height), color=None, fill=fill)
+        self.draw(title, 59, self.y + 12, 494, 9, "bold", TEAL)
+        self.draw(text, 59, self.y + 30, 494, 9)
+        self.y += height + 16
+
+    def cards(self, items):
+        gap = 10
+        width = (524 - gap * (len(items) - 1)) / len(items)
+        self.ensure(88)
+        for index, (label, value, note) in enumerate(items):
+            x = 44 + index * (width + gap)
+            self.page.draw_rect(fitz.Rect(x, self.y, x + width, self.y + 77), color=None, fill=PALE)
+            self.draw(label.upper(), x + 12, self.y + 10, width - 24, 6.8, "bold", TEAL)
+            value_size = 20
+            while value_size > 10 and len(self.wrap(value, width - 24, value_size, "serif")) > 1:
+                value_size -= 1
+            self.draw(value, x + 12, self.y + 27, width - 24, value_size, "serif", NAVY)
+            self.draw(note, x + 12, self.y + 58, width - 24, 6.7, color=MUTED)
+        self.y += 94
+
+    def table(self, headers, rows, widths, *, row_min=32):
+        def header():
+            self.ensure(66)
+            self.page.draw_rect(fitz.Rect(44, self.y, 568, self.y + 38), color=None, fill=NAVY)
+            x = 44
+            for text, width in zip(headers, widths, strict=True):
+                self.draw(str(text).upper(), x + 10, self.y + 9, width - 20, 7, "bold", WHITE, 1.25)
+                x += width
+            self.y += 38
+        header()
+        for index, cells in enumerate(rows):
+            sizes = [8.7 if n != len(cells) - 1 else 8.0 for n in range(len(cells))]
+            height = max(row_min, max(len(self.wrap(cell, width - 20, size)) * size * 1.35 + 17
+                         for cell, width, size in zip(cells, widths, sizes, strict=True)))
+            if self.y + height > 696:
+                self.new_page(self.title, self.t("CONTINUED", "CONTINUACIÓN"))
+                header()
+            self.page.draw_rect(fitz.Rect(44, self.y, 568, self.y + height), color=None, fill=PALE if index % 2 == 0 else WHITE)
+            x = 44
+            for cell, width, size in zip(cells, widths, sizes, strict=True):
+                self.draw(cell, x + 10, self.y + 8, width - 20, size)
+                x += width
+            self.y += height
+        self.y += 16
+
+    def bars(self, title, items, note=""):
+        valid = [(label, value, color) for label, value, color in items if _numeric(value) and value >= 0]
+        if not valid or max(value for _, value, _ in valid) <= 0:
+            return
+        self.ensure(45 + len(valid) * 37 + 50)
+        self.label(title)
+        scale = max(value for _, value, _ in valid)
+        for label, value, color in valid:
+            self.draw(label, 44, self.y + 1, 145, 8.5, "bold", NAVY)
+            self.page.draw_rect(fitz.Rect(200, self.y, 200 + 250 * value / scale, self.y + 19), color=None, fill=color)
+            self.draw(money(value), 462, self.y + 2, 106, 8.8, "bold", NAVY)
+            self.y += 34
+        if note:
+            self.paragraph(note, size=8, color=MUTED, gap=15)
+
+    def finish(self):
+        total = len(self.doc)
+        phone = str(self.brand.get("support_phone") or "")
+        phone = "(862) 384-1951" if phone == "+18623841951" else phone
+        contact = " | ".join(filter(None, ["Text / WhatsApp: " + phone if phone else "", self.brand.get("support_email")]))
+        address = ", ".join(filter(None, [self.brand.get("address_line1"), self.brand.get("address_line2")]))
+        for index in range(total):
+            self.page = self.doc[index]
+            self.page.draw_line((44, 725), (568, 725), color=LINE, width=0.5)
+            self.draw(self.t("Private planning edition | Subject to lender review", "Edición privada de planificación | Sujeta a revisión"), 44, 731, 450, 6.6, color=MUTED)
+            self.draw(f"{index + 1:02d} / {total:02d}", 527, 731, 41, 6.6, color=MUTED)
+            self.draw(contact, 44, 740, 524, 6.6, color=MUTED)
+            self.draw(str(self.brand["company_name"]) + " | " + address, 44, 750, 524, 6.1, color=MUTED)
+        result = self.doc.tobytes(garbage=4, deflate=True)
+        self.logo.close()
+        self.doc.close()
+        return result
+
+
+def _pdf_amount(value, b):
+    return money(value) if _numeric(value) else b.t("Pending", "Pendiente")
+
+
+def _pdf_sources(row, b):
+    parts = []
+    for source in row.get("sources", []):
+        chunks = [source.get("reference"), source.get("form")]
+        if source.get("page"):
+            chunks.append(b.t("page ", "página ") + str(source["page"]))
+        if source.get("line"):
+            chunks.append(b.t("line ", "línea ") + str(source["line"]))
+        parts.append(" | ".join(str(value) for value in chunks if value))
+    return "\n".join(parts) or b.t("Owner input; source review pending", "Dato del titular; fuente por revisar")
+
+
+def _pdf_cover(b, report, contact):
+    t, facts = b.t, report.get("facts") or {}
+    b.new_page(cover=True)
+    b.page.draw_rect(fitz.Rect(44, 112, 325 if b.es else 269, 135), color=None, fill=MINT)
+    b.draw(t("YOUR PERSONAL CAPITAL PLAN", "SU PLAN PERSONAL DE CAPITAL"), 55, 119, 285, 7.3, "bold", TEAL)
+    b.draw(t("Funding", "Plan de"), 44, 153, 524, 51, "serif", NAVY, 1.05)
+    b.draw(t("Blueprint", "financiamiento"), 44, 211, 524, 51 if not b.es else 43, "serif", NAVY, 1.05)
+    b.page.draw_line((44, 281), (111, 281), color=TEAL, width=2)
+    b.draw(t("The numbers. The next move.", "Sus cifras. Su próximo paso."), 44, 302, 524, 18, "bold", NAVY)
+    b.draw(t("A clear picture of your business, the records to reconcile, and a useful conversation with your accountant.",
+             "Una visión clara de su negocio, los documentos que debe conciliar y una conversación útil con su contador."), 44, 337, 515, 10, color=MUTED)
+    b.page.draw_rect(fitz.Rect(44, 395, 568, 477), color=None, fill=PALE)
+    b.draw(t("PREPARED FOR", "PREPARADO PARA"), 60, 407, 492, 7.2, "bold", TEAL)
+    business = contact.get("business_name") or contact.get("name") or t("Your business", "Su negocio")
+    size = 21
+    while size > 9 and len(b.wrap(business, 488, size, "serif")) > 2:
+        size -= 1
+    if len(b.wrap(business, 488, size, "serif")) > 1:
+        size = min(size, 15)
+    b.draw(business, 60, 425, 488, size, "serif", NAVY)
+    if contact.get("business_name") and contact.get("name"):
+        b.draw(contact["name"], 60, 466, 488, 7.0, color=MUTED)
+    goal = facts.get("requested_amount", facts.get("requested_2027_amount"))
+    bank = next((section for section in (report.get("accountant_worksheet") or {}).get("sections", []) if section["key"] == "bank_reconciliation"), {})
+    months = {str(row.get("key", ""))[:7] for row in bank.get("rows", []) if re.match(r"\d{4}-\d{2}", str(row.get("key", "")))}
+    cards = [(t("YOUR FUNDING GOAL", "SU OBJETIVO"), _pdf_amount(goal, b), t("A planning objective", "Objetivo de planificación")),
+             (t("BANK MONTHS", "MESES BANCARIOS"), str(len(months)) if months else "-", t("Confirmed periods", "Períodos confirmados")),
+             (t("RETURN YEAR", "AÑO FISCAL"), str(facts.get("tax_year") or "-"), t("Owner-reported basis", "Base del titular"))]
+    b.y = 497
+    b.cards(cards)
+    b.y = 611
+    b.paragraph(t("YOUR NEXT MOVE", "SU PRÓXIMO PASO"), size=7.5, face="bold", color=TEAL, gap=7)
+    actions = report.get("actions") or []
+    first = actions[0].get("label") if actions and isinstance(actions[0], dict) else None
+    b.paragraph(first or t("Review this blueprint with your accountant and confirm the supporting records.", "Revise este plan con su contador y confirme los documentos de respaldo."), size=10, gap=15)
+    b.paragraph(b.date + (" | " + b.reference if b.reference else "") + " | " + t("Educational and conditional. No approval or funding guarantee.", "Educativo y condicional. Sin garantía de aprobación o fondos."), size=7.2, color=MUTED)
+    if report.get("sample"):
+        b.paragraph(t("ILLUSTRATIVE SAMPLE | FICTITIOUS FIGURES", "EJEMPLO ILUSTRATIVO | CIFRAS FICTICIAS"), size=7, face="bold", color=TEAL)
+
+
+def _pdf_position(b, report):
+    t, facts = b.t, report.get("facts") or {}
+    b.new_page(t("Know where you stand.", "Conozca su punto de partida."), t("01 / YOUR STARTING POINT", "01 / SU PUNTO DE PARTIDA"),
+               t("Keep your goal, filed results and continuing obligations in the same conversation.", "Considere juntos su objetivo, resultados declarados y obligaciones vigentes."))
+    b.cards([(t("BUSINESS RECEIPTS", "COBROS DEL NEGOCIO"), _pdf_amount(facts.get("annual_revenue"), b), t("Reported annual figure", "Cifra anual declarada")),
+             (t("REPORTED PROFIT", "GANANCIA DECLARADA"), _pdf_amount(facts.get("tax_income"), b), t("Not bank deposits", "No son depósitos")),
+             (t("FUNDING GOAL", "OBJETIVO"), _pdf_amount(facts.get("requested_amount", facts.get("requested_2027_amount")), b), t("Not an approval", "No es aprobación"))])
+    form = {"1120s": "1120-S", "schedule_c": "Schedule C"}.get(str(facts.get("tax_form")), facts.get("tax_form"))
+    debt = facts.get("current_monthly_debt_payments")
+    if facts.get("no_debt") is True:
+        debt = 0
+    b.table([t("RECORD", "DATO"), t("YOUR CURRENT INPUT", "SU DATO ACTUAL"), t("WHAT TO CONFIRM", "QUÉ CONFIRMAR")], [
+        [t("Return form and year", "Formulario y año"), " | ".join(str(item) for item in (form, facts.get("tax_year")) if item) or t("Pending", "Pendiente"), t("The latest filed business return", "La última declaración del negocio")],
+        [t("Reporting period", "Período"), str(facts["period_months"]) + t(" months", " meses") if _numeric(facts.get("period_months")) else t("Pending", "Pendiente"), t("Exact start and end dates", "Fechas exactas de inicio y cierre")],
+        [t("Continuing monthly debt", "Deuda mensual vigente"), _pdf_amount(debt, b), t("Every continuing obligation; no assumed payoff", "Todas las obligaciones; sin suponer cancelaciones")],
+    ], [160, 150, 214])
+    b.callout(t("Keep three different numbers separate", "Separe tres cifras distintas"),
+              t("Bank deposits are cash inflows. Filed profit is a tax-return measure. Qualifying cash flow follows each lender's policy. One cannot substitute for another.",
+                "Los depósitos son entradas de efectivo. La ganancia declarada es una medida fiscal. El flujo elegible depende del prestamista. Una cifra no sustituye a otra."))
+    comparison = report.get("goal_comparison") or {}
+    if _numeric(comparison.get("minimum")) and _numeric(comparison.get("maximum")):
+        b.bars(t("YOUR GOAL VS CONDITIONAL MODELED SUPPORT", "SU OBJETIVO FRENTE AL APOYO ESTIMADO"), [
+            (t("Your goal", "Su objetivo"), comparison.get("requested_amount", facts.get("requested_amount")), NAVY),
+            (t("Modeled lower range", "Extremo inferior"), comparison["minimum"], (0.61, 0.76, 0.72)),
+            (t("Modeled upper range", "Extremo superior"), comparison["maximum"], TEAL)],
+            t("Same-dollar comparison from the report's supported scenarios. Conditional gross principal, before any lender decision.", "Comparación monetaria de escenarios respaldados en este informe. Principal bruto condicional, previo a una decisión."))
+    else:
+        b.label(t("WHAT YOU CAN DO NOW", "QUÉ PUEDE HACER AHORA"))
+        b.paragraph(t("A borrowing range is still pending. Your useful next step is to reconcile the source records and complete the personal action plan in this blueprint.",
+                      "El rango de financiamiento sigue pendiente. El próximo paso útil es conciliar los documentos y completar el plan de acción de este informe."), size=10)
+
+
+def _pdf_options(b, report):
+    programs = report.get("program_results") or []
+    if not programs:
+        return
+    t = b.t
+    b.new_page(t("Explore the supported options.", "Explore las opciones respaldadas."), t("02 / CONDITIONAL PROGRAM ILLUSTRATIONS", "02 / ILUSTRACIONES CONDICIONALES"),
+               t("Only the program results included in your report appear here. Amounts and payments require lender review.", "Solo se muestran los programas incluidos en su informe. Los montos y pagos requieren revisión del prestamista."))
+    rows = []
+    for program in programs:
+        scenarios = program.get("scenarios") or []
+        def span(key, scenarios=scenarios):
+            values = [item[key] for item in scenarios if _numeric(item.get(key))]
+            return money(min(values)) + " - " + money(max(values)) if values else t("Pending", "Pendiente")
+        name = program.get("program_name") or program.get("name") or t("Program", "Programa")
+        months = [item["term_months"] for item in scenarios if _numeric(item.get("term_months"))]
+        term = (str(int(min(months))) + (" - " + str(int(max(months))) if max(months) != min(months) else "") + t(" months", " meses")) if months else t("Term pending", "Plazo pendiente")
+        rows.append([name, span("financing_amount"), span("monthly_payment"), term])
+    b.table([t("PROGRAM", "PROGRAMA"), t("GROSS FINANCING", "FINANCIAMIENTO BRUTO"), t("MONTHLY PAYMENT", "PAGO MENSUAL"), t("TERM", "PLAZO")], rows, [160, 143, 143, 78], row_min=49)
+    for program in programs:
+        scenarios = program.get("scenarios") or []
+        net = [item["net_cash"] for item in scenarios if _numeric(item.get("net_cash"))]
+        name = program.get("program_name") or program.get("name") or t("Program", "Programa")
+        b.paragraph(name + " | " + f"Policy {program.get('criteria_version') or '-'} | Terms {program.get('terms_version') or '-'}", size=7.4, color=MUTED, gap=4)
+        if net:
+            b.paragraph(t("Estimated net proceeds: ", "Efectivo neto estimado: ") + money(min(net)) + " - " + money(max(net)), size=8.4, gap=6)
+        target = program.get("required_annual_earnings") or {}
+        if target.get("within_program_amount_limits") is False:
+            b.paragraph(t("The requested goal is outside this program's published amount limits. Higher earnings do not remove that limit.", "El objetivo solicitado está fuera de los límites publicados de este programa. Mayores ganancias no eliminan ese límite."), size=8.1, color=TEAL)
+        elif _numeric(target.get("minimum")) and _numeric(target.get("maximum")):
+            b.paragraph(t("Required annual qualifying earnings: ", "Ganancias anuales elegibles requeridas: ") + money(target["minimum"]) + " - " + money(target["maximum"]), size=8.4)
+    b.callout(t("A planning range, not an offer", "Un rango de planificación, no una oferta"),
+              t("These educational illustrations use the listed program versions and confirmed inputs. Actual eligibility, fees, structure, documentation and underwriting can change the result.",
+                "Estas ilustraciones usan las versiones indicadas y los datos confirmados. La elegibilidad, cargos, estructura, documentos y evaluación pueden cambiar el resultado."))
+
+def _pdf_bank(b, report):
+    t = b.t
+    worksheet = report.get("accountant_worksheet") or {}
+    section = next((item for item in worksheet.get("sections", []) if item.get("key") == "bank_reconciliation"), {})
+    b.new_page(t("Make every dollar easy to explain.", "Explique cada dólar con claridad."), t("03 / BUSINESS BANKING", "03 / ACTIVIDAD BANCARIA"),
+               t("Separate observed deposits from confirmed non-sales inflows and eligible business deposits.", "Separe los depósitos de las entradas no comerciales y de los depósitos comerciales elegibles."))
+    rows = section.get("rows") or []
+    totals = {item.get("key"): item.get("value") for item in rows}
+    b.cards([(t("GROSS DEPOSITS", "DEPÓSITOS BRUTOS"), _pdf_amount(totals.get("total_deposits"), b), t("Listed closed months", "Meses cerrados indicados")),
+             (t("NON-SALES INFLOWS", "ENTRADAS NO COMERCIALES"), _pdf_amount(totals.get("total_excluded_deposits"), b), t("Explicit exclusions only", "Solo exclusiones explícitas")),
+             (t("ELIGIBLE DEPOSITS", "DEPÓSITOS ELEGIBLES"), _pdf_amount(totals.get("total_eligible_deposits"), b), t("Not filed profit", "No son ganancias fiscales"))])
+    months = {}
+    for row in rows:
+        key = str(row.get("key") or "")
+        if not re.match(r"\d{4}-\d{2}", key):
+            continue
+        month = key[:7]
+        field = next((field for field in ("excluded_deposits", "eligible_deposits", "deposits") if key.endswith("_" + field)), None)
+        if field:
+            months.setdefault(month, {})[field] = row.get("value") if row.get("state") != "conflict" else None
+    if months:
+        b.label(section.get("period_label") or t("CONFIRMED BANK PERIOD", "PERÍODO BANCARIO CONFIRMADO"))
+        b.paragraph(t("NAVY: gross deposits   TEAL: eligible deposits. Each bar uses the same monthly dollar scale.", "AZUL: depósitos brutos   VERDE: depósitos elegibles. Todas las barras usan la misma escala monetaria mensual."), size=7.6, color=MUTED, gap=10)
+        widths = [72, 102, 105, 103, 142]
+        headers = [t("MONTH", "MES"), t("GROSS", "BRUTOS"), t("NON-SALES", "NO COMERCIALES"), t("ELIGIBLE", "ELEGIBLES"), t("COMPARISON", "COMPARACIÓN")]
+        maximum = max([value for item in months.values() for key, value in item.items()
+                       if key in {"deposits", "eligible_deposits"} and _numeric(value) and value >= 0] or [0])
+        b.ensure(55 + len(months) * 27)
+        b.page.draw_rect(fitz.Rect(44, b.y, 568, b.y + 33), color=None, fill=NAVY)
+        x = 44
+        for header, width in zip(headers, widths, strict=True):
+            b.draw(header, x + 9, b.y + 11, width - 18, 6.8, "bold", WHITE)
+            x += width
+        b.y += 33
+        for index, (month, values) in enumerate(sorted(months.items())):
+            b.page.draw_rect(fitz.Rect(44, b.y, 568, b.y + 27), color=None, fill=PALE if index % 2 == 0 else WHITE)
+            b.draw(month, 53, b.y + 7, 63, 8.3, "bold", NAVY)
+            x = 116
+            for key, width in zip(("deposits", "excluded_deposits", "eligible_deposits"), widths[1:4], strict=True):
+                b.draw(_pdf_amount(values.get(key), b), x + 9, b.y + 7, width - 18, 8.2)
+                x += width
+            for key, top, color in (("deposits", 7, NAVY), ("eligible_deposits", 16, TEAL)):
+                value = values.get(key)
+                if maximum > 0 and _numeric(value) and value > 0:
+                    b.page.draw_rect(fitz.Rect(435, b.y + top, 435 + 122 * value / maximum, b.y + top + 5), color=None, fill=color)
+            b.y += 27
+        b.y += 15
+        b.paragraph(t("Only listed closed months and the selected account are shown. Unknown exclusions remain pending; accounts are not combined and deposits are not annualized here.",
+                      "Solo se muestran meses cerrados y la cuenta seleccionada. Las exclusiones desconocidas siguen pendientes; aquí no se combinan cuentas ni se anualizan depósitos."), size=8, color=MUTED)
+    else:
+        b.callout(t("Start with complete source records", "Comience con documentos completos"),
+                  t("Connect your business account through Plaid or upload complete original statements. Confirm the account and closed-month coverage before using any deposit total.",
+                    "Conecte su cuenta empresarial mediante Plaid o cargue estados originales completos. Confirme la cuenta y los meses cerrados antes de usar totales."))
+        for label in [t("Identify the business account and the complete statement period.", "Identifique la cuenta y el período completo del estado."),
+                      t("Label transfers, loan proceeds and owner contributions with supporting records.", "Identifique transferencias, préstamos y aportes con respaldo."),
+                      t("Confirm gross deposits and exclusions separately. An unknown amount is not zero.", "Confirme depósitos brutos y exclusiones por separado. Un importe desconocido no equivale a cero.")]:
+            b.paragraph("- " + label, size=9.2)
+    b.callout(t("Reconcile the period, not just the total", "Concilie el período, no solo el total"),
+              t("Customer collections and filed sales can differ because of timing, receivables, refunds, fees and accounting method. Match the entity, accounts and exact dates before comparing. Do not force deposits to equal tax revenue or profit.",
+                "Los cobros y ventas declaradas pueden diferir por plazos, cuentas por cobrar, reembolsos, cargos y método contable. Confirme entidad, cuentas y fechas antes de comparar. No fuerce depósitos a igualar ingresos o ganancias fiscales."))
+
+
+def _pdf_return(b, report):
+    t = b.t
+    worksheet = report.get("accountant_worksheet") or {}
+    section = next((item for item in worksheet.get("sections", []) if item.get("key") == "filed_return"), {})
+    b.new_page(t("Start with the return you filed.", "Comience con su declaración real."), t("04 / FILED BUSINESS FIGURES", "04 / CIFRAS DEL NEGOCIO DECLARADAS"),
+               t("Preserve the real filed result. Discuss support and lender adjustments separately from tax treatment.", "Conserve el resultado declarado real. Revise respaldo y ajustes crediticios por separado del tratamiento fiscal."))
+    table_rows = []
+    for row in section.get("rows", []):
+        value = row.get("value")
         if value is None:
-            return t("Pending", "Pendiente")
-        if row.get("unit") == "currency":
-            return money(value)
-        if row.get("unit") == "count":
-            return str(int(value))
-        return {"1120s": "1120-S", "schedule_c": "Schedule C"}.get(str(value), str(value))
+            shown = t("Pending", "Pendiente")
+        elif row.get("unit") == "currency":
+            shown = _pdf_amount(value, b)
+        elif row.get("unit") == "count" and _numeric(value):
+            shown = str(int(value))
+        else:
+            shown = {"1120s": "1120-S", "schedule_c": "Schedule C"}.get(str(value), str(value))
+        source = _pdf_sources(row, b)
+        if row.get("state") == "conflict":
+            source = t("RECONCILE SOURCE DIFFERENCE", "CONCILIE LA DIFERENCIA") + "\n" + source
+            proposed = row.get("source_value")
+            if proposed is not None:
+                shown += "\n" + t("Source: ", "Fuente: ") + (_pdf_amount(proposed, b) if row.get("unit") == "currency" else str(proposed))
+        table_rows.append([row.get("label") or "", shown, source])
+    if table_rows:
+        b.table([t("RETURN ITEM", "DATO FISCAL"), t("CONFIRMED INPUT", "DATO CONFIRMADO"), t("SOURCE / REVIEW", "FUENTE / REVISIÓN")], table_rows, [218, 124, 182], row_min=38)
+    else:
+        b.callout(t("Your return can be added later", "Puede agregar la declaración después"),
+                  t("Bring the latest filed business return and every relevant schedule. Confirm the form, tax year, entity and complete reporting period with your accountant.", "Prepare la última declaración del negocio y sus anexos. Confirme formulario, año fiscal, entidad y período completo con su contador."))
+    b.paragraph(t("A tax year alone does not prove a full 12-month reporting period. These are owner-confirmed inputs; a source match is not verified underwriting EBITDA.",
+                  "El año fiscal por sí solo no demuestra un período de 12 meses. Estos datos son confirmados por el titular; coincidir con una fuente no equivale a EBITDA verificado."), size=8, color=MUTED)
+    b.callout(t("Lender add-backs do not amend a return", "Los ajustes crediticios no modifican la declaración"),
+              t("Support current-period interest, depreciation and amortization with schedules. Only an adjustment expressly allowed by a program may enter its cash-flow analysis. A legitimate tax deduction is not an error merely because it reduces reported profit.",
+                "Respalde intereses, depreciación y amortización con anexos. Solo los ajustes permitidos por un programa entran en su análisis. Una deducción fiscal legítima no es un error por reducir la ganancia declarada."))
 
-    for section in worksheet.get("sections", []):
-        b.ensure(60)
-        b.text(section.get("title"), 10, True, TEAL, gap=4)
-        b.text(section.get("period_label"), 8, color=MUTED, gap=7)
-        monthly = {}
-        for row in section.get("rows", []):
-            if section.get("key") == "bank_reconciliation" and not row["key"].startswith("total_"):
-                month = row["label"].split(" | ", 1)[0]
-                monthly.setdefault(month, []).append(row)
-                continue
-            b.text(str(row.get("label")) + ": " + display(row) + " | " + states.get(row.get("state"), ""), 8.8, gap=4)
-            if row.get("state") == "conflict" and "source_value" in row:
-                b.text(t("Selected source: ", "Fuente seleccionada: ") + display(row, "source_value"), 8, color=TEAL, gap=3)
-            for source in row.get("sources", []):
-                parts = [source.get("reference"), source.get("form")]
-                if source.get("page"):
-                    parts.append(t("page ", "página ") + str(source["page"]))
-                if source.get("line"):
-                    parts.append(t("line ", "línea ") + str(source["line"]))
-                b.text(" | ".join(str(part) for part in parts if part), 7.4, color=MUTED, gap=4)
-        if monthly:
-            b.text(t("Month | Gross deposits | Non-sales inflows | Eligible deposits", "Mes | Depósitos brutos | Entradas no comerciales | Depósitos elegibles"), 8, True, gap=5)
-            for month, rows in monthly.items():
-                b.text(month + " | " + " | ".join(display(row) for row in rows)
-                       + (" | " + t("Review", "Revisar") if any(row["state"] == "conflict" for row in rows) else ""), 8.5, gap=4)
-            if any(row.get("sources") for row in section.get("rows", [])):
-                b.text(t("Bank source 1: matched current analysis; values still require owner and accountant review.", "Fuente bancaria 1: análisis actual coincidente; las cifras requieren revisión del titular y contador."), 7.8, color=MUTED, gap=5)
-        for note in section.get("notes", []):
-            b.text(note, 8, color=MUTED, gap=7)
-    if worksheet.get("conflicts"):
-        b.text(t("Resolve before relying on the figures", "Resuelva antes de usar las cifras"), 10, True, TEAL, gap=5)
-        for issue in worksheet["conflicts"]:
-            b.text(str(issue.get("label")) + ": " + str(issue.get("detail")), 8.4, gap=5)
-    if worksheet.get("next_return_targets"):
-        b.ensure(65)
-        b.text(t("Hypothetical next-return earnings discussion", "Conversación hipotética sobre ganancias futuras"), 10, True, TEAL, gap=6)
-        numeric_targets = [target for target in worksheet["next_return_targets"] if target.get("target_earnings_min") is not None]
-        pending_count = worksheet.get("pending_program_count", len(worksheet["next_return_targets"]) - len(numeric_targets))
-        if pending_count:
-            b.text(str(pending_count) + t(" program(s) remain pending for this goal. No earnings target is invented where approved policy, amount limits or annual facts are missing. Review the program statuses in the conditional scenarios section.",
-                                        " programa(s) siguen pendientes para este objetivo. No se inventan objetivos cuando faltan políticas, límites o datos anuales. Revise los estados en la sección de escenarios condicionales."), 8.3, color=MUTED, gap=8)
-        for target in numeric_targets:
-            b.ensure(70)
-            b.text(str(target.get("program_name") or target.get("program_key")), 9, True, gap=4)
-            if target.get("target_earnings_min") is not None:
-                b.text(t("Required qualifying annual earnings: ", "Ganancias anuales elegibles requeridas: ")
-                       + money(target["target_earnings_min"]) + " - " + money(target["target_earnings_max"]), 8.7, gap=4)
-            if target.get("additional_earnings_needed_min") is not None:
-                b.text(t("Additional qualifying earnings versus current inputs: ", "Ganancias elegibles adicionales frente a datos actuales: ")
-                       + money(target["additional_earnings_needed_min"]) + " - " + money(target["additional_earnings_needed_max"]), 8.7, gap=4)
-            b.text(t("Policy ", "Política ") + str(target.get("criteria_version") or "-") + " | "
-                   + t("Terms ", "Términos ") + str(target.get("terms_version") or "-"), 7.6, color=MUTED, gap=4)
-            b.text(target.get("note"), 8, color=MUTED, gap=8)
-    b.text(t("Bring these questions to your accountant", "Lleve estas preguntas a su contador"), 10, True, TEAL, gap=6)
-    for prompt in worksheet.get("review_prompts", []):
-        b.ensure(55)
-        b.text(prompt.get("title"), 8.8, True, gap=3)
-        b.text(prompt.get("detail"), 8.3, gap=7)
-    for disclosure in worksheet.get("disclosures", []):
-        b.text(disclosure, 7.8, color=MUTED, gap=5)
-    return True
+
+def _pdf_accountant(b, report):
+    t = b.t
+    worksheet = report.get("accountant_worksheet") or {}
+    b.new_page(t("Turn the gap into a conversation.", "Convierta la brecha en conversación."), t("05 / YOUR ACCOUNTANT DISCUSSION", "05 / CONVERSACIÓN CON SU CONTADOR"),
+               t("A next-return plan should improve operating clarity and document real earnings. It should not rewrite history.", "El plan debe aclarar las operaciones y documentar ganancias reales. No debe cambiar los hechos históricos."))
+    targets = [target for target in worksheet.get("next_return_targets", []) if _numeric(target.get("target_earnings_min"))]
+    if targets:
+        rows = []
+        for target in targets:
+            span = _pdf_amount(target.get("target_earnings_min"), b) + " - " + _pdf_amount(target.get("target_earnings_max"), b)
+            gap = (_pdf_amount(target.get("additional_earnings_needed_min"), b) + " - " + _pdf_amount(target.get("additional_earnings_needed_max"), b)
+                   if _numeric(target.get("additional_earnings_needed_min")) else t("Pending annual baseline", "Falta base anual"))
+            rows.append([target.get("program_name") or target.get("program_key"), span, gap])
+        b.table([t("PROGRAM", "PROGRAMA"), t("ANNUAL QUALIFYING EARNINGS", "GANANCIAS ANUALES ELEGIBLES"), t("ADDITIONAL VS CURRENT", "ADICIONALES FRENTE A ACTUALES")], rows, [170, 177, 177])
+        b.paragraph(t("Conditional targets follow the listed policy versions and continuing debt. They are qualifying-cash-flow targets, not proposed taxable income, calculated taxes or instructions to remove deductions.",
+                      "Los objetivos condicionales siguen las políticas y deuda vigente. Son objetivos de flujo elegible, no ingresos fiscales propuestos, cálculos de impuestos ni instrucciones para quitar deducciones."), size=8, color=MUTED)
+    else:
+        b.callout(t("Make the next discussion useful", "Prepare una conversación útil"),
+                  t("A numeric earnings target is still pending. Ask your accountant to reconcile the bank, books and filed return, confirm continuing debt and identify supportable operating improvements for the next unfiled year.",
+                    "El objetivo numérico sigue pendiente. Pida conciliar bancos, libros y declaración, confirmar deuda vigente e identificar mejoras operativas justificables para el próximo año sin declarar."))
+    conflicts = worksheet.get("conflicts") or []
+    if conflicts:
+        b.label(t("RESOLVE SOURCE DIFFERENCES FIRST", "RESUELVA PRIMERO LAS DIFERENCIAS"))
+        for issue in conflicts[:3]:
+            b.paragraph(str(issue.get("label")) + ": " + str(issue.get("detail")), size=8.5, gap=6)
+    prompts = worksheet.get("review_prompts") or []
+    if not prompts:
+        prompts = [{"title": t("Bring complete records", "Prepare documentos completos"), "detail": t("Review the actual return, bank reconciliation, debt schedule and next-year operating plan with your accountant.", "Revise la declaración real, conciliación bancaria, deuda y plan operativo futuro con su contador.")}]
+    for index, prompt in enumerate(prompts):
+        title, detail = str(prompt.get("title") or ""), str(prompt.get("detail") or "")
+        required = 24 + len(b.wrap(detail, 492, 8.5)) * 11.9
+        b.ensure(required)
+        b.draw(f"{index + 1:02d}", 44, b.y + 1, 25, 8, "bold", TEAL)
+        b.y += b.draw(title, 77, b.y, 491, 9.1, "bold", NAVY) + 4
+        b.y += b.draw(detail, 77, b.y, 491, 8.5) + 13
+
+
+def _pdf_actions(b, report):
+    t = b.t
+    b.new_page(t("Make the next step easy.", "Facilite el próximo paso."), t("06 / YOUR PREPARATION PLAN", "06 / SU PLAN DE PREPARACIÓN"),
+               t("Use this checklist with your accountant. Share the blueprint after reviewing the figures and supporting records.", "Use esta lista con su contador. Comparta el plan después de revisar cifras y documentos."))
+    actions = report.get("actions") or []
+    b.label(t("YOUR CURRENT PRIORITIES", "SUS PRIORIDADES ACTUALES"))
+    if not actions:
+        actions = [{"label": t("Review your confirmed figures and source records with your accountant.", "Revise cifras confirmadas y documentos con su contador.")}]
+    for index, action in enumerate(actions[:6]):
+        label = action.get("label", "") if isinstance(action, dict) else str(action)
+        b.paragraph(f"{index + 1:02d}  " + label, size=9, gap=9)
+    b.paragraph(t("Accountant handoff: share this blueprint, the full filed return and schedules, original bank statements, and your continuing debt schedule.",
+                  "Para su contador: comparta este plan, la declaración completa y anexos, estados bancarios originales y calendario de deuda vigente."), size=8.5, color=MUTED, gap=18)
+    b.ensure(174)
+    top = b.y
+    dos = [t("Keep original returns and complete statements.", "Conserve declaraciones y estados originales completos."),
+           t("Document receipts, exclusions and continuing debt.", "Documente cobros, exclusiones y deuda vigente."),
+           t("Ask your CPA to support lawful deductions and adjustments.", "Pida respaldo de deducciones y ajustes a su contador.")]
+    donts = [t("Don't count transfers or borrowed funds as sales.", "No cuente transferencias ni préstamos como ventas."),
+             t("Don't omit legitimate costs or existing obligations.", "No omita costos legítimos ni obligaciones vigentes."),
+             t("Don't treat projections as filed facts or approval.", "No trate proyecciones como hechos declarados ni aprobación.")]
+    for x, label, items, fill, color in ((44, t("DO", "QUÉ HACER"), dos, MINT, TEAL),
+                                        (312, t("DON'T", "QUÉ EVITAR"), donts, ROSE, (0.61, 0.20, 0.18))):
+        b.page.draw_rect(fitz.Rect(x, top, x + 256, top + 162), color=None, fill=fill)
+        b.draw(label, x + 13, top + 12, 230, 8.4, "bold", color)
+        y = top + 35
+        for item in items:
+            y += b.draw(item, x + 13, y, 230, 8.3) + 10
+    b.y = top + 180
+    b.label(t("RESOURCES FOR THE CONVERSATION", "RECURSOS PARA LA CONVERSACIÓN"))
+    for resource in report.get("resources", []):
+        label, uri = str(resource.get("label") or ""), str(resource.get("url") or "")
+        height = len(b.wrap(label, 524, 8.4)) * 11.8
+        b.ensure(height + 7)
+        top = b.y
+        b.y += b.draw(label, 44, top, 524, 8.4, color=TEAL) + 7
+        if uri.startswith("https://"):
+            b.page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(44, top, 568, b.y), "uri": uri})
+    b.paragraph(t("Educational planning only. No credit decision, approval, commitment, offer or tax-liability calculation. Financing and any tax treatment require the appropriate professional and lender review.",
+                  "Solo planificación educativa. No es decisión crediticia, aprobación, compromiso, oferta ni cálculo fiscal. El financiamiento y tratamiento fiscal requieren revisión profesional y del prestamista."), size=7.5, color=MUTED, gap=4)
 
 
 def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: datetime) -> bytes:
-    b = Brief(
-        locale, report.get("branding"), created_at.strftime("%Y-%m-%d"), report.get("reference", "")
-    )
-    t = b.t
-    if report.get("sample"):
-        b.text(
-            t("ILLUSTRATIVE SAMPLE | FICTITIOUS FIGURES", "EJEMPLO ILUSTRATIVO | CIFRAS FICTICIAS"),
-            7,
-            True,
-            GOLD,
-        )
-    b.text(
-        t("Your funding blueprint", "Su plan de financiamiento"), 28, True, NAVY, gap=12, serif=True
-    )
-    b.text(contact.get("business_name") or contact.get("name"), 15, True, NAVY, gap=5)
-    b.text(
-        t("Prepared for ", "Preparado para ") + str(contact.get("name") or ""),
-        9,
-        color=MUTED,
-        gap=17,
-    )
-    b.text(report.get("summary"), 9.4, gap=12)
-    facts = report.get("facts", {})
-    b.section(1, t("Financial position at a glance", "Situación financiera resumida"))
-    year = facts.get("tax_year")
-    form = facts.get("tax_form")
-    period = facts.get("period_months")
-    source_label = " | ".join(
-        str(value) for value in [year, form] if value not in (None, "", "unknown")
-    )
-    if period:
-        source_label += " | " + str(period) + " " + t("months", "meses")
-    if source_label:
-        b.text(t("Return basis: ", "Base de la declaración: ") + source_label, 8, color=MUTED)
-    input_requirements = [row["input_requirements"] for row in report.get("program_results", []) if row.get("input_requirements")]
-    bank_only = bool(input_requirements) and all(row.get("bank_statements") and not row.get("tax_earnings") and not row.get("reported_revenue") for row in input_requirements)
-    for key, label in [
-        ("annual_revenue", t("Annual business revenue", "Ingresos anuales del negocio")),
-        ("tax_income", t("Reported business income / loss", "Ganancia o pérdida declarada")),
-        ("requested_amount", t("2027 borrowing objective", "Objetivo de financiamiento 2027")),
-    ]:
-        if bank_only and key in {"annual_revenue", "tax_income"} and facts.get(key) is None:
-            continue
-        value = money(facts.get(key))
-        b.row(label, t("Pending", "Pendiente") if value == "Pending" else value)
-    b.text(
-        t(
-            "Basis: owner-provided or confirmed extracted figures. Source documents and program treatment remain subject to review.",
-            "Base: cifras del propietario o extraídas y confirmadas. Los documentos y el tratamiento de cada programa requieren revisión.",
-        ),
-        8,
-        color=MUTED,
-    )
-    b.section(2, t("Program capacity scenarios", "Escenarios de capacidad por programa"))
-    results = report.get("program_results", [])
-    if not results:
-        b.text(
-            t(
-                "Program-specific ranges are pending published program configuration and sufficient financial information. Your preparation actions remain available.",
-                "Los rangos están pendientes de configuración publicada y datos suficientes. Sus tareas de preparación siguen disponibles.",
-            )
-        )
-    for result in results:
-        b.ensure(95)
-        b.text(
-            result.get("program_name") or result.get("name") or result.get("program_key"),
-            11,
-            True,
-            NAVY,
-            gap=6,
-        )
-        scenarios = result.get("scenarios", [])
-        for key, label in [
-            ("financing_amount", t("Modeled gross financing", "Financiamiento bruto estimado")),
-            ("net_cash", t("Estimated net proceeds", "Efectivo neto estimado")),
-            ("monthly_payment", t("Modeled monthly payment", "Pago mensual estimado")),
-        ]:
-            amounts = [r[key] for r in scenarios if isinstance(r.get(key), (int, float))]
-            if amounts:
-                b.row(label, money(min(amounts)) + " - " + money(max(amounts)))
-            elif key == "financing_amount":
-                b.row(label, t("Range pending", "Rango pendiente"))
-        b.text(
-            f"Policy {result.get('criteria_version') or '-'} | Terms {result.get('terms_version') or '-'} | {result.get('effective_date') or ''}",
-            7.5,
-            color=MUTED,
-            gap=5,
-        )
-        bank = result.get("bank_metrics") or {}
-        if bank.get("months"):
-            b.text(t("Bank period: ", "Período bancario: ") + f"{bank.get('period_start')} - {bank.get('period_end')} ({bank['months']} " + t("months)", "meses)"), 8, color=MUTED, gap=6)
-            for metric, label in [
-                ("average_monthly_deposits", t("Average monthly deposits", "Depósitos mensuales promedio")),
-                ("annualized_eligible_deposits", t("Annualized eligible deposits", "Depósitos elegibles anualizados")),
-                ("average_monthly_withdrawals", t("Average monthly withdrawals", "Retiros mensuales promedio")),
-                ("average_daily_balance", t("Average daily balance", "Saldo diario promedio")),
-                ("average_ending_balance", t("Average ending balance", "Saldo final promedio")),
-                ("negative_balance_days", t("Negative-balance days", "Días con saldo negativo")),
-                ("nsf_or_overdraft_count", t("NSF / overdraft events", "Eventos NSF / sobregiro")),
-            ]:
-                if metric in bank:
-                    b.row(label, str(int(bank[metric])) if metric in {"negative_balance_days", "nsf_or_overdraft_count"} else money(bank[metric]))
-        for reason in (result.get("missing_information") or result.get("screening_reasons") or [])[
-            :2
-        ]:
-            b.text(reason, 8, color=MUTED, gap=5)
-    if bank_only:
-        b.section(3, t("Banking preparation and next steps", "Preparación bancaria y próximos pasos"))
-        b.text(t("Review the selected bank period, non-revenue exclusions and enabled bank checks with your accountant or funding team. Tax-profit changes do not change a bank-deposit sizing base.",
-                 "Revise el período bancario, las exclusiones no comerciales y las verificaciones seleccionadas con su contador o equipo financiero. Los cambios en ganancias fiscales no modifican una base de depósitos bancarios."), 9)
-    else:
-        b.section(
-            3,
-            t(
-                "Lending adjustments and next-return planning",
-                "Ajustes crediticios y próxima declaración",
-            ),
-        )
-        for key, label in [
-            ("interest", t("Candidate interest adjustment", "Posible ajuste por intereses")),
-            ("depreciation", t("Candidate depreciation adjustment", "Posible ajuste por depreciación")),
-            ("amortization", t("Candidate amortization adjustment", "Posible ajuste por amortización")),
-        ]:
-            if facts.get(key) is not None:
-                b.row(label, money(facts[key]))
-        b.text(
-            t(
-                "Candidate adjustments require evidence and acceptance under each lender's policy. Filed results remain unchanged.",
-                "Los posibles ajustes requieren evidencia y aceptación según el prestamista. Los resultados declarados se conservan.",
-            ),
-            8,
-            color=MUTED,
-        )
-        b.ensure(92)
-        b.text(
-            str(report.get("forecast_year"))
-            + " | "
-            + t(
-                "Prospective plan for accountant review", "Plan prospectivo para revisión del contador"
-            ),
-            10,
-            True,
-            TEAL,
-        )
-        for program in results:
-            target = program.get("required_annual_earnings")
-            if isinstance(target, dict) and target.get("within_program_amount_limits") is False:
-                b.text(
-                    t(
-                        "The requested goal is outside this program's published amount limits. Higher earnings do not remove that limit; review other program options with your team.",
-                        "El objetivo solicitado está fuera de los límites publicados de este programa. Mayores ganancias no eliminan ese límite; revise otras opciones con su equipo.",
-                    )
-                )
-            elif isinstance(target, dict) and target.get("minimum") is not None:
-                b.text(
-                    str(program.get("program_name") or program.get("program_key"))
-                    + ": "
-                    + t("required annual earnings ", "ganancias anuales requeridas ")
-                    + money(target.get("minimum"))
-                    + " - "
-                    + money(target.get("maximum")),
-                    9,
-                )
-        prospective = report.get("prospective")
-        if prospective:
-            for program in prospective.get("program_results", []):
-                amounts = [
-                    r["financing_amount"]
-                    for r in program.get("scenarios", [])
-                    if isinstance(r.get("financing_amount"), (int, float))
-                ]
-                if amounts:
-                    b.row(
-                        t("Conditional future capacity", "Capacidad futura condicional"),
-                        money(min(amounts)) + " - " + money(max(amounts)),
-                    )
-        else:
-            b.text(
-                t(
-                    "Review a supportable future earnings target with your accountant to explore a conditional scenario. A projection cannot replace a required filed return.",
-                    "Revise un objetivo de ganancias futuras justificable con su contador. Una proyección no sustituye una declaración presentada requerida.",
-                )
-            )
-    has_worksheet = _accountant_worksheet(b, report.get("accountant_worksheet"), 4)
-    b.section(
-        5 if has_worksheet else 4,
-        t("Action plan and accountant discussion", "Plan de acción y conversación con su contador"),
-    )
-    b.bullets(
-        [a.get("label", "") if isinstance(a, dict) else str(a) for a in report.get("actions", [])]
-    )
-    # The personalized worksheet already contains the accountant review guide.
-    if not has_worksheet:
-        b.bullets(report.get("accountant_guide", []))
-    _dos_donts(b, 6 if has_worksheet else 5, bank_only=bank_only)
-    b.section(7 if has_worksheet else 6, t("Resources and support", "Recursos y asistencia"))
-    for item in report.get("resources", []):
-        b.ensure(35)
-        top = b.y - 10
-        b.text(item.get("label"), 9, color=TEAL, gap=4)
-        if str(item.get("url", "")).startswith("https://"):
-            b.page.insert_link(
-                {"kind": fitz.LINK_URI, "from": fitz.Rect(44, top, 568, b.y), "uri": item["url"]}
-            )
-    b.text(
-        t(
-            "This document supports an educational funding discussion. It is not a credit decision, approval, commitment or tax-liability calculation. Financing depends on lender review, evidence, terms and availability.",
-            "Este documento apoya una conversación educativa. No es decisión crediticia, aprobación, compromiso ni cálculo fiscal. El financiamiento depende de revisión, evidencia, términos y disponibilidad.",
-        ),
-        7.8,
-        color=MUTED,
-        gap=5,
-    )
+    """Personalized edition: actual figures and explicit gaps, never sample defaults."""
+    b = Editorial(locale, report.get("branding"), created_at.strftime("%Y-%m-%d"), report.get("reference", ""))
+    _pdf_cover(b, report, contact)
+    _pdf_position(b, report)
+    _pdf_options(b, report)
+    _pdf_bank(b, report)
+    _pdf_return(b, report)
+    _pdf_accountant(b, report)
+    _pdf_actions(b, report)
     return b.finish()
 
 

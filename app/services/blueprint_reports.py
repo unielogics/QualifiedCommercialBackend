@@ -16,6 +16,7 @@ from app.config import get_settings
 from app.models.blueprint import BlueprintDelivery, BlueprintSnapshot
 from app.models.bucket import BucketFile, BucketFileAnalysis, BucketShare, BucketUploadLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.services.blueprint_evidence import statement_backed_answers
 from app.services.blueprint_pdf import DEFAULT_BRANDING, render_blueprint_pdf
 
 
@@ -46,7 +47,7 @@ def planning_year(answers: dict) -> int:
     )
 
 
-def report_copy(answers: dict, current: dict, prospective: dict | None, locale: str, *, evidence: dict | None = None) -> dict:
+def report_copy(answers: dict, current: dict, prospective: dict | None, locale: str, *, evidence: dict | None = None, playbook_only: bool = False) -> dict:
     from app.services.blueprint_accountant import accountant_worksheet
     es = locale == "es"
 
@@ -90,7 +91,7 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
     requirements = [row["input_requirements"] for row in current.get("program_results", []) if row.get("input_requirements")]
     needs_tax = any(row.get("tax_earnings") for row in requirements) if requirements else True
     needs_reported_revenue = any(row.get("reported_revenue") for row in requirements) if requirements else True
-    needs_bank = any(row.get("bank_statements") for row in requirements)
+    needs_bank = playbook_only or any(row.get("bank_statements") for row in requirements)
     if (needs_tax and answers.get("tax_income") is None) or (needs_reported_revenue and answers.get("annual_revenue") is None):
         actions.append(
             {
@@ -103,8 +104,8 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
         )
     if needs_bank and (not answers.get("bank_months") or any("bank" in item.casefold() or "deposit" in item.casefold() for item in missing)):
         actions.append({"key": "bank", "label": t(
-            "Add or confirm the bank-statement months and the checks selected for your program. Tax returns are only needed by programs that use tax earnings.",
-            "Agregue o confirme los meses bancarios y las verificaciones seleccionadas. Solo los programas que usan ganancias fiscales necesitan declaraciones.")})
+            "Connect your business bank or upload complete bank statement PDFs. Review the extracted figures with your accountant.",
+            "Conecte su cuenta comercial o cargue estados bancarios completos en PDF. Revise las cifras extraídas con su contador.")})
     if answers.get("has_term_loans") is None:
         actions.append(
             {
@@ -196,7 +197,7 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
         )
     status = current.get("status", "needs_information")
     return {
-        "version": 1,
+        "version": 2 if playbook_only else 1,
         "status": status,
         "headline": t(
             "Your next funding conversation starts here.",
@@ -300,14 +301,15 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
     state = dict(intake.intake_state or {})
     draft = dict(state.get("blueprint") or {})
     answers = dict(draft.get("answers") or {})
-    current = await build_blueprint_program_report(db, answers)
+    evidence = await suggested_evidence(db, intake)
+    answers = statement_backed_answers(answers, evidence)
+    current = await build_blueprint_program_report(db, answers, playbook_only=True)
     prospective = None
     planned = prospective_answers(answers)
     if planned is not None:
-        prospective = await build_blueprint_program_report(db, planned)
+        prospective = await build_blueprint_program_report(db, planned, playbook_only=True)
         prospective = {**prospective, "conditional": True, "requires_accountant_review": True}
-    evidence = await suggested_evidence(db, intake)
-    report = report_copy(answers, current, prospective, intake.preferred_language, evidence=evidence)
+    report = report_copy(answers, current, prospective, intake.preferred_language, evidence=evidence, playbook_only=True)
     from pydantic import ValidationError
 
     from app.models.app_settings import AppSettings
@@ -374,9 +376,26 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
 
 
 def snapshot_read(row: BlueprintSnapshot) -> dict:
+    # The generated PDF uses the full immutable report. Interactive screens focus on the preparation plan.
+    es = row.locale == "es"
+    report = {
+        key: value for key, value in row.report.items()
+        if key not in {"current", "prospective", "program_results", "goal_comparison", "missing_information", "status"}
+    }
+    report["headline"] = "Su plan personalizado está listo" if es else "Your funding playbook"
+    report["summary"] = (
+        "Revise sus cifras y próximos pasos. Su PDF reúne el plan para conversar con su contador."
+        if es else "Review your figures and next steps. Your PDF brings the plan together for your accountant."
+    )
+    worksheet = report.get("accountant_worksheet")
+    if worksheet:
+        report["accountant_worksheet"] = {**worksheet, "next_return_targets": []}
+        for key in ("pending_program_count", "planning_note"):
+            report["accountant_worksheet"].pop(key, None)
+    report["program_results"] = []
     return {
         "snapshot_id": str(row.id),
-        "report": row.report,
+        "report": report,
         "pdf_status": row.pdf_status,
         "pdf_file_id": str(row.pdf_file_id) if row.pdf_file_id else None,
     }
@@ -497,7 +516,7 @@ async def create_share(db, intake, snapshot_id, name, email, idempotency_key):
     return delivery
 
 
-async def suggested_evidence(db, intake):
+async def suggested_evidence(db, intake, *, answers=None):
     rows = (
         await db.execute(
             select(BucketFile, BucketFileAnalysis)
@@ -514,7 +533,8 @@ async def suggested_evidence(db, intake):
     from app.services.blueprint_tax_evidence import tax_suggestions
 
     state = intake.intake_state or {}
-    answers = (state.get("blueprint") or {}).get("answers") or {}
+    if answers is None:
+        answers = (state.get("blueprint") or {}).get("answers") or {}
     contact = (state.get("blueprint") or {}).get("contact") or state.get("contact") or {}
     tax = tax_suggestions(rows, answers, business_name=getattr(intake, "business_name", None) or contact.get("business_name") or answers.get("business_name"))
     bank = bank_and_contact_suggestions(rows, answers)
@@ -573,6 +593,9 @@ async def _make_pdf(db, row):
         await db.flush()
     row.pdf_file_id = file.id
     row.pdf_status, row.error = "ready", None
+    consent = (intake.intake_state or {}).get("legal_acceptance") or {}
+    if consent.get("blueprint_delivery_requested") is False:
+        return
     existing = (
         await db.execute(
             select(BlueprintDelivery.id).where(

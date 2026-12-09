@@ -123,6 +123,8 @@ def bank_and_contact_suggestions(rows, answers):
     accounts = [{"key": g["key"], "label": g["label"], "months_count": len(g["months"]),
                  "source_file_ids": sorted(g["source_file_ids"])} for g in groups.values()]
     selected = answers.get("bank_account_key")
+    if not isinstance(selected, str):
+        selected = None
     if not selected and len(accounts) == 1:
         selected = accounts[0]["key"]
     chosen = groups.get(selected)
@@ -158,3 +160,28 @@ def bank_and_contact_suggestions(rows, answers):
             "selected_bank_account_key": selected if chosen else None,
             "bank_account_selection_required": bool(accounts and chosen is None), "bank_conflicts": conflicts,
             "contact_suggestions": contacts, "contact_sources": contact_sources}
+
+
+STATEMENT_ANSWER_KEYS = ("bank_months", "bank_statement_months", "nsf_or_overdraft_count")
+
+
+def statement_backed_answers(answers, evidence):
+    """Withhold unconfirmed or changed bank figures without deleting saved answers."""
+    proposed = evidence.get("suggested_answers") or {}
+    rows, source_rows = answers.get("bank_months"), proposed.get("bank_months")
+    selected = evidence.get("selected_bank_account_key")
+    valid = bool(selected and selected == answers.get("bank_account_key") and isinstance(rows, list) and rows)
+    if valid and isinstance(source_rows, list):
+        # A later month may have arrived since confirmation. Previously confirmed rows
+        # still count when every one exactly matches current evidence for that account.
+        current = {row["month"]: row for row in source_rows}
+        valid = all(isinstance(row, dict) and isinstance(row.get("month"), str)
+                    and current.get(row["month"]) == row for row in rows)
+        valid = valid and len({row["month"] for row in rows}) == len(rows)
+    else:
+        valid = False
+    result = dict(answers)
+    for key in STATEMENT_ANSWER_KEYS:
+        if not valid or (key != "bank_months" and result.get(key) != proposed.get(key)):
+            result.pop(key, None)
+    return result

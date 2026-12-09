@@ -304,3 +304,13 @@ def test_bank_only_blueprint_action_plan_does_not_require_tax_or_debt_inputs():
     report = report_copy({}, {"program_results": [result]}, None, "en")
     keys = {action["key"] for action in report["actions"]}
     assert "bank" in keys and "tax" not in keys and "debt" not in keys
+
+
+def test_playbook_scope_excludes_other_programs_and_hides_unconfigured_models():
+    from app.services.blueprint_programs import PLAYBOOK_PROGRAM_KEYS, published_playbook_programs
+
+    eligible = [program(program_key=key) for key in PLAYBOOK_PROGRAM_KEYS]
+    blocked = eligible.pop(2)
+    blocked["published_commercial_terms"]["analysis_config"] = None
+    other = program(program_key="unrelated_configured_program")
+    assert published_playbook_programs([other, *reversed(eligible), blocked]) == eligible
