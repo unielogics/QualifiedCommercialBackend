@@ -164,6 +164,13 @@ def start_scheduler() -> None:
 
     gmail_push_configured = bool(get_settings().gmail_pubsub_topic)
 
+    from app.services.quidity_submissions import drain_pending as drain_quidity_submissions
+
+    scheduler.add_job(
+        _wrap(drain_quidity_submissions), "interval", seconds=30,
+        id="quidity_submissions", replace_existing=True, coalesce=True, max_instances=1,
+    )
+
     from app.services.email_marketing_delivery import drain_pending as drain_email_marketing
     from app.services.marketing_permission_delivery import drain_pending as drain_permission_requests
     from app.services.marketing_permission_tasks import reconcile_tasks as reconcile_permission_tasks

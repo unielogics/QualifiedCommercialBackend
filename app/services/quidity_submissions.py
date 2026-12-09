@@ -1,0 +1,456 @@
+"""Commit the internal file and encrypted delivery together; hand off only after commit."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+from cryptography.exceptions import InvalidTag
+from fastapi import HTTPException
+from pydantic import ValidationError
+from sqlalchemy import or_, select
+from sqlalchemy.orm import undefer
+
+from app.db import SessionLocal
+from app.models.activity import Activity
+from app.models.application_profile import ApplicationProfile
+from app.models.bucket import Bucket
+from app.models.client import Client
+from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.models.quidity_submission import QuiditySubmission
+from app.schemas.quidity_submission import QuidityApplication
+from app.services import application_profiles, quidity_client, secure_ssns
+
+CONSENT_VERSION = "quidity-two-year-submission-v1"
+CONSENT_TEXT = (
+    "I authorize Qualified Commercial to submit this application and the business and owners' "
+    "information, including business EIN, Social Security numbers, dates of birth and home addresses, to Quidity Direct for "
+    "a two-year term loan review. I confirm that I am authorized to provide this information "
+    "for each owner. Submission is not a loan approval."
+)
+
+
+def canonical(payload: dict) -> bytes:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def application_hash(application: QuidityApplication) -> str:
+    return hashlib.sha256(canonical(application.wire())).hexdigest()
+
+
+async def encrypt(profile_id: UUID, submission_id: UUID, payload: dict) -> bytes:
+    cipher = await asyncio.to_thread(secure_ssns._file_cipher, profile_id, create=True)
+    nonce = os.urandom(12)
+    context = b"qc:quidity:v1:" + profile_id.bytes + submission_id.bytes
+    return nonce + cipher.encrypt(nonce, canonical(payload), context)
+
+
+async def decrypt(profile_id: UUID, submission_id: UUID, encrypted: bytes) -> dict:
+    cipher = await asyncio.to_thread(secure_ssns._file_cipher, profile_id, create=False)
+    context = b"qc:quidity:v1:" + profile_id.bytes + submission_id.bytes
+    return json.loads(cipher.decrypt(encrypted[:12], encrypted[12:], context))
+
+
+def can_correct(row) -> bool:
+    return bool(
+        row
+        and row.status == "needs_attention"
+        and row.error_code == "validation_error"
+        and not row.reference_id
+    )
+
+
+def summary(row) -> dict | None:
+    if row is None:
+        return None
+    readiness = row.readiness or {}
+    return {
+        "id": str(row.id),
+        "status": row.status,
+        "environment": row.environment,
+        "reference_id": row.reference_id,
+        "request_id": row.request_id,
+        "provider_status": row.provider_status,
+        "error": row.error,
+        "attempts": row.attempts,
+        "missing_required": readiness.get("missing_required", []),
+        "recommended": readiness.get("recommended", []),
+        "can_correct": can_correct(row),
+        "can_retry": not row.reference_id
+        and not can_correct(row)
+        and row.status in {"retry_pending", "needs_attention"},
+    }
+
+
+async def latest(db, profile_id):
+    # Keep an existing environment's lineage visible when deployment settings change.
+    return await db.scalar(
+        select(QuiditySubmission)
+        .where(QuiditySubmission.profile_id == profile_id)
+        .order_by(QuiditySubmission.created_at.desc(), QuiditySubmission.id.desc())
+        .limit(1)
+    )
+
+
+def activity(db, profile, kind, **metadata):
+    db.add(
+        Activity(
+            client_id=profile.client_id,
+            actor_label="quidity_integration",
+            kind="quidity." + kind,
+            summary="Quidity application " + kind.replace("_", " "),
+            payload={"profile_id": str(profile.id), **metadata},
+        )
+    )
+
+
+async def enqueue(db, profile, application, *, source, actor_id=None, audit=None):
+    # All callers lock the canonical profile, so public/manual submits cannot race.
+    await db.execute(
+        select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update()
+    )
+    current = await latest(db, profile.id)
+    payload = {
+        **application.wire(),
+        "product": "two_year_term_loan",
+        "external_reference_id": "QC-" + str(profile.id),
+    }
+    fingerprint = hashlib.sha256(canonical(payload)).hexdigest()
+    if current is not None:
+        if current.payload_hash == fingerprint:
+            return current
+        if not can_correct(current):
+            raise HTTPException(
+                409,
+                "This file already has a saved Quidity application. Retry that request without changing its details.",
+            )
+        # A documented validation rejection is definitive. Ambiguous timeouts and
+        # duplicate conflicts never unlock edits or receive a new idempotency key.
+        current.encrypted_payload = await encrypt(profile.id, current.id, payload)
+        current.idempotency_key = str(uuid4())
+        current.payload_hash = fingerprint
+        current.status, current.error_code, current.error = "queued", None, None
+        current.next_attempt_at, current.claim_token = datetime.now(UTC), None
+        current.attempts = 0
+        current.consent = consent_record(source, actor_id, audit)
+        activity(
+            db, profile, "corrected", submission_id=str(current.id), environment=current.environment
+        )
+        await db.flush()
+        return current
+    identifier = uuid4()
+    row = QuiditySubmission(
+        id=identifier,
+        profile_id=profile.id,
+        environment=quidity_client.environment(),
+        external_reference_id=payload["external_reference_id"],
+        idempotency_key=str(uuid4()),
+        payload_hash=fingerprint,
+        encrypted_payload=await encrypt(profile.id, identifier, payload),
+        consent=consent_record(source, actor_id, audit),
+        status="queued",
+        attempts=0,
+        next_attempt_at=datetime.now(UTC),
+        readiness={},
+    )
+    db.add(row)
+    activity(
+        db,
+        profile,
+        "queued",
+        submission_id=str(row.id),
+        environment=row.environment,
+        consent_version=CONSENT_VERSION,
+    )
+    await db.flush()
+    return row
+
+
+def consent_record(source, actor_id=None, audit=None):
+    return {
+        "version": CONSENT_VERSION,
+        "text": CONSENT_TEXT,
+        "authorized": True,
+        "source": source,
+        "actor_id": str(actor_id) if actor_id else None,
+        "authorized_at": datetime.now(UTC).isoformat(),
+        **(audit or {}),
+    }
+
+
+async def retry(db, profile):
+    await db.execute(
+        select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update()
+    )
+    row = await latest(db, profile.id)
+    if row is None:
+        raise HTTPException(
+            422, "Complete the application and confirm authorization before submitting."
+        )
+    if can_correct(row):
+        raise HTTPException(409, "Review and correct the application before submitting again.")
+    if row.status in {"submitted", "sending", "queued"}:
+        return row
+    if row.environment != quidity_client.environment():
+        raise HTTPException(
+            409, "Restore the saved submission's Quidity environment before retrying."
+        )
+    row.status, row.next_attempt_at = "queued", datetime.now(UTC)
+    row.error, row.error_code = None, None
+    activity(db, profile, "retry_queued", submission_id=str(row.id), environment=row.environment)
+    await db.flush()
+    return row
+
+
+def safe_readiness(data):
+    raw = data.get("underwriting_readiness")
+    raw = raw if isinstance(raw, dict) else {}
+
+    # Only category descriptions from Quidity's documented checklist are retained.
+    def categories(key):
+        values = raw.get(key)
+        return (
+            [str(v)[:240] for v in values[:20] if isinstance(v, str)]
+            if isinstance(values, list)
+            else []
+        )
+
+    return {
+        "ready": raw.get("ready") is True,
+        "missing_required": categories("missing_required"),
+        "recommended": categories("recommended"),
+    }
+
+
+async def dispatch(submission_id):
+    """Durable lease plus a stable provider key survives a lost response/worker."""
+    now = datetime.now(UTC)
+    async with SessionLocal() as db:
+        row = await db.scalar(
+            select(QuiditySubmission)
+            .options(undefer(QuiditySubmission.encrypted_payload))
+            .where(
+                QuiditySubmission.id == submission_id,
+                or_(
+                    (QuiditySubmission.status.in_(["queued", "retry_pending"]))
+                    & (QuiditySubmission.next_attempt_at <= now),
+                    (QuiditySubmission.status == "sending")
+                    & (QuiditySubmission.claimed_at < now - timedelta(minutes=5)),
+                ),
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if row is None:
+            return
+        token = uuid4()
+        row.status, row.claimed_at, row.claim_token = "sending", now, token
+        row.attempts += 1
+        identifier, profile_id = row.id, row.profile_id
+        encrypted, key, environment = row.encrypted_payload, row.idempotency_key, row.environment
+        await db.commit()
+    failure, result = None, None
+    try:
+        payload = await decrypt(profile_id, identifier, encrypted)
+        result = await quidity_client.create_application(payload, key, environment)
+    except quidity_client.QuidityError as exc:
+        failure = exc
+    except (HTTPException, InvalidTag, ValueError, UnicodeError, KeyError):
+        failure = quidity_client.QuidityError("encryption_unavailable")
+    async with SessionLocal() as db:
+        row = await db.scalar(
+            select(QuiditySubmission)
+            .where(
+                QuiditySubmission.id == identifier,
+                QuiditySubmission.claim_token == token,
+            )
+            .with_for_update()
+        )
+        if row is None:
+            return
+        if failure is None:
+            data = result["data"]
+            row.status, row.reference_id = "submitted", data["reference_id"]
+            row.request_id = result.get("request_id")
+            row.provider_status = quidity_client.safe_identifier(data.get("status"), 64)
+            row.readiness, row.submitted_at = safe_readiness(data), datetime.now(UTC)
+            row.error_code, row.error, row.next_attempt_at = None, None, None
+        else:
+            row.error_code, row.request_id = failure.code, failure.request_id
+            row.error = quidity_client.ERROR_MESSAGES.get(
+                failure.code,
+                "Quidity requires administrator attention. Contact Quidity with the request ID.",
+            )
+            will_retry = failure.retryable and row.attempts < 8
+            row.status = "retry_pending" if will_retry else "needs_attention"
+            row.next_attempt_at = (
+                datetime.now(UTC)
+                + timedelta(seconds=max(failure.retry_after, min(3600, 15 * 2**row.attempts)))
+                if will_retry
+                else None
+            )
+        row.claim_token, row.claimed_at = None, None
+        profile = await db.get(ApplicationProfile, profile_id)
+        if profile:
+            activity(
+                db,
+                profile,
+                row.status,
+                submission_id=str(row.id),
+                environment=row.environment,
+                reference_id=row.reference_id,
+                request_id=row.request_id,
+                error_code=row.error_code,
+            )
+        await db.commit()
+
+
+async def drain_pending(limit=10):
+    now = datetime.now(UTC)
+    async with SessionLocal() as db:
+        ids = list(
+            await db.scalars(
+                select(QuiditySubmission.id)
+                .where(
+                    or_(
+                        (QuiditySubmission.status.in_(["queued", "retry_pending"]))
+                        & (QuiditySubmission.next_attempt_at <= now),
+                        (QuiditySubmission.status == "sending")
+                        & (QuiditySubmission.claimed_at < now - timedelta(minutes=5)),
+                    )
+                )
+                .order_by(QuiditySubmission.created_at)
+                .limit(limit)
+            )
+        )
+    for identifier in ids:
+        await dispatch(identifier)
+
+
+async def record_public_owners(db, profile, application):
+    """Populate name/contact/ownership only; identity stays in the encrypted snapshot."""
+    from app.models.application_profile import ApplicationOwner
+
+    rows = list(
+        await db.scalars(
+            select(ApplicationOwner).where(
+                ApplicationOwner.profile_id == profile.id, ApplicationOwner.archived_at.is_(None)
+            )
+        )
+    )
+    profile.entity_type = application.business.entity_type
+    for index, owner in enumerate(application.owners):
+        row = rows[index] if index < len(rows) else ApplicationOwner(profile_id=profile.id)
+        row.first_name, row.last_name = owner.first_name, owner.last_name
+        row.email, row.phone = str(owner.email), owner.phone
+        row.ownership_pct = owner.ownership_percentage
+        row.is_primary, row.is_guarantor = index == 0, True
+        # DOB and home address arrived under the encrypted Quidity consent.
+        # Do not duplicate those values into ordinary ApplicationOwner columns.
+        db.add(row)
+    await db.flush()
+
+
+async def draft_for_profile(db, profile):
+    from app.dealer_os.models import DealerBusiness
+    from app.services import business_ein
+
+    client = await db.get(Client, profile.client_id) if profile.client_id else None
+    bucket = await db.get(Bucket, profile.primary_bucket_id) if profile.primary_bucket_id else None
+    intake = (
+        await db.get(PublicUnderwritingIntake, profile.intake_id) if profile.intake_id else None
+    )
+    dealer = await db.get(DealerBusiness, profile.dealer_id) if profile.dealer_id else None
+    ein = await business_ein.read(db, profile)
+    rows = await application_profiles.owner_rows(db, profile)
+    facts = ((intake.intake_state or {}).get("small_business_loan_facts") or {}) if intake else {}
+    contact_name = getattr(intake, "full_name", None) or getattr(client, "name", "") or ""
+    names = contact_name.split(None, 1)
+    phone = getattr(intake, "phone", None) or getattr(client, "phone", "") or ""
+    address = {
+        "line1": getattr(dealer, "address", "") or "",
+        "city": getattr(dealer, "city", "") or "",
+        "state": getattr(dealer, "state", "") or facts.get("state", ""),
+        "zip": getattr(dealer, "zip", "") or "",
+    }
+    from app.services import funding_requests
+
+    amount = funding_requests.current_for_profile(profile) or (
+        getattr(intake, "requested_loan_amount", None) if intake else None
+    )
+    return {
+        "business": {
+            "legal_name": getattr(dealer, "legal_name", None)
+            or getattr(intake, "business_name", None)
+            or getattr(bucket, "name", "")
+            or "",
+            "tax_id": ein.ein if not ein.conflict and ein.ein else "",
+            "entity_type": profile.entity_type or "",
+            "address": address,
+            "phone": getattr(dealer, "phone", None) or phone,
+            "email": getattr(dealer, "email", None) or getattr(client, "email", "") or "",
+            "phone_type": "mobile",
+        },
+        "contact": {
+            "first_name": names[0] if names else "",
+            "last_name": names[1] if len(names) > 1 else "",
+            "phone": phone,
+        },
+        "loan": {
+            "amount_requested": float(amount) if amount else None,
+            "annual_revenue": facts.get("annual_revenue"),
+            "purpose": "",
+        },
+        "owners": [
+            {
+                "first_name": o.first_name,
+                "last_name": o.last_name,
+                "ownership_percentage": float(o.ownership_pct) if o.ownership_pct else None,
+                "date_of_birth": o.dob.isoformat() if o.dob else "",
+                "ssn": "",
+                "phone": o.phone or "",
+                "email": o.email or "",
+                "home_address": {
+                    "line1": o.street or "",
+                    "city": o.city or "",
+                    "state": o.state or "",
+                    "zip": o.zip or "",
+                },
+            }
+            for o in rows[:3]
+        ],
+    }
+
+
+async def state(db, profile):
+    row = await latest(db, profile.id)
+    draft = None
+    if row is not None:
+        try:
+            encrypted = await db.scalar(
+                select(QuiditySubmission.encrypted_payload).where(QuiditySubmission.id == row.id)
+            )
+            saved = await decrypt(profile.id, row.id, encrypted)
+            draft = {key: saved[key] for key in ("business", "contact", "loan", "owners")}
+            draft["business"]["tax_id"] = ""
+            for owner in draft["owners"]:
+                owner["ssn"] = ""
+        except (HTTPException, InvalidTag, ValueError, KeyError):
+            pass
+    if draft is None:
+        draft = await draft_for_profile(db, profile)
+    try:
+        QuidityApplication.model_validate(draft)
+        missing = []
+    except ValidationError as exc:
+        missing = [".".join(str(x) for x in e["loc"]) for e in exc.errors()]
+    return {
+        "configured": quidity_client.configured() and secure_ssns.configured(),
+        "environment": row.environment if row else quidity_client.environment(),
+        "submission": summary(row),
+        "draft": draft,
+        "missing_fields": missing,
+    }

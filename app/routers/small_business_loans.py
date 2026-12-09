@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -17,6 +18,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import request_context
+from app.config import get_settings
 from app.db import get_db
 from app.deps import require_role
 from app.enums import Role
@@ -34,7 +36,13 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.routers.quidity_reviews import naics_codes
 from app.schemas.quidity_review import ReviewRequest
-from app.services import application_profiles, funding_programs, funding_requests
+from app.schemas.quidity_submission import QuidityApplication, SafeValidationRoute
+from app.services import (
+    application_profiles,
+    funding_programs,
+    funding_requests,
+    quidity_submissions,
+)
 from app.services.intake_source import safe_source_url
 from app.services.merchant_activities import PUBLIC_ACTIVITIES
 
@@ -44,6 +52,7 @@ LoanProgram = Literal[
     "small_business_secured_mca_refinancing",
     "small_business_jumbo_term",
 ]
+QUIDITY_PROGRAM = "small_business_fast_working_capital"
 
 
 class LoanReviewRequest(ReviewRequest):
@@ -54,6 +63,8 @@ class LoanReviewRequest(ReviewRequest):
     monthly_revenue: float | None = Field(default=None, ge=0, le=1e13)
     average_daily_balance: float | None = Field(default=None, ge=-1e13, le=1e13)
     years_in_business: float | None = Field(default=None, ge=0, le=200)
+    quidity_application: QuidityApplication | None = None
+    quidity_consent: Literal[True] | None = None
 
     @model_validator(mode="after")
     def validate_selection(self):
@@ -62,6 +73,29 @@ class LoanReviewRequest(ReviewRequest):
                 raise ValueError("The primary program must be the first selection.")
             if len(set(self.program_keys)) != len(self.program_keys):
                 raise ValueError("Select each program once.")
+        if QUIDITY_PROGRAM in (self.program_keys or [self.program_key]) and (
+            get_settings().quidity_public_enabled
+            or self.quidity_application is not None
+            or self.quidity_consent is not None
+        ):
+            if self.quidity_application is None or self.quidity_consent is not True:
+                raise ValueError(
+                    "Complete the Quidity application and authorize its submission for the Fast Working Capital Loan."
+                )
+            if self.quidity_application.loan.amount_requested != self.requested_amount:
+                raise ValueError("The Quidity amount must match the requested loan amount.")
+            if (
+                self.annual_revenue is not None
+                and self.quidity_application.loan.annual_revenue
+                != Decimal(str(self.annual_revenue))
+            ):
+                raise ValueError(
+                    "Use the same annual revenue for this review and the Quidity application."
+                )
+        elif self.quidity_application is not None or self.quidity_consent is not None:
+            raise ValueError(
+                "Automatic Quidity submission is available only for the Fast Working Capital Loan."
+            )
         return self
 
 
@@ -70,9 +104,14 @@ class LoanReviewReceipt(BaseModel):
     status: Literal["received"] = "received"
     screen: Literal["review"] = "review"
     reasons: list[str]
+    quidity_submission: dict | None = None
 
 
-router = APIRouter(prefix="/public/small-business-loans", tags=["small-business-loans"])
+router = APIRouter(
+    prefix="/public/small-business-loans",
+    tags=["small-business-loans"],
+    route_class=SafeValidationRoute,
+)
 admin = APIRouter(prefix="/admin/small-business-loans", tags=["small-business-loans"])
 _STARTS: dict[str, float] = {}
 
@@ -86,6 +125,33 @@ def _receipt(intake: PublicUnderwritingIntake, fingerprint: str) -> LoanReviewRe
         else "A Qualified Commercial specialist will review your request."
     )
     return LoanReviewReceipt(reference=intake.id, reasons=[message])
+
+
+async def _receipt_with_submission(db, intake, fingerprint):
+    result = _receipt(intake, fingerprint)
+    if (intake.intake_state or {}).get("quidity_submission_id"):
+        profile_id = await db.scalar(
+            select(ApplicationProfile.id).where(ApplicationProfile.intake_id == intake.id)
+        )
+        result.quidity_submission = quidity_submissions.summary(
+            await quidity_submissions.latest(db, profile_id)
+        )
+    return result
+
+
+def _request_values(payload):
+    values = payload.model_dump(
+        mode="json",
+        exclude={"idempotency_key", "program_keys", "quidity_application", "quidity_consent"},
+    )
+    if payload.quidity_application is not None:
+        # The hash includes the real normalized identifiers; masked SecretStr
+        # dumps would incorrectly treat changed SSNs/EINs as the same request.
+        values["quidity_application_hash"] = quidity_submissions.application_hash(
+            payload.quidity_application
+        )
+        values["quidity_consent"] = payload.quidity_consent
+    return values
 
 
 async def _published_offers(
@@ -188,8 +254,12 @@ async def receive(
     from app.routers.dealer_ai_intake import _throttle_or_429
 
     response.headers["Cache-Control"] = "no-store"
+    if payload.quidity_application is not None and not get_settings().quidity_public_enabled:
+        raise HTTPException(
+            503, "The Quidity application form is temporarily unavailable. Please contact our team."
+        )
     keys = payload.program_keys or [payload.program_key]
-    values = payload.model_dump(mode="json", exclude={"idempotency_key", "program_keys"})
+    values = _request_values(payload)
     # A single selection must match receipts issued before multi-select existed.
     if len(keys) > 1:
         values["program_keys"] = keys
@@ -206,7 +276,7 @@ async def receive(
         await db.execute(select(func.pg_advisory_xact_lock(lock_id)))
     previous = await db.get(PublicUnderwritingIntake, intake_id)
     if previous is not None:
-        return _receipt(previous, fingerprint)
+        return await _receipt_with_submission(db, previous, fingerprint)
 
     sic, industry = _industry(payload)
     snapshots = await _published_offers(db, keys, payload.requested_amount)
@@ -241,6 +311,8 @@ async def receive(
             "email",
             "full_name",
             "business_name",
+            "quidity_application",
+            "quidity_consent",
         },
     )
     facts["sic_code"] = sic
@@ -313,6 +385,17 @@ async def receive(
         profile.industry = (industry or "")[:80] or None
         profile.naics_code = payload.naics_code
         profile.naics_label = naics_codes().get(payload.naics_code)
+        delivery = None
+        if payload.quidity_application is not None:
+            await quidity_submissions.record_public_owners(db, profile, payload.quidity_application)
+            delivery = await quidity_submissions.enqueue(
+                db,
+                profile,
+                payload.quidity_application,
+                source="public_fast_working_capital",
+                audit={"locale": payload.locale, "ip": request_context.client_ip(request)},
+            )
+            intake.intake_state = {**intake.intake_state, "quidity_submission_id": str(delivery.id)}
         db.add(
             Activity(
                 client_id=client.id,
@@ -335,8 +418,17 @@ async def receive(
         winner = await db.get(PublicUnderwritingIntake, intake_id)
         if winner is None:
             raise
-        return _receipt(winner, fingerprint)
-    return _receipt(intake, fingerprint)
+        return await _receipt_with_submission(db, winner, fingerprint)
+    if delivery is not None:
+        try:
+            await quidity_submissions.dispatch(delivery.id)
+        except Exception:  # noqa: BLE001 - committed job is recovered by the durable drain
+            logging.getLogger(__name__).warning(
+                "Quidity delivery deferred submission_id=%s", delivery.id
+            )
+        # Dispatch owns another session; refresh only the safe metadata for this receipt.
+        await db.refresh(delivery)
+    return await _receipt_with_submission(db, intake, fingerprint)
 
 
 @admin.get("/reviews/{intake_id}")

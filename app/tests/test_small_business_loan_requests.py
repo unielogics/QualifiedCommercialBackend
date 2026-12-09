@@ -330,7 +330,7 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
         legacy.pop("requested_funding_programs")
         legacy["small_business_request_hash"] = hashlib.sha256(
             json.dumps(
-                payload.model_dump(mode="json", exclude={"program_keys", "idempotency_key"}),
+                payload.model_dump(mode="json", exclude={"program_keys", "idempotency_key", "quidity_application", "quidity_consent"}),
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode()
