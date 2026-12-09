@@ -89,14 +89,19 @@ def bank_and_contact_suggestions(rows, answers):
                      "beginning_balance": _number(raw.get("beginning_balance")),
                      "ending_balance": _number(raw.get("ending_balance")),
                      "nsf_count": _number(_value(raw, "nsf_or_overdraft_count", "nsf_count"))}
+            daily_complete = True
             if facts.get("source") == "plaid_assets":
                 days = calendar.monthrange(int(month[:4]), int(month[5:]))[1]
-                complete = _number(raw.get("balance_days_observed")) == days
-                entry["complete_month"] = complete
-                if not complete:
+                daily_complete = _number(raw.get("balance_days_observed")) == days
+                # The period gate follows transaction coverage, not optional
+                # daily balances. Each balance metric needs its own evidence.
+                entry["complete_month"] = raw.get("transaction_period_complete") is True
+                if raw.get("ending_balance_date") != f"{month}-{days:02d}":
+                    entry["ending_balance"] = None
+                if not daily_complete:
                     entry["average_daily_balance"] = None
                     entry["negative_balance_days"] = None
-            if entry["negative_balance_days"] is None and isinstance(raw.get("negative_balance_dates"), list) and entry.get("complete_month") is not False:
+            if entry["negative_balance_days"] is None and isinstance(raw.get("negative_balance_dates"), list) and daily_complete:
                 dates = raw["negative_balance_dates"]
                 if all(isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) and day.startswith(month + "-") for day in dates):
                     entry["negative_balance_days"] = len(set(dates))

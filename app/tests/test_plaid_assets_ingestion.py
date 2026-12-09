@@ -137,3 +137,19 @@ def test_asset_report_document_month_keeps_risk_evidence_from_every_account():
     assert merged["negative_balance_dates"] == ["2026-07-08", "2026-07-19"]
     assert merged["negative_balance_days"] == 2
     assert first["nsf_count"] == 1
+
+
+def test_transaction_coverage_is_separate_from_daily_balances_and_retains_quiet_months():
+    report = {"date_generated": "2026-12-09T12:00:00Z", "days_requested": 100,
+              "items": [{"institution_name": "Example", "accounts": [{"days_available": 100,
+                  "historical_balances": [{"date": "2026-11-15", "current": 200}],
+                  "transactions": [{"date": "2026-10-15", "amount": -50000}]}]}]}
+    months = {row["month"]: row for row in normalize_asset_report(report)[0]["months"]}
+    assert months["2026-10"]["transaction_period_complete"] is True
+    assert months["2026-10"]["balance_days_observed"] == 0
+    assert months["2026-11"]["total_deposits"] == 0
+    assert months["2026-11"]["transaction_period_complete"] is True
+    assert months["2026-11"]["ending_balance_date"] == "2026-11-15"
+    report["items"][0]["accounts"][0]["days_available"] = 20
+    months = normalize_asset_report(report)[0]["months"]
+    assert not any(row["transaction_period_complete"] for row in months)
