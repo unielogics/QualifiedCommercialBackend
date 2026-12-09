@@ -143,6 +143,99 @@ async def test_only_sandbox_key_and_fixture_values_reach_provider(config):
         provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
 
 
+PDF = b"%PDF-1.7\\nsynthetic report fixture\\n%%EOF"
+
+
+async def test_middesk_pdf_provider_fetches_a_bounded_attachment(config, monkeypatch):
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        assert str(request.url) == "https://api-sandbox.middesk.com/v1/businesses/fixture-id/pdf"
+        assert request.method == "GET"
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        assert request.headers["accept"] == "application/pdf"
+        return response
+
+    client = provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
+    response = httpx.Response(200, content=PDF, headers={"Content-Type": "application/pdf"})
+    assert await client.retrieve_pdf("fixture-id") == PDF
+
+    response = httpx.Response(204)
+    with pytest.raises(provider.MiddeskReportUnavailable):
+        await client.retrieve_pdf("fixture-id")
+
+    response = httpx.Response(302, headers={"Location": "https://example.test/report.pdf"})
+    with pytest.raises(provider.MiddeskError, match="could not provide"):
+        await client.retrieve_pdf("fixture-id")
+    assert len(calls) == 3
+
+    response = httpx.Response(200, content=PDF, headers={"Content-Type": "text/html"})
+    with pytest.raises(provider.MiddeskError, match="invalid PDF"):
+        await client.retrieve_pdf("fixture-id")
+
+    response = httpx.Response(200, content=b"not a PDF", headers={"Content-Type": "application/pdf"})
+    with pytest.raises(provider.MiddeskError, match="invalid PDF"):
+        await client.retrieve_pdf("fixture-id")
+
+    monkeypatch.setattr(provider, "MAX_PDF_BYTES", len(PDF))
+    response = httpx.Response(
+        200, content=PDF, headers={"Content-Type": "application/pdf", "Content-Length": "999"}
+    )
+    with pytest.raises(provider.MiddeskError, match="size limit"):
+        await client.retrieve_pdf("fixture-id")
+
+    response = httpx.Response(
+        200, content=PDF + b"extra", headers={"Content-Type": "application/pdf", "Content-Length": "1"}
+    )
+    with pytest.raises(provider.MiddeskError, match="size limit"):
+        await client.retrieve_pdf("fixture-id")
+
+
+async def test_middesk_report_route_requires_staff_and_scoped_profile(config, monkeypatch):
+    app = app_with_routes()
+    allowed_profile = installer.FIXTURE_PROFILE_ID
+    run_id = uuid4()
+    user = SimpleNamespace(role=Role.SUPER_ADMIN)
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[get_db] = lambda: None
+    scope_checks = []
+
+    async def load_profile(db, profile_id, actor):
+        assert profile_id == allowed_profile
+        assert actor is user
+        scope_checks.append("profile")
+
+    async def read_report(db, profile_id, selected_run):
+        assert profile_id == allowed_profile and selected_run == run_id
+        scope_checks.append("report")
+        return PDF
+
+    monkeypatch.setattr(routes.profiles, "load_profile", load_profile)
+    monkeypatch.setattr(research, "read_report", read_report)
+    report_path = f"/api/v1/application-profiles/{allowed_profile}/middesk/runs/{run_id}/report.pdf"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        denied = await client.get(
+            f"/api/v1/application-profiles/{uuid4()}/middesk/runs/{run_id}/report.pdf"
+        )
+        assert denied.status_code == 404
+        user.role = None
+        assert (await client.get(report_path)).status_code == 403
+        assert not scope_checks
+        user.role = Role.SUPER_ADMIN
+        pdf = await client.get(report_path)
+        assert pdf.status_code == 200 and pdf.content == PDF
+        assert pdf.headers["content-type"] == "application/pdf"
+        assert pdf.headers["content-disposition"] == (
+            f'attachment; filename="middesk-sandbox-{run_id}.pdf"'
+        )
+        assert pdf.headers["cache-control"] == "private, no-store"
+        assert pdf.headers["x-content-type-options"] == "nosniff"
+        assert scope_checks == ["profile", "report"]
+
+
 def test_stale_status_cannot_undo_completed_report():
     stamp = research.now()
     record = MiddeskSandboxRun(
@@ -221,6 +314,10 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
     def respond(request):
         nonlocal external_id
         assert request.url.host == "api-sandbox.middesk.com"
+        if request.url.path.endswith("/pdf"):
+            assert request.url.path == f"/v1/businesses/{business_id}/pdf"
+            calls.append("PDF")
+            return httpx.Response(200, content=PDF, headers={"Content-Type": "application/pdf"})
         calls.append(request.method)
         if request.method == "POST":
             external_id = json.loads(request.content)["external_id"]
@@ -275,6 +372,10 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
                     assert first.status_code == 200, first.text
                     run = first.json()
                     assert run["status"] == "pending"
+                    assert run["blocks_new_run"] is True
+                    assert run["report_available"] is False
+                    report_path = path + f"/runs/{run['id']}/report.pdf"
+                    assert (await client.get(report_path)).status_code == 404
                     assert (await client.post(path + "/runs", json=opts)).json()["id"] == run["id"]
                     assert (
                         await client.post(path + "/runs", json={**opts, "request_id": str(uuid4())})
@@ -307,8 +408,13 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
                     await research.process_event(db, inbox.id)
                     await research.process_event(db, inbox.id)
                     updated = await client.get(path)
-                    assert updated.json()["runs"][0]["status"] == "completed"
-                    assert calls == ["POST", "GET"]
+                    completed = updated.json()["runs"][0]
+                    assert completed["status"] == "completed"
+                    assert completed["blocks_new_run"] is False
+                    assert completed["report_available"] is True
+                    pdf_response = await client.get(report_path)
+                    assert pdf_response.status_code == 200 and pdf_response.content == PDF
+                    assert calls == ["POST", "GET", "PDF"]
                     assert (
                         await db.scalar(
                             select(func.count())

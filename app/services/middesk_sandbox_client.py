@@ -10,6 +10,7 @@ from app.config import get_settings
 
 BASE_URL = "https://api-sandbox.middesk.com/v1"
 MAX_RESPONSE = 2_000_000
+MAX_PDF_BYTES = 16 * 1024 * 1024
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 
@@ -17,6 +18,16 @@ class MiddeskError(Exception):
     def __init__(self, message: str, *, uncertain: bool = False):
         super().__init__(message)
         self.uncertain = uncertain
+
+
+class MiddeskReportUnavailable(MiddeskError):
+    """Middesk has yet to make the business PDF available."""
+
+
+def business_path(business_id: str) -> str:
+    if not ID_PATTERN.fullmatch(business_id):
+        raise MiddeskError("Invalid Middesk sandbox business reference.")
+    return "/businesses/" + quote(business_id, safe="")
 
 
 def allowed_profile_ids() -> frozenset[UUID]:
@@ -128,6 +139,36 @@ class MiddeskSandboxClient:
         )
 
     async def retrieve(self, business_id: str) -> dict:
-        if not ID_PATTERN.fullmatch(business_id):
-            raise MiddeskError("Invalid Middesk sandbox business reference.")
-        return await self._request("GET", "/businesses/" + quote(business_id, safe=""))
+        return await self._request("GET", business_path(business_id))
+
+    async def retrieve_pdf(self, business_id: str) -> bytes:
+        url = BASE_URL + business_path(business_id) + "/pdf"
+        pdf = bytearray()
+        try:
+            async with httpx.AsyncClient(
+                timeout=20, follow_redirects=False, trust_env=False, transport=self.transport
+            ) as client, client.stream(
+                "GET",
+                url,
+                headers={"Authorization": f"Bearer {self.key}", "Accept": "application/pdf"},
+            ) as response:
+                if response.status_code in {204, 404}:
+                    raise MiddeskReportUnavailable("The Middesk PDF is not available yet.")
+                if response.status_code != 200:
+                    raise MiddeskError("Middesk could not provide the sandbox PDF.")
+                media_type = response.headers.get("content-type", "").split(";", 1)[0]
+                if media_type.strip().lower() != "application/pdf":
+                    raise MiddeskError("Middesk returned an invalid PDF response.")
+                length = response.headers.get("content-length", "")
+                if length.isascii() and length.isdecimal():
+                    if len(length) > 8 or int(length) > MAX_PDF_BYTES:
+                        raise MiddeskError("The Middesk PDF exceeds the download size limit.")
+                async for chunk in response.aiter_bytes(chunk_size=64 * 1024):
+                    if len(pdf) + len(chunk) > MAX_PDF_BYTES:
+                        raise MiddeskError("The Middesk PDF exceeds the download size limit.")
+                    pdf.extend(chunk)
+        except httpx.HTTPError:
+            raise MiddeskError("Middesk could not provide the sandbox PDF.") from None
+        if not pdf.startswith(b"%PDF-"):
+            raise MiddeskError("Middesk returned an invalid PDF response.")
+        return bytes(pdf)

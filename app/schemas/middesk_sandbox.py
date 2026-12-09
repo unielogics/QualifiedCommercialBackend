@@ -24,6 +24,8 @@ class MiddeskRunRead(BaseModel):
     fixture: Literal["corporation", "ein_mismatch"]
     include_ein: bool
     status: Literal["submitting", "pending", "completed", "needs_review", "failed"]
+    blocks_new_run: bool = False
+    report_available: bool = False
     created_at: datetime
     updated_at: datetime
     findings: list[MiddeskFinding] = Field(default_factory=list)
