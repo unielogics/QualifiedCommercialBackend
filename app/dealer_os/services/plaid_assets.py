@@ -8,6 +8,7 @@ model is introduced.
 
 from __future__ import annotations
 
+import calendar
 import logging
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
@@ -120,6 +121,8 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
     report = payload.get("report") if isinstance(payload, dict) else None
     report = report if isinstance(report, dict) else payload
     results: list[dict[str, Any]] = []
+    generated = _day(report.get("date_generated"))
+    requested = _number(report.get("days_requested"))
 
     for item in report.get("items") or []:
         if not isinstance(item, dict):
@@ -160,9 +163,22 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                     continue
                 monthly_balances[observed.strftime("%Y-%m")].append((observed, current))
 
+            available = _number(account.get("days_available"))
+            # Plaid declares transaction-history duration separately from daily
+            # balances. Count the generated day conservatively at the boundary.
+            start = (generated - timedelta(days=int(min(requested, available)) - 1)
+                     if generated and requested and available and min(requested, available) >= 1 else None)
+            covered_months = set()
+            if start and generated:
+                cursor = start.replace(day=1)
+                while cursor < generated.replace(day=1):
+                    last_day = cursor.replace(day=calendar.monthrange(cursor.year, cursor.month)[1])
+                    if start <= cursor and last_day < generated:
+                        covered_months.add(cursor.strftime("%Y-%m"))
+                    cursor = (last_day + timedelta(days=1))
             months: list[dict[str, Any]] = []
             transactions: list[dict[str, Any]] = []
-            for month_key in sorted(set(monthly_transactions) | set(monthly_balances)):
+            for month_key in sorted(set(monthly_transactions) | set(monthly_balances) | covered_months):
                 month_transactions = monthly_transactions.get(month_key, [])
                 transactions.extend(month_transactions)
                 balances = sorted(monthly_balances.get(month_key, []), key=lambda row: row[0])
@@ -181,7 +197,9 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                         "month": month_key,
                         "total_deposits": deposits,
                         "total_withdrawals": withdrawals,
+                        "transaction_period_complete": month_key in covered_months,
                         "balance_days_observed": len({observed for observed, _ in balances}),
+                        "ending_balance_date": balances[-1][0].isoformat() if balances else None,
                         "beginning_balance": balance_values[0] if balance_values else None,
                         "ending_balance": balance_values[-1] if balance_values else None,
                         "average_ledger_balance": (

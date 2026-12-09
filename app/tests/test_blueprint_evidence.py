@@ -1,3 +1,4 @@
+import calendar
 from datetime import datetime
 from types import SimpleNamespace
 from uuid import uuid4
@@ -21,7 +22,8 @@ def recent():
 
 def month(period, bank="Source Bank", mask="1234", **changes):
     return {"month": period, "bank": bank, "account_last4": mask, "total_deposits_and_credits": 30000,
-            "beginning_balance": 10000, "ending_balance": 15000, "nsf_or_overdraft_count": 0, **changes}
+            "beginning_balance": 10000, "ending_balance": 15000, "nsf_or_overdraft_count": 0, "transaction_period_complete": True,
+            "ending_balance_date": f"{period}-{calendar.monthrange(int(period[:4]), int(period[5:]))[1]:02d}", **changes}
 
 
 def test_single_plaid_account_supplies_confirmable_bank_rows_not_income():
@@ -75,7 +77,7 @@ def test_plaid_partial_daily_history_never_supplies_a_full_month_daily_balance()
     data = bank_and_contact_suggestions([source([month(period, average_ledger_balance=1000,
         balance_days_observed=3, negative_balance_dates=[])])], {})
     row = data["suggested_answers"]["bank_months"][0]
-    assert row["complete_month"] is False
+    assert row["complete_month"] is True
     assert row["average_daily_balance"] is None and row["negative_balance_days"] is None
 
 
@@ -86,3 +88,28 @@ def test_statement_bank_metrics_preserve_unknowns_and_confirmable_zero_counts():
     result = bank_and_contact_suggestions([(file, analysis)], {})["suggested_answers"]["bank_months"][0]
     assert result["withdrawals"] == 12000 and result["average_daily_balance"] == 2000
     assert result["negative_balance_days"] == 0 and result["eligible_deposits"] == 25000
+
+
+def test_plaid_deposit_coverage_is_independent_of_selected_daily_balance_checks():
+    from datetime import date
+
+    from app.services.blueprint_bank_metrics import bank_metrics
+
+    periods = recent()[:3]
+    raw = [month(period, average_ledger_balance=1000, balance_days_observed=3,
+                 negative_balance_dates=[], eligible_deposits=25000, ending_balance_date=period + "-15")
+           for period in periods]
+    rows = bank_and_contact_suggestions([source(raw)], {})["suggested_answers"]["bank_months"]
+    now = datetime.now(ZoneInfo("America/New_York"))
+    metrics, missing = bank_metrics({"bank_months": rows}, 3, today=date(now.year, now.month, 1))
+    assert not missing and metrics["average_monthly_deposits"] == 30000
+    assert metrics["annualized_eligible_deposits"] == 300000
+    assert "average_daily_balance" not in metrics and "negative_balance_days" not in metrics
+    assert "average_ending_balance" not in metrics
+
+
+def test_plaid_unconfirmed_transaction_coverage_cannot_power_deposit_range():
+    period = recent()[0]
+    raw = month(period, transaction_period_complete=False, balance_days_observed=31)
+    row = bank_and_contact_suggestions([source([raw])], {})["suggested_answers"]["bank_months"][0]
+    assert row["complete_month"] is False
