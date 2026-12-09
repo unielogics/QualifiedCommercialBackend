@@ -494,7 +494,7 @@ def test_new_economics_models_use_a_single_following_migration():
 
     migrations = ScriptDirectory.from_config(Config("alembic.ini"))
     assert migrations.get_revision("0302_loan_economics").down_revision == "0301_loan_collection"
-    assert migrations.get_heads() == ["0314_blueprint_reports"]
+    assert migrations.get_heads() == ["0315_middesk_sandbox"]
     assert migrations.get_revision("0303_communication_dispatch").down_revision == "0302_loan_economics"
     assert migrations.get_revision("0304_collection_delivery").down_revision == "0303_communication_dispatch"
     assert migrations.get_revision("0305_investor_loan_access").down_revision == "0304_collection_delivery"
@@ -507,5 +507,6 @@ def test_new_economics_models_use_a_single_following_migration():
     assert migrations.get_revision("0312_tax_partner_network").down_revision == "0311_tax_partner_applications"
     assert migrations.get_revision("0313_blueprint_program_analysis").down_revision == "0312_tax_partner_network"
     assert migrations.get_revision("0314_blueprint_reports").down_revision == "0313_blueprint_program_analysis"
+    assert migrations.get_revision("0315_middesk_sandbox").down_revision == "0314_blueprint_reports"
     assert LoanFeePolicy.__tablename__ == "loan_fee_policies"
     assert ServicingClientCredit.__tablename__ == "servicing_client_credits"
