@@ -16,6 +16,7 @@ from app.models.middesk_sandbox import MiddeskSandboxEvent, MiddeskSandboxRun
 from app.schemas.middesk_sandbox import MiddeskRead, MiddeskRunRead, MiddeskRunRequest
 from app.services.middesk_sandbox_client import (
     MiddeskError,
+    MiddeskReportUnavailable,
     MiddeskSandboxClient,
     allowed_profile_ids,
     configuration_error,
@@ -23,6 +24,8 @@ from app.services.middesk_sandbox_client import (
 
 EVENT_TYPES = frozenset({"business.created", "business.updated", "order.updated", "tin.retried"})
 MAX_ATTEMPTS = 8
+ACTIVE_RUN_STATUSES = ("submitting", "pending")
+REPORT_RUN_STATUSES = frozenset({"completed", "needs_review"})
 
 
 def now() -> datetime:
@@ -42,12 +45,20 @@ def provider_time(value) -> datetime | None:
         return None
 
 
+def report_business_id(run: MiddeskSandboxRun) -> str | None:
+    if run.status in REPORT_RUN_STATUSES and not run.submission_uncertain:
+        return run.provider_business_id or None
+    return None
+
+
 def read_run(run: MiddeskSandboxRun) -> MiddeskRunRead:
     return MiddeskRunRead(
         id=run.id,
         fixture=run.fixture,
         include_ein=run.include_ein,
         status=run.status,
+        blocks_new_run=run.status in ACTIVE_RUN_STATUSES or run.submission_uncertain,
+        report_available=report_business_id(run) is not None,
         created_at=run.created_at,
         updated_at=run.updated_at,
         findings=run.findings or [],
@@ -73,6 +84,27 @@ async def read(db, profile_id: UUID) -> MiddeskRead:
         disabled_reason=reason,
         runs=[read_run(run) for run in rows],
     )
+
+
+async def read_report(db, profile_id: UUID, run_id: UUID) -> bytes:
+    reason = configuration_error()
+    if reason:
+        raise HTTPException(503, reason)
+    run = await db.scalar(
+        select(MiddeskSandboxRun).where(
+            MiddeskSandboxRun.profile_id == profile_id,
+            MiddeskSandboxRun.id == run_id,
+        )
+    )
+    business_id = report_business_id(run) if run is not None else None
+    if business_id is None:
+        raise HTTPException(404, "A Middesk PDF is not available for this sandbox run.")
+    try:
+        return await MiddeskSandboxClient().retrieve_pdf(business_id)
+    except MiddeskReportUnavailable as error:
+        raise HTTPException(404, str(error)) from None
+    except MiddeskError as error:
+        raise HTTPException(502, str(error)) from None
 
 
 async def locked_run(db, run_id: UUID, profile_id: UUID | None = None):
@@ -250,7 +282,7 @@ async def start(db, profile, actor, payload: MiddeskRunRequest) -> MiddeskRunRea
             select(MiddeskSandboxRun).where(
                 MiddeskSandboxRun.profile_id == profile.id,
                 or_(
-                    MiddeskSandboxRun.status.in_(("submitting", "pending")),
+                    MiddeskSandboxRun.status.in_(ACTIVE_RUN_STATUSES),
                     MiddeskSandboxRun.submission_uncertain.is_(True),
                 ),
             )

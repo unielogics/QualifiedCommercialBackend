@@ -7,7 +7,7 @@ import re
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -55,6 +55,28 @@ async def refresh_middesk(profile_id: UUID, run_id: UUID, user: CurrentUser, db:
         raise HTTPException(404, "Middesk sandbox is unavailable for this file.")
     await profiles.load_profile(db, profile_id, user)
     return await service.refresh(db, profile_id, run_id)
+
+
+@router.get(
+    "/{profile_id}/middesk/runs/{run_id}/report.pdf",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+async def get_middesk_report(profile_id: UUID, run_id: UUID, user: CurrentUser, db: DB):
+    require_staff(user)
+    if profile_id not in allowed_profile_ids():
+        raise HTTPException(404, "Middesk sandbox is unavailable for this file.")
+    await profiles.load_profile(db, profile_id, user)
+    pdf = await service.read_report(db, profile_id, run_id)
+    return Response(
+        pdf,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": f'attachment; filename="middesk-sandbox-{run_id}.pdf"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @webhook_router.post("/sandbox")
