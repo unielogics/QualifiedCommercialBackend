@@ -134,7 +134,11 @@ def _geoapify_street(properties: dict[str, Any]) -> tuple[str, bool, bool]:
 
 
 def _address_from_geoapify_properties(properties: dict[str, Any], typed: str | None = None) -> AddressParts:
-    street = (properties.get("address_line1") or "").strip()
+    house_number = str(properties.get("housenumber") or "").strip()
+    street_name = str(properties.get("street") or "").strip()
+    # A POI's address_line1 can be its business name. Its structured building
+    # address belongs in the form's street field; formatted keeps the POI label.
+    street = f"{house_number} {street_name}" if house_number and street_name else str(properties.get("address_line1") or "").strip()
     if not street:
         street = " ".join(
             str(value).strip()
