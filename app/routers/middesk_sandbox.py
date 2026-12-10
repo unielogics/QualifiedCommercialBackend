@@ -14,8 +14,16 @@ from app.config import get_settings
 from app.db import get_db
 from app.deps import CurrentUser
 from app.enums import Role
-from app.schemas.middesk_sandbox import MiddeskRead, MiddeskRunRead, MiddeskRunRequest
+from app.schemas.middesk_sandbox import (
+    MiddeskMonitoringRead,
+    MiddeskMonitoringTarget,
+    MiddeskMonitoringUpdate,
+    MiddeskRead,
+    MiddeskRunRead,
+    MiddeskRunRequest,
+)
 from app.services import application_profiles as profiles
+from app.services import middesk_monitoring
 from app.services import middesk_sandbox as service
 from app.services.middesk_sandbox_client import allowed_profile_ids, configuration_error
 
@@ -37,6 +45,26 @@ async def get_middesk(profile_id: UUID, user: CurrentUser, db: DB):
         return MiddeskRead(enabled=False, block_reason="pilot_file_required")
     await profiles.load_profile(db, profile_id, user)
     return await service.read(db, profile_id)
+
+
+@router.patch("/{profile_id}/middesk/monitoring", response_model=MiddeskMonitoringRead)
+async def update_monitoring(profile_id: UUID, payload: MiddeskMonitoringUpdate, user: CurrentUser, db: DB):
+    require_staff(user)
+    if profile_id not in allowed_profile_ids():
+        raise HTTPException(404, "Middesk sandbox is unavailable for this file.")
+    await profiles.load_profile(db, profile_id, user)
+    return await middesk_monitoring.set_monitoring(
+        db, profile_id, payload.run_id, enabled=payload.enabled,
+    )
+
+
+@router.post("/{profile_id}/middesk/monitoring/check", response_model=MiddeskMonitoringRead)
+async def check_monitoring(profile_id: UUID, payload: MiddeskMonitoringTarget, user: CurrentUser, db: DB):
+    require_staff(user)
+    if profile_id not in allowed_profile_ids():
+        raise HTTPException(404, "Middesk sandbox is unavailable for this file.")
+    await profiles.load_profile(db, profile_id, user)
+    return await middesk_monitoring.check_now(db, profile_id, payload.run_id)
 
 
 @router.post("/{profile_id}/middesk/runs", response_model=MiddeskRunRead)

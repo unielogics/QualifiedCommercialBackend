@@ -20,6 +20,7 @@ from app.schemas.middesk_sandbox import (
     MiddeskRunRequest,
     sandbox_review_options,
 )
+from app.services.middesk_monitoring_snapshot import snapshot_for
 from app.services.middesk_sandbox_client import (
     MiddeskError,
     MiddeskReportUnavailable,
@@ -84,7 +85,10 @@ async def read(db, profile_id: UUID) -> MiddeskRead:
             )
         ).all()
     )
+    from app.services.middesk_monitoring import read_monitoring
+
     issue = configuration_issue()
+    monitoring = await read_monitoring(db, profile_id) if rows else None
     return MiddeskRead(
         visible=True,
         enabled=issue is None,
@@ -92,6 +96,7 @@ async def read(db, profile_id: UUID) -> MiddeskRead:
         block_reason=issue[0] if issue else None,
         review_options=sandbox_review_options() if issue is None else None,
         runs=[read_run(run) for run in rows],
+        monitoring=monitoring,
     )
 
 
@@ -217,7 +222,7 @@ def findings_for(data: dict, include_ein: bool) -> list[dict]:
     return findings[:20]
 
 
-def apply_snapshot(run: MiddeskSandboxRun, data: dict) -> None:
+def validate_association(run: MiddeskSandboxRun, data: dict) -> None:
     unique_external_id = data.get("unique_external_id")
     if data.get("external_id") != run.external_id or (
         unique_external_id is not None and unique_external_id != run.external_id
@@ -226,10 +231,10 @@ def apply_snapshot(run: MiddeskSandboxRun, data: dict) -> None:
     business_id = data.get("id")
     if run.provider_business_id and business_id != run.provider_business_id:
         raise MiddeskError("The sandbox business reference does not match this run.")
-    updated = provider_time(data.get("updated_at"))
-    if run.provider_updated_at and (updated is None or updated < aware(run.provider_updated_at)):
-        return
-    findings = findings_for(data, run.include_ein)
+
+
+
+def snapshot_status(data: dict, findings: list[dict]) -> str:
     terminal = data.get("status") in {"in_review", "approved", "rejected"}
     orders = data.get("orders") if isinstance(data.get("orders"), list) else []
     if any(
@@ -237,13 +242,20 @@ def apply_snapshot(run: MiddeskSandboxRun, data: dict) -> None:
         for order in orders
     ):
         terminal = False
-    state = (
-        "pending"
-        if not terminal
-        else "completed"
-        if data.get("status") != "rejected" and all(f["status"] == "passed" for f in findings)
-        else "needs_review"
-    )
+    if not terminal:
+        return "pending"
+    if data.get("status") != "rejected" and all(f["status"] == "passed" for f in findings):
+        return "completed"
+    return "needs_review"
+
+
+def apply_snapshot(run: MiddeskSandboxRun, data: dict) -> None:
+    validate_association(run, data)
+    updated = provider_time(data.get("updated_at"))
+    if run.provider_updated_at and (updated is None or updated < aware(run.provider_updated_at)):
+        return
+    findings = findings_for(data, run.include_ein)
+    state = snapshot_status(data, findings)
     # An open snapshot at the same or an unknown revision cannot undo a report.
     stale = updated is None or (
         run.provider_updated_at and updated <= aware(run.provider_updated_at)
@@ -255,9 +267,11 @@ def apply_snapshot(run: MiddeskSandboxRun, data: dict) -> None:
         and run.refreshed_at
     ):
         return
-    run.provider_business_id = business_id
+    run.provider_business_id = data["id"]
     run.submission_uncertain = False
     run.findings = findings
+    if state in REPORT_RUN_STATUSES and getattr(run, "monitoring_baseline", None) is None:
+        run.monitoring_baseline = snapshot_for(findings, data)
     run.status = state
     run.error = None
     run.provider_updated_at = updated or run.provider_updated_at

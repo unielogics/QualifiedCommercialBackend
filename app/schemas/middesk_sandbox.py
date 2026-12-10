@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 MiddeskBlockReason = Literal[
     "pilot_file_required", "sandbox_disabled", "test_key_required", "webhook_signing_required"
 ]
-BUSINESS_NAMES = ("Corporation", "LLC", "Partnership")
+BUSINESS_NAMES = ("Corporation", "LLC", "Partnership", "Monitoring Registration.Updated")
 ADDRESS_FIELDS = ("address_line1", "city", "state", "postal_code")
 ADDRESSES = tuple(
     (street, "New York", "NY", "10013")
@@ -123,6 +123,49 @@ class MiddeskRunRead(BaseModel):
     error: str | None = None
 
 
+class MiddeskMonitoringTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_id: UUID
+
+
+class MiddeskMonitoringUpdate(MiddeskMonitoringTarget):
+    enabled: bool = Field(strict=True)
+
+
+class MiddeskMonitoringValue(BaseModel):
+    status: Literal["passed", "needs_review", "failed", "pending", "observed"]
+    detail: str | None = None
+
+
+class MiddeskMonitoringChange(BaseModel):
+    key: str
+    label: str
+    before: MiddeskMonitoringValue | None
+    after: MiddeskMonitoringValue | None
+
+
+class MiddeskMonitoringCheck(BaseModel):
+    id: UUID
+    checked_at: datetime
+    trigger: Literal["manual", "scheduled"]
+    status: Literal["baseline", "changed", "unchanged", "failed"]
+    changes: list[MiddeskMonitoringChange]
+    error: str | None
+
+
+class MiddeskMonitoringRead(BaseModel):
+    configured: bool = False
+    enabled: bool = False
+    run_id: UUID
+    last_run_at: datetime
+    last_checked_at: datetime | None = None
+    last_successful_check_at: datetime | None = None
+    next_check_at: datetime | None = None
+    check_in_progress: bool = False
+    can_check: bool = True
+    checks: list[MiddeskMonitoringCheck] = Field(default_factory=list)
+
+
 class MiddeskRead(BaseModel):
     enabled: bool
     visible: bool = False
@@ -130,3 +173,4 @@ class MiddeskRead(BaseModel):
     block_reason: MiddeskBlockReason | None = None
     review_options: MiddeskReviewOptions | None = None
     runs: list[MiddeskRunRead] = Field(default_factory=list)
+    monitoring: MiddeskMonitoringRead | None = None

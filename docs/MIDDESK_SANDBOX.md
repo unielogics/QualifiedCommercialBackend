@@ -4,6 +4,14 @@ Open a synthetic file in the QC dashboard and select **Underwriting → Extended
 
 The integration uses Middesk's sandbox base URL and test credentials. The server accepts only approved synthetic names, complete addresses, and EINs from the review. Edits apply to that search. QC files act as the place to display the results. Sandbox results are informational and do not change file status, terms, loan outcomes, or existing program criteria.
 
+## Monthly sandbox monitoring
+
+After a result finishes, open its monthly monitoring controls in **Underwriting → Extended Research**. Enable monitoring for the selected report to schedule a check each calendar month on the enrollment day and time in UTC. Short months use their final day. Use **Check now** to compare the existing Middesk business immediately, or pause the schedule from the same controls. The dashboard keeps the latest research run, last monitoring check, next scheduled check, and prior changes visible. The linked loan in **Loans → Servicing** uses the same application profile and displays the same schedule and history.
+
+Each check retrieves the existing sandbox business and records differences against its prior snapshot. Monthly checks can surface updates already recorded by Middesk. A fresh external registry search requires a new Verify order or provider Monitoring. See [Middesk's business timeline documentation](https://docs.middesk.com/monitor-activity/timeline).
+
+To exercise change detection with approved synthetic data, select **Monitoring Registration.Updated** as the business name in Review search. Middesk simulates a registration update after roughly a minute. Establish a monitoring baseline before the simulated update, then run another check to verify the change appears. See [Middesk's sandbox monitoring scenarios](https://docs.middesk.com/environments).
+
 ## Key entry
 
 Use the test key from **Middesk → Settings → Developer → Credentials**, with the `mk_test` prefix. Run this from the isolated backend checkout using its Python environment:
@@ -50,7 +58,7 @@ $env:CORS_ORIGINS='http://127.0.0.1:3184'
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8184 --lifespan off
 ```
 
-In a separate backend terminal, start the sandbox event worker. It processes the Middesk inbox and refreshes reports without starting QC's other scheduled work.
+In a separate backend terminal, start the sandbox event worker. It processes the Middesk inbox and runs due sandbox monitoring checks without starting QC's other scheduled work.
 
 ```powershell
 python -m scripts.middesk_sandbox_webhook worker

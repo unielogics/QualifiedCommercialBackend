@@ -4,12 +4,13 @@ import hashlib
 import hmac
 import json
 import os
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -22,8 +23,10 @@ from app.models.middesk_sandbox import MiddeskSandboxEvent, MiddeskSandboxRun
 from app.models.user import User
 from app.routers import middesk_sandbox as routes
 from app.schemas.middesk_sandbox import MiddeskReviewedSearch, sandbox_review_options
+from app.services import middesk_monitoring as monitoring
 from app.services import middesk_sandbox as research
 from app.services import middesk_sandbox_client as provider
+from app.services.middesk_monitoring_snapshot import compare, snapshot_for
 from scripts import middesk_sandbox_webhook as installer
 
 KEY = "mk_test_fixture_only"
@@ -82,6 +85,7 @@ async def test_ordinary_profiles_cannot_show_start_or_refresh_sandbox(config):
             "block_reason": "pilot_file_required",
             "review_options": None,
             "runs": [],
+            "monitoring": None,
         }
         assert (
             await client.post(
@@ -576,6 +580,242 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
                             .where(MiddeskSandboxRun.provider_business_id == business_id)
                         )
                     ) == 1
+                await db.close()
+            await rollback.rollback()
+    finally:
+        await engine.dispose()
+
+
+def test_monitoring_uses_a_calendar_month_and_recovers_month_end():
+    anchor = datetime(2041, 1, 31, 17, 40, tzinfo=UTC)
+    feb = datetime(2041, 2, 28, 17, 40, tzinfo=UTC)
+    mar = datetime(2041, 3, 31, 17, 40, tzinfo=UTC)
+    assert monitoring.next_monthly_check(anchor, anchor) == feb
+    assert monitoring.next_monthly_check(anchor, feb) == mar
+    assert monitoring.next_monthly_check(anchor, datetime(2041, 5, 4, tzinfo=UTC)) == datetime(
+        2041, 5, 31, 17, 40, tzinfo=UTC
+    )
+
+
+def test_monitoring_comparison_detects_canonical_registration_changes_and_redacts_tax_data():
+    findings = [
+        {"key": "a", "label": "Example", "status": "passed", "detail": "Report contains 12-3456789."},
+        {"key": "b", "label": "Registration", "status": "needs_review", "detail": "Check"},
+    ]
+    archived = {
+        "name": "Monitoring Registration.Updated",
+        "registrations": [
+            {"state": "NY", "status": "active", "sub_status": "GOOD_STANDING", "officers": ["private"]},
+            {"state": "DE", "status": "active"},
+        ],
+    }
+    before = snapshot_for(findings, archived)
+    assert "12-3456789" not in str(before)
+    assert "private" not in str(before)
+    reordered = {"registrations": list(reversed(archived["registrations"])), "name": archived["name"]}
+    assert compare(before, snapshot_for(list(reversed(findings)), reordered)) == (before, [])
+    assert compare(before, snapshot_for(findings, {})) == (before, [])
+    after = snapshot_for(findings, {
+        **archived,
+        "registrations": [{"state": "NY", "status": "inactive"}, archived["registrations"][1]],
+    })
+    stored, changes = compare(before, after)
+    assert stored == after
+    [change] = changes
+    assert change["key"] == "fact:registrations"
+    assert "NY · active" in change["before"]["detail"]
+    assert "NY · inactive" in change["after"]["detail"]
+    assert change["after"]["status"] == "observed"
+    assert "Monitoring Registration.Updated" in sandbox_review_options().business_names
+
+
+async def test_monitoring_routes_reject_unscoped_files_and_unexpected_inputs(config, monkeypatch):
+    app = app_with_routes()
+    role = Role.SUPER_ADMIN
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=role)
+    app.dependency_overrides[get_db] = lambda: None
+    scopes = []
+
+    async def inaccessible_profile(_db, profile_id, _user):
+        scopes.append(profile_id)
+        raise HTTPException(404, "File is not visible")
+
+    async def never(*_args, **_kwargs):
+        pytest.fail("An unauthorized request attempted to configure or execute monitoring.")
+
+    monkeypatch.setattr(routes.profiles, "load_profile", inaccessible_profile)
+    monkeypatch.setattr(monitoring, "check_now", never)
+    monkeypatch.setattr(monitoring, "set_monitoring", never)
+    path = f"/api/v1/application-profiles/{installer.FIXTURE_PROFILE_ID}/middesk/monitoring"
+    unrelated = f"/api/v1/application-profiles/{uuid4()}/middesk/monitoring"
+    target = {"run_id": str(uuid4())}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.patch(unrelated, json={**target, "enabled": True})).status_code == 404
+        assert (await client.post(unrelated + "/check", json=target)).status_code == 404
+        assert scopes == []
+        assert (await client.patch(path, json={**target, "enabled": "true"})).status_code == 422
+        assert (await client.post(path + "/check", json={**target, "business_id": "other"})).status_code == 422
+        assert scopes == []
+        assert (await client.patch(path, json={**target, "enabled": True})).status_code == 404
+        assert (await client.post(path + "/check", json=target)).status_code == 404
+        assert scopes == [installer.FIXTURE_PROFILE_ID, installer.FIXTURE_PROFILE_ID]
+        role = Role.BROKER
+        assert (await client.post(path + "/check", json=target)).status_code == 403
+        assert len(scopes) == 2
+
+
+@pytest.mark.skipif(
+    os.environ.get("QC_MIDDESK_LOCAL_PG_TEST") != "1",
+    reason="requires the seeded local sandbox database",
+)
+async def test_monthly_monitoring_get_only_persists_history_and_pause(config, monkeypatch):
+    from app import db as app_db
+
+    engine = create_async_engine(DATABASE)
+    profile_id = installer.FIXTURE_PROFILE_ID
+    operator_id = uuid5(NAMESPACE_URL, "qc-middesk-sandbox/operator")
+    initial = datetime(2041, 1, 31, 17, 40, tzinfo=UTC)
+    feb = datetime(2041, 2, 28, 17, 40, tzinfo=UTC)
+    march = datetime(2041, 3, 31, 17, 40, tzinfo=UTC)
+    clock = initial
+    run_id = uuid4()
+    business_id = str(uuid4())
+    registration_status = "active"
+    external_id = f"qc-sandbox-{run_id}"
+    calls = []
+    invalid_external = False
+    status = "in_review"
+    provider_revision = initial
+
+    def sandbox_snapshot():
+        return {
+            "id": business_id, "object": "business",
+            "status": status, "external_id": external_id if not invalid_external else "unrelated",
+            "name": "Monitoring Registration.Updated", "updated_at": provider_revision.isoformat(),
+            "registrations": [{"state": "NY", "status": registration_status}],
+            "review": {
+                "tasks": [
+                    {"category": "name", "key": "name", "status": "success"},
+                    {"category": "address", "key": "address", "status": "success"},
+                    {"category": "sos", "key": "sos", "status": "success"},
+                ],
+            },
+        }
+
+    def reply(request):
+        assert request.url.host == "api-sandbox.middesk.com"
+        assert request.method == "GET"
+        assert request.url.path == f"/v1/businesses/{business_id}"
+        calls.append(request.method)
+        return httpx.Response(200, json=sandbox_snapshot())
+
+    monkeypatch.setattr(monitoring, "now", lambda: clock)
+    monkeypatch.setattr(
+        monitoring,
+        "MiddeskSandboxClient",
+        lambda: provider.MiddeskSandboxClient(transport=httpx.MockTransport(reply)),
+    )
+    try:
+        async with engine.connect() as connection, connection.begin() as rollback:
+            session = async_sessionmaker(
+                bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+            )
+            monkeypatch.setattr(app_db, "SessionLocal", session)
+            async with session() as db:
+                operator = await db.get(User, operator_id)
+                assert operator is not None, "Run the local sandbox seed first"
+                run = MiddeskSandboxRun(
+                    id=run_id, profile_id=profile_id, fixture="corporation",
+                    requested_by_user_id=operator.id, request_id=uuid4(),
+                    external_id=external_id, status="pending", include_ein=False,
+                    created_at=initial, updated_at=initial,
+                )
+                research.apply_snapshot(run, sandbox_snapshot())
+                db.add(run)
+                await db.commit()
+                assert run.monitoring_baseline is not None
+                original_findings = run.findings.copy()
+
+                app = app_with_routes()
+                app.dependency_overrides[get_current_user] = lambda: operator
+                app.dependency_overrides[get_db] = lambda: db
+                path = f"/api/v1/application-profiles/{profile_id}/middesk"
+                target = {"run_id": str(run.id)}
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    idle = (await client.get(path)).json()["monitoring"]
+                    assert idle["enabled"] is False and idle["configured"] is False
+                    assert idle["last_checked_at"] is None and idle["last_run_at"]
+                    assert calls == []
+                    bogus = await client.patch(path + "/monitoring", json={"run_id": str(uuid4()), "enabled": True})
+                    assert bogus.status_code == 409
+                    await db.commit()
+                    enabled = await client.patch(path + "/monitoring", json={**target, "enabled": True})
+                    assert enabled.status_code == 200, enabled.text
+                    enabled_view = enabled.json()
+                    assert enabled_view["next_check_at"] == "2041-02-28T17:40:00Z"
+                    assert enabled_view["checks"][0]["status"] == "baseline"
+                    assert calls == []
+
+                    clock += timedelta(minutes=1)
+                    lease = await monitoring._claim(db, profile_id, trigger="manual", run_id=run_id)
+                    active = (await client.get(path)).json()["monitoring"]
+                    assert active["check_in_progress"] is True
+                    assert (await client.post(path + "/monitoring/check", json=target)).status_code == 409
+                    assert calls == []
+                    await monitoring._check_claim(db, lease)
+                    assert calls == ["GET"]
+                    after_manual = (await client.get(path)).json()["monitoring"]
+                    assert after_manual["checks"][0]["status"] == "unchanged"
+                    assert after_manual["last_checked_at"] is not None
+                    assert after_manual["last_checked_at"] == after_manual["last_successful_check_at"]
+                    await db.commit()
+
+                    clock = provider_revision = feb
+                    registration_status = "inactive"
+                    await monitoring.drain_due()
+                    await monitoring.drain_due()
+                    assert calls == ["GET", "GET"]
+                    checked = (await client.get(path)).json()["monitoring"]
+                    assert checked["next_check_at"] == "2041-03-31T17:40:00Z"
+                    assert checked["last_run_at"] == idle["last_run_at"]
+                    changed = next(item for item in checked["checks"] if item["status"] == "changed")
+                    assert changed["trigger"] == "scheduled"
+                    assert [change["key"] for change in changed["changes"]] == ["fact:registrations"]
+                    assert checked["last_checked_at"] == checked["last_successful_check_at"]
+
+                    paused = await client.patch(path + "/monitoring", json={**target, "enabled": False})
+                    assert paused.status_code == 200
+                    assert paused.json()["configured"] is True and paused.json()["next_check_at"] is None
+                    await db.commit()
+                    clock = march
+                    await monitoring.drain_due()
+                    assert calls == ["GET", "GET"]
+                    invalid_external = True
+                    failed = (await client.post(path + "/monitoring/check", json=target)).json()
+                    assert failed["checks"][0]["status"] == "failed"
+                    assert failed["checks"][0]["changes"] == []
+                    assert failed["last_successful_check_at"] == checked["last_successful_check_at"]
+                    assert failed["last_checked_at"] > failed["last_successful_check_at"]
+
+                    invalid_external = False
+                    clock += timedelta(seconds=1)
+                    provider_revision = initial
+                    stale = (await client.post(path + "/monitoring/check", json=target)).json()
+                    assert stale["checks"][0]["status"] == "failed"
+                    assert "older or undated" in stale["checks"][0]["error"]
+                    assert stale["last_successful_check_at"] == checked["last_successful_check_at"]
+                    provider_revision = march
+                    clock += timedelta(seconds=1)
+                    status = "pending"
+                    pending = (await client.post(path + "/monitoring/check", json=target)).json()
+                    assert all(item["status"] == "failed" for item in pending["checks"][:3])
+
+                    stored = await db.get(MiddeskSandboxRun, run_id)
+                    await db.refresh(stored)
+                    assert stored.findings == original_findings
+                    assert stored.provider_updated_at == initial
                 await db.close()
             await rollback.rollback()
     finally:
