@@ -49,6 +49,7 @@ from app.models.loan import Loan
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.models.working_capital_review import WorkingCapitalReview
+from app.program_display import program_display_name
 from app.schemas.application_profile import (
     ApplicationEvidenceOptionRead,
     ApplicationEvidenceSummary,
@@ -4273,7 +4274,7 @@ async def get_program_readiness(
             ProgramReadinessItem(
                 selection_id=selection.id,
                 program_key=selection.program_key,
-                program_name=selection.program_name,
+                program_name=program_display_name(selection.program_key, selection.program_name),
                 complete=bool(required_keys) and not blocking and not qualification_blocking,
                 completion_percent=percent,
                 required_count=len(required_keys),
@@ -4452,7 +4453,7 @@ async def get_program_readiness(
             ApplicationProgramSelectionRead(
                 id=item.id,
                 program_key=item.program_key,
-                program_name=item.program_name,
+                program_name=program_display_name(item.program_key, item.program_name),
                 playbook_id=item.playbook_id,
                 playbook_version=item.playbook_version,
                 source=item.source,

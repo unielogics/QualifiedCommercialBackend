@@ -39,6 +39,7 @@ from app.models.funding_program import (
 )
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
+from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
 from app.routers.quidity_reviews import naics_codes
 from app.schemas.quidity_review import ReviewRequest
 from app.schemas.quidity_submission import Purpose, QuidityCapture, SafeValidationRoute
@@ -59,7 +60,7 @@ LoanProgram = Literal[
     "small_business_secured_mca_refinancing",
     "small_business_jumbo_term",
 ]
-QUIDITY_PROGRAM = "small_business_fast_working_capital"
+QUIDITY_PROGRAM = ULTRAFLEX_PROGRAM_KEY
 
 
 class LoanReviewRequest(ReviewRequest):
@@ -88,7 +89,7 @@ class LoanReviewRequest(ReviewRequest):
         ):
             if self.quidity_application is None or self.quidity_consent is not True:
                 raise ValueError(
-                    "Complete the Quidity application and authorize its submission for the Fast Working Capital Loan."
+                    f"Complete the {ULTRAFLEX_PROGRAM_NAME} application and authorize submission to Quidity."
                 )
             if any(owner.ssn_ref for owner in self.quidity_application.owners):
                 raise ValueError(
@@ -113,10 +114,12 @@ class LoanReviewRequest(ReviewRequest):
                 if self.quidity_application.loan.purpose not in self.use_of_funds:
                     raise ValueError("Choose a primary use of funds from your selections.")
         elif self.use_of_funds is not None:
-            raise ValueError("Use of funds selections require a Fast Working Capital Loan application.")
+            raise ValueError(
+                f"Use of funds selections require an {ULTRAFLEX_PROGRAM_NAME} application."
+            )
         elif self.quidity_application is not None or self.quidity_consent is not None:
             raise ValueError(
-                "Automatic Quidity submission is available only for the Fast Working Capital Loan."
+                f"Automatic submission to Quidity is available only for the {ULTRAFLEX_PROGRAM_NAME}."
             )
         return self
 
@@ -576,7 +579,9 @@ async def read_request(
     return {
         "intake_id": intake.id,
         "profile_id": profile_id,
-        "requested_funding_program": state.get("requested_funding_program", {}),
-        "requested_funding_programs": funding_requests.requested_programs(intake),
+        "requested_funding_program": funding_requests.requested_program_for_display(
+            state.get("requested_funding_program") or {}
+        ),
+        "requested_funding_programs": funding_requests.requested_programs_for_display(intake),
         "small_business_loan_facts": state.get("small_business_loan_facts", {}),
     }

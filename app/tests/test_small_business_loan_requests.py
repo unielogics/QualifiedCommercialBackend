@@ -241,7 +241,7 @@ def test_intake_contract_rejects_unknown_programs_and_invalid_classifications():
 def test_use_of_funds_requires_a_quidity_application_and_valid_choices(monkeypatch):
     monkeypatch.setattr(loans, "get_settings", lambda: SimpleNamespace(quidity_public_enabled=False))
     for program_key in ("small_business_fast_working_capital", "small_business_ez_term"):
-        with pytest.raises(ValidationError, match="require a Fast Working Capital Loan application"):
+        with pytest.raises(ValidationError, match="require an UltraFlex Term Loan application"):
             form(program_key=program_key, use_of_funds=["purchase_inventory"])
 
     capture = fast_capital_capture()
@@ -352,14 +352,15 @@ async def test_multiple_programs_share_one_file_with_independent_versions_and_ra
             "within_published_range",
         ]
         assert intake.intake_state["requested_funding_program"] == snapshots[0]
-        assert set(item["name"] for item in snapshots).issubset(_program_tags_for_intake(intake))
+        assert snapshots[0]["name"] == "Fast Working Capital Loan"
+        assert {"UltraFlex Term Loan", "Jumbo Term Loan", "EZ Term Loan"}.issubset(_program_tags_for_intake(intake))
         lead = dealer_ai_intake._lead_row(
             await dealer_ai_intake._load_admin_dealer_lead(db, intake.id)
         )
-        assert lead.requested_program_names == [item["name"] for item in snapshots]
+        assert lead.requested_program_names == ["UltraFlex Term Loan", "Jumbo Term Loan", "EZ Term Loan"]
         assert (
             lead.requested_program_keys == keys
-            and lead.requested_program_name == snapshots[0]["name"]
+            and lead.requested_program_name == "UltraFlex Term Loan"
         )
         assert (await db.scalar(select(Activity))).payload["program_keys"] == keys
         assert (await db.scalar(select(Bucket))).ai_context["requested_program_keys"] == keys
