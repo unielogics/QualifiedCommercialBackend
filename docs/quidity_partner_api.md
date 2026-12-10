@@ -27,6 +27,16 @@ Run `alembic upgrade head` to add `0316_quidity_submissions` after `0315_middesk
 
 Coordinated release order: deploy migration/backend with the public flag false; configure sandbox credentials and file encryption; deploy the updated public form and enable the public flag together; verify the dual receipt in sandbox; switch to production only with production credentials and an explicitly chosen production rollout. Deploying the old short form against a true flag will reject it because the required owner/application data are absent. The guarded manual action is independent of the public rollout flag and checks provider/encryption configuration.
 
+## Business details from EIN
+
+The Fast Working Capital Loan form can use [Middesk Smart Populate](https://docs.middesk.com/accelerate-onboarding/smart-populate) for an applicant-initiated lookup. The applicant confirms or edits the business details before application submission. The server sends the EIN alone and returns only supported business fields. A formation date is informational and the applicant supplies their actual business start date. Manual entry is available if the lookup is unavailable or returns no match.
+
+Confirm Smart Populate access, pricing and expected request volume with Middesk before activating. Add `MIDDESK_PREFILL_API_KEY` to the backend's `qcbackend/prod` secret using the production key with Smart Populate access. Set `MIDDESK_PREFILL_ENABLED=true` in the same secret and deploy or restart the backend through the normal release process. The public form checks backend availability before showing the lookup. It uses the existing public Quidity form flag and requires no new frontend environment variable.
+
+The public lookup has per-client and shared rate limits. Set `MIDDESK_PREFILL_DAILY_LIMIT` to match the approved lookup volume. It defaults to 250 attempts in a rolling day per backend process and resets on restart.
+
+The lookup sends no contact or owner details, records no application, and places no Verify order. The existing consent and Quidity submission flow applies only when the applicant submits the reviewed form.
+
 ## Underwriting action
 
 `GET /api/v1/application-profiles/{profile_id}/quidity` requires a super admin or underwriter plus the existing file-access guard. It returns configuration, delivery summary, current draft, capture/vendor missing-field paths, per-field provenance and conflicts. Current canonical amount, owner shares and business edits precede older encrypted captures. It reuses the existing guarded business-EIN read convention, so a trusted EIN is populated rather than requested twice. A conflicting or explicitly cleared current EIN is not replaced by an old snapshot.

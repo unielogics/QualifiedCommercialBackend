@@ -6,8 +6,12 @@ import hashlib
 import json
 import logging
 import secrets
+from collections import deque
 from datetime import UTC, datetime
 from decimal import Decimal
+from ipaddress import IPv6Address, ip_address, ip_network
+from math import ceil
+from time import monotonic
 from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
@@ -16,6 +20,7 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.requests import ClientDisconnect
 
 from app import request_context
 from app.config import get_settings
@@ -41,8 +46,10 @@ from app.services import (
     application_profiles,
     funding_programs,
     funding_requests,
+    middesk_prefill,
     quidity_submissions,
 )
+from app.services.business_ein import normalize_ein
 from app.services.intake_source import safe_source_url
 from app.services.merchant_activities import PUBLIC_ACTIVITIES
 
@@ -249,6 +256,92 @@ def _industry(payload: LoanReviewRequest) -> tuple[str | None, str | None]:
             422, "Choose a classification matching the selected activity, or choose Other."
         )
     return activity.sic, activity.label
+
+
+_PREFILL_PATH = "/fast-working-capital-loan/business-prefill"
+_PREFILL_NO_STORE = {"Cache-Control": "no-store"}
+_PREFILL_MINUTE_SECONDS = 60
+_PREFILL_DAY_SECONDS = 86400
+_PREFILL_MAX_PER_MINUTE = 30
+_PREFILL_MAX_PER_SOURCE = 6
+_PREFILL_MAX_BODY = 512
+# The API runs one Uvicorn worker. Accepted attempts bound both rolling queues.
+_PREFILL_MINUTE: deque[tuple[float, str]] = deque()
+_PREFILL_DAY: deque[float] = deque()
+
+
+def _prefill_source(ip: str | None) -> str:
+    try:
+        address = ip_address(ip)
+    except ValueError:
+        return "unknown"
+    if not isinstance(address, IPv6Address):
+        return str(address)
+    if address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(ip_network((address, 64), strict=False))
+
+
+def _allow_prefill(ip: str | None, daily_limit: int) -> None:
+    now = monotonic()
+    while _PREFILL_MINUTE and now - _PREFILL_MINUTE[0][0] >= _PREFILL_MINUTE_SECONDS:
+        _PREFILL_MINUTE.popleft()
+    while _PREFILL_DAY and now - _PREFILL_DAY[0] >= _PREFILL_DAY_SECONDS:
+        _PREFILL_DAY.popleft()
+
+    source = _prefill_source(ip)
+    retry_after = None
+    if len(_PREFILL_DAY) >= daily_limit:
+        retry_after = max(1, ceil(_PREFILL_DAY[0] + _PREFILL_DAY_SECONDS - now))
+    elif len(_PREFILL_MINUTE) >= _PREFILL_MAX_PER_MINUTE or sum(
+        previous == source for _, previous in _PREFILL_MINUTE
+    ) >= _PREFILL_MAX_PER_SOURCE:
+        retry_after = _PREFILL_MINUTE_SECONDS
+    if retry_after is not None:
+        raise HTTPException(
+            429, "Business lookup is temporarily unavailable. Enter the details manually.",
+            headers={**_PREFILL_NO_STORE, "Retry-After": str(retry_after)},
+        )
+    _PREFILL_MINUTE.append((now, source))
+    _PREFILL_DAY.append(now)
+
+
+async def _read_prefill_ein(request: Request) -> str:
+    content_type = request.headers.get("content-type", "").partition(";")[0].strip().casefold()
+    if content_type != "application/json":
+        raise HTTPException(415, "Invalid business lookup request.", headers=_PREFILL_NO_STORE)
+    try:
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > _PREFILL_MAX_BODY:
+                raise HTTPException(413, "Invalid business lookup request.", headers=_PREFILL_NO_STORE)
+            body.extend(chunk)
+        values = json.loads(body)
+        if isinstance(values, dict) and values.keys() == {"ein"}:
+            ein = normalize_ein(values["ein"])
+            if ein:
+                return ein.replace("-", "")
+    except (ValueError, ClientDisconnect, RecursionError):
+        pass
+    raise HTTPException(422, "Use a nine-digit EIN.", headers=_PREFILL_NO_STORE)
+
+
+@router.get(_PREFILL_PATH, response_model=middesk_prefill.PrefillAvailability)
+async def business_prefill_availability(response: Response):
+    response.headers.update(_PREFILL_NO_STORE)
+    return middesk_prefill.PrefillAvailability(enabled=middesk_prefill.configured_key(get_settings()) is not None)
+
+
+@router.post(_PREFILL_PATH, response_model=middesk_prefill.PrefillResult)
+async def business_prefill(request: Request, response: Response):
+    response.headers.update(_PREFILL_NO_STORE)
+    settings = get_settings()
+    key = middesk_prefill.configured_key(settings)
+    if key is None:
+        return middesk_prefill.PrefillResult(status="unavailable")
+    ein = await _read_prefill_ein(request)
+    _allow_prefill(request_context.client_ip(request), settings.middesk_prefill_daily_limit)
+    return await middesk_prefill.lookup(ein, key)
 
 
 @router.post("/reviews", status_code=201, response_model=LoanReviewReceipt)

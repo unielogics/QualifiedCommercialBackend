@@ -1,0 +1,309 @@
+import json
+from datetime import date
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.routers import small_business_loans
+from app.services import middesk_prefill
+
+PATH = "/public/small-business-loans/fast-working-capital-loan/business-prefill"
+KEY = "mk_live_synthetic_test_fixture"
+EIN = "295010382"
+
+
+def settings(**overrides):
+    return Settings(
+        _env_file=None,
+        **{
+            "quidity_public_enabled": True,
+            "middesk_prefill_enabled": True,
+            "middesk_prefill_api_key": KEY,
+            **overrides,
+        },
+    )
+
+
+@pytest.fixture
+def route(monkeypatch):
+    monkeypatch.setattr(small_business_loans, "get_settings", settings)
+    monkeypatch.setattr(small_business_loans, "_PREFILL_MINUTE", type(small_business_loans._PREFILL_MINUTE)())
+    monkeypatch.setattr(small_business_loans, "_PREFILL_DAY", type(small_business_loans._PREFILL_DAY)())
+    lookup = AsyncMock(
+        return_value=middesk_prefill.PrefillResult(
+            status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Synthetic LLC")
+        )
+    )
+    monkeypatch.setattr(middesk_prefill, "lookup", lookup)
+    app = FastAPI()
+    app.include_router(small_business_loans.router)
+    with TestClient(app) as client:
+        yield client, lookup
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"quidity_public_enabled": False},
+        {"middesk_prefill_enabled": False},
+        {"middesk_prefill_api_key": ""},
+        {"middesk_prefill_api_key": "mk_test_synthetic_fixture"},
+    ],
+)
+def test_public_prefill_requires_opt_in_and_separate_production_key(route, monkeypatch, overrides):
+    client, lookup = route
+    monkeypatch.setattr(small_business_loans, "get_settings", lambda: settings(**overrides))
+
+    available = client.get(PATH)
+    assert available.json() == {"enabled": False}
+    assert available.headers["cache-control"] == "no-store"
+
+    result = client.post(PATH, json={"ein": EIN})
+    assert result.json() == {"status": "unavailable", "suggestions": None}
+    assert result.headers["cache-control"] == "no-store"
+    lookup.assert_not_awaited()
+
+
+def test_public_prefill_uses_one_normalized_ein_and_keeps_other_paths_unavailable(route):
+    client, lookup = route
+    assert client.get(PATH).json() == {"enabled": True}
+    lookup.assert_not_awaited()
+
+    application = client.post(PATH, json={"ein": "29-5010382"})
+    assert application.status_code == 200
+    assert application.headers["cache-control"] == "no-store"
+    assert application.json() == {
+        "status": "matched",
+        "suggestions": {
+            "legal_name": "Synthetic LLC",
+            "dba_name": None,
+            "entity_type": None,
+            "address": None,
+            "formation_date": None,
+        },
+    }
+    lookup.assert_awaited_once_with(EIN, KEY)
+    wrong_path = PATH.replace("fast-working-capital-loan", "jumbo-term-loan")
+    assert client.post(wrong_path, json={"ein": EIN}).status_code == 404
+    assert lookup.await_count == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "code"),
+    [
+        (b"", 422),
+        (b'{"ein": "295010382"', 422),
+        (b'{"ein": 295010382}', 422),
+        (b'{"ein":"000-00-0000"}', 422),
+        (b'{"ein":"000000000"}', 422),
+        (b'{"295010382":"sensitive"}', 422),
+        (b'{"ein":"295010382","owner_ssn":"000-12-3456"}', 422),
+        (b"x" * 513, 413),
+    ],
+    ids=["empty", "malformed", "number", "ssn-pattern", "zero", "unexpected-key", "owner-data", "oversized"],
+)
+def test_public_prefill_rejects_invalid_payloads_without_reflecting_them(route, content, code):
+    client, lookup = route
+    result = client.post(PATH, content=content, headers={"Content-Type": "application/json"})
+    assert result.status_code == code
+    assert result.headers["cache-control"] == "no-store"
+    assert EIN not in result.text
+    assert "000-12-3456" not in result.text
+    lookup.assert_not_awaited()
+
+
+def test_public_prefill_requires_json(route):
+    client, lookup = route
+    result = client.post(PATH, content=b'{"ein":"295010382"}', headers={"Content-Type": "text/plain"})
+    assert result.status_code == 415
+    assert result.headers["cache-control"] == "no-store"
+    lookup.assert_not_awaited()
+
+
+def test_public_prefill_limits_trusted_source_and_reopens_after_a_minute(route, monkeypatch):
+    client, lookup = route
+    now = [100.0]
+    monkeypatch.setattr(small_business_loans, "monotonic", lambda: now[0])
+    for index in range(6):
+        response = client.post(
+            PATH,
+            json={"ein": EIN},
+            headers={"X-Forwarded-For": f"198.51.100.{index}, 2001:db8:0:1::{index + 1}"},
+        )
+        assert response.status_code == 200
+    response = client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "2001:db8:0:1::99"})
+    assert response.status_code == 429
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["retry-after"] == "60"
+    assert lookup.await_count == 6
+
+    now[0] += 60
+    response = client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "2001:db8:0:1::99"})
+    assert response.status_code == 200
+    assert lookup.await_count == 7
+
+
+def test_public_prefill_caps_bursts_across_rotating_sources(route, monkeypatch):
+    client, lookup = route
+    monkeypatch.setattr(small_business_loans, "monotonic", lambda: 100.0)
+    for index in range(1, 32):
+        response = client.post(
+            PATH, json={"ein": EIN}, headers={"X-Forwarded-For": f"198.51.100.{index}"}
+        )
+        assert response.status_code == (200 if index <= 30 else 429)
+    assert lookup.await_count == 30
+
+
+def test_public_prefill_global_daily_budget_is_independent_of_source(route, monkeypatch):
+    client, lookup = route
+    now = [100.0]
+    monkeypatch.setattr(small_business_loans, "monotonic", lambda: now[0])
+    monkeypatch.setattr(small_business_loans, "get_settings", lambda: settings(middesk_prefill_daily_limit=2))
+
+    for index in range(2):
+        assert client.post(
+            PATH, json={"ein": EIN}, headers={"X-Forwarded-For": f"198.51.100.{index + 1}"}
+        ).status_code == 200
+    now[0] += 61
+    limited = client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "198.51.100.44"})
+    assert limited.status_code == 429
+    assert limited.headers["retry-after"] == str(86400 - 61)
+    assert lookup.await_count == 2
+
+    now[0] = 86500.0
+    assert client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "198.51.100.44"}).status_code == 200
+    assert lookup.await_count == 3
+
+
+def address(labels, line1="123 Sample St"):
+    return {
+        "labels": labels,
+        "address_line1": line1,
+        "address_line2": "Suite A",
+        "city": "Brooklyn",
+        "state": "ny",
+        "postal_code": "11201",
+    }
+
+
+@pytest.mark.asyncio
+async def test_provider_contract_and_business_only_projection():
+    calls = []
+
+    def respond(request):
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "names": [
+                    {"type": "legal", "name": "  Synthetic LLC  "},
+                    {"type": "dba", "name": "Synthetic Trading"},
+                ],
+                "addresses": [
+                    address(["mailing", "primary"], "20 Mailing Ave"),
+                    address(["registered agent", "headquarters"], "21 Agent Ave"),
+                    address(["operating"]),
+                ],
+                "formation": {"entity_type": "LLC", "formation_date": "2020-03-12"},
+                "tin": {"tin_type": "EIN", "tin": EIN, "last_four": "0382"},
+                "people": [{"name": "Never disclose", "email": "private@example.invalid"}],
+                "annual_revenue": 1000000,
+            },
+        )
+
+    result = await middesk_prefill.lookup(EIN, KEY, transport=httpx.MockTransport(respond))
+    assert len(calls) == 1
+    request = calls[0]
+    assert request.method == "POST"
+    assert str(request.url) == "https://api.middesk.com/v1/prefill/businesses"
+    assert request.headers["Authorization"] == f"Bearer {KEY}"
+    assert json.loads(request.content) == {"tin": EIN}
+    assert result.model_dump() == {
+        "status": "matched",
+        "suggestions": {
+            "legal_name": "Synthetic LLC",
+            "dba_name": "Synthetic Trading",
+            "entity_type": "llc",
+            "address": {
+                "line1": "123 Sample St", "line2": "Suite A", "city": "Brooklyn", "state": "NY", "zip": "11201"
+            },
+            "formation_date": date(2020, 3, 12),
+        },
+    }
+    encoded = result.model_dump_json()
+    for private in (EIN, "private@example.invalid", "People", "Never disclose", "annual_revenue"):
+        assert private not in encoded
+
+
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        [address(["registered-agent", "primary"]), address(["home", "operating"]), address(["mailing"])],
+        [address(["headquarters"]), address(["headquarters"], "Another location")],
+        [{**address(["primary"]), "state": "Other"}],
+        [{**address(["primary"]), "property_type": "RESIDENTIAL"}],
+        [{**address(["primary"]), "is_registered_agent": True}],
+    ],
+)
+def test_unusable_or_ambiguous_addresses_are_omitted(candidates):
+    projection = middesk_prefill._project(
+        {
+            "names": [{"type": "legal", "name": "Synthetic LLC"}],
+            "formation": {"entity_type": "TRUST", "formation_date": "2020-13-55"},
+            "addresses": candidates,
+        },
+        EIN,
+    )
+    assert projection is not None
+    assert projection.address is None
+    assert projection.entity_type is None
+    assert projection.formation_date is None
+
+
+@pytest.mark.parametrize(
+    "tin",
+    [{"tin_type": "SSN"}, {"last_four": "1111"}, {"tin": "29-1000000", "last_four": "0382"}],
+)
+def test_conflicting_tax_identity_does_not_suggest_another_business(tin):
+    payload = {"names": [{"type": "legal", "name": "Synthetic LLC"}], "tin": tin}
+    assert middesk_prefill._project(payload, EIN) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "content", "expected"),
+    [
+        (200, b"null", "no_match"),
+        (200, b'{"names":[]}', "no_match"),
+        (200, b"{bad JSON", "unavailable"),
+        (200, b" " * (middesk_prefill.MAX_RESPONSE_BYTES + 1), "unavailable"),
+        (429, b'{"message":"private provider metadata"}', "unavailable"),
+        (401, b'{"message":"private provider metadata"}', "unavailable"),
+        (503, b'{"message":"private provider metadata"}', "unavailable"),
+    ],
+    ids=["null", "no-legal-name", "malformed", "oversized", "throttled", "unauthorized", "outage"],
+)
+async def test_provider_failure_and_no_match_are_safe_fallbacks(code, content, expected):
+    def respond(_request):
+        return httpx.Response(code, content=content)
+
+    result = await middesk_prefill.lookup(EIN, KEY, transport=httpx.MockTransport(respond))
+    assert result.model_dump() == {"status": expected, "suggestions": None}
+
+
+
+@pytest.mark.asyncio
+async def test_provider_redirect_does_not_forward_ein_or_key():
+    seen = []
+
+    def respond(request):
+        seen.append(request.url)
+        return httpx.Response(307, headers={"Location": "https://example.invalid/prefill"})
+
+    result = await middesk_prefill.lookup(EIN, KEY, transport=httpx.MockTransport(respond))
+    assert result.status == "unavailable"
+    assert seen == [httpx.URL(middesk_prefill.URL)]
