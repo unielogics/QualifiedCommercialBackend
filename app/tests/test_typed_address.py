@@ -58,6 +58,15 @@ NAMED_PLACE = {
     "formatted": "One Sample Center, Sample Street, Tampa, FL 33602, United States of America",
     "place_id": "place-1",
 }
+NUMBERED_PLACE = {
+    **BUILDING,
+    "result_type": "amenity",
+    "name": "Sample Coffee",
+    "address_line1": "Sample Coffee",
+    "address_line2": "12 Sample Street, Tampa, FL 33602, United States of America",
+    "formatted": "Sample Coffee, 12 Sample Street, Tampa, FL 33602, United States of America",
+    "place_id": "coffee-12",
+}
 
 
 # ── reading what was typed ──────────────────────────────────────────────────
@@ -169,6 +178,15 @@ def test_a_named_place_is_never_given_a_house_number() -> None:
     parts = lookup._address_from_geoapify_properties(NAMED_PLACE, "1 Sample Center")
     assert parts.street == "One Sample Center"
     assert parts.full.startswith("One Sample Center")
+
+
+@pytest.mark.parametrize("typed_text", [None, "21 Sample Street", "12 Sample Street Suite 200"])
+def test_a_numbered_poi_uses_its_structured_street_and_preserves_a_typed_unit(typed_text) -> None:
+    parts = lookup._address_from_geoapify_properties(NUMBERED_PLACE, typed_text)
+    assert parts.street == "12 Sample Street"
+    assert parts.line2 == ("Suite 200" if typed_text and "Suite 200" in typed_text else None)
+    assert parts.full.startswith("Sample Coffee")
+    assert (parts.city,parts.state,parts.zip) == ("Tampa","FL","33602")
 
 
 def test_a_number_typed_for_another_street_is_not_moved_onto_this_one() -> None:
@@ -290,6 +308,22 @@ async def test_resolving_the_picked_street_keeps_the_number_from_the_suggestion_
     assert provider == "geoapify"
     assert parts.street == "12 Sample Street"
     assert parts.full == "12 Sample Street, Tampa, FL 33602, United States of America"
+
+
+async def test_resolving_a_numbered_poi_from_details_uses_the_building_address() -> None:
+    details = {"features": [{"properties": {key:value for key,value in NUMBERED_PLACE.items() if key != "result_type"}, "geometry": {"coordinates": [-82.45,27.95]}}]}
+    _client, patches = _provider({lookup.GEOAPIFY_PLACE_DETAILS: details})
+    with patches[0], patches[1]:
+        provider, parts, _place = await lookup.address_resolve(None,place_id="geoapify:coffee-12",address=NUMBERED_PLACE["formatted"],typed="12 Sample Street Suite 200",session_token=None)
+    assert provider == "geoapify" and parts.street == "12 Sample Street" and parts.line2 == "Suite 200"
+    assert (parts.city,parts.state,parts.zip) == ("Tampa","FL","33602")
+
+
+async def test_resolving_a_numbered_poi_from_geocoding_uses_the_building_address() -> None:
+    _client, patches = _provider({lookup.GEOAPIFY_GEOCODE:{"results":[NUMBERED_PLACE]}})
+    with patches[0], patches[1]:
+        _provider_name, parts, _place = await lookup.address_resolve(None,place_id=None,address=NUMBERED_PLACE["formatted"],session_token=None)
+    assert parts.street == "12 Sample Street" and parts.line2 is None
 
 
 async def test_what_the_person_typed_wins_over_the_suggestion_text_when_the_form_sends_it() -> None:
