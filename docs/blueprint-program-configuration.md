@@ -75,6 +75,21 @@ date. Required earnings for a requested gross amount can be shown even when
 current earnings are unknown, provided the debt and required calculation policy
 are known. An amount outside published limits is flagged accordingly.
 
+## Public mobile Playbook activation
+
+Keep the launch switch off while configuring the Amplify site. AWS WAF must apply a
+browser challenge and source-IP rate limits to the site's Playbook proxy POSTs for
+start, resume, code requests, and code confirmation. The web proxy sends a server-only origin secret so the API can verify the
+request came through the challenge. API
+verification still enforces destination, resend, and attempt limits.
+
+Set matching `BLUEPRINT_WAF_PROXY_SECRET` values in the site SSR and backend
+runtime. Set `BLUEPRINT_WAF_SCRIPT_URL` to the Web ACL's AWS `challenge.js` URL
+and register `BLUEPRINT_PLAID_REDIRECT_URI` with Plaid. Verify the WAF rule
+actually challenges a request arriving without verified browser proof before
+turning on `BLUEPRINT_MOBILE_ENABLED`. Settings → Connections shows configuration
+status without exposing the secret.
+
 ## PDF branding
 
 **Settings → Blueprint PDFs** owns `AppSettings.data.blueprint_branding` through

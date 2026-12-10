@@ -40,8 +40,8 @@ class Settings(BaseSettings):
     resource_marketing_url: str = "https://qualifiedcommercial.com"
     blueprint_mobile_enabled: bool = False
     blueprint_plaid_redirect_uri: str = ""
-    blueprint_turnstile_site_key: str = ""
-    blueprint_turnstile_secret_key: str = ""
+    blueprint_waf_proxy_secret: SecretStr = SecretStr("")
+    blueprint_waf_script_url: str = ""
 
     # Clerk (auth)
     clerk_secret_key: str = ""

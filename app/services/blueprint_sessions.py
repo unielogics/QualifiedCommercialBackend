@@ -42,7 +42,6 @@ def token_for(intake, *, nonce=None):
 def _stamp(payload):
     record = payload.model_dump(mode="json")
     # Old clients omitted this field and always requested delivery. Keep their retry stamp valid.
-    record.pop("bot_token", None)
     if record.get("email_delivery_requested") is True:
         record.pop("email_delivery_requested")
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
@@ -120,6 +119,17 @@ async def start(db, payload, request):
     from app.services import onboarding_consent
     from app.services.payment_authorization import primary_super_admin
 
+    mobile_flow = payload.answers.get("public_flow_version") == 3
+    mobile_enabled = blueprint_verification.configuration()["enabled"]
+    if mobile_flow and not mobile_enabled:
+        raise HTTPException(503, "Mobile playbook access is temporarily unavailable.")
+    if mobile_enabled:
+        if not mobile_flow:
+            raise HTTPException(409, {"code": "blueprint_refresh_required", "message": "Refresh for the current playbook."})
+        blueprint_verification.require_waf_origin(request)
+        if payload.answers.get("business_age_band") not in ("2_to_4", "5_plus"):
+            raise HTTPException(422, "The playbook is for businesses operating at least two years.")
+
     identifier = uuid5(NAMESPACE_URL, f"qc:blueprint:{payload.idempotency_key}")
     email = str(payload.contact.email).casefold()
     await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"blueprint:{identifier}"})
@@ -132,18 +142,9 @@ async def start(db, payload, request):
         token = token_for(existing)
         intake, profile, link = await authorize(db, token)
         return state_for(intake, profile, link, token)
-    mobile_flow = payload.answers.get("public_flow_version") == 3
-    mobile_enabled = blueprint_verification.configuration()["enabled"]
-    if mobile_flow and not mobile_enabled:
-        raise HTTPException(503, "Mobile playbook access is temporarily unavailable.")
-    if mobile_enabled:
-        if not mobile_flow:
-            raise HTTPException(409, {"code": "blueprint_refresh_required", "message": "Refresh for the current playbook."})
-        if payload.answers.get("business_age_band") not in ("2_to_4", "5_plus"):
-            raise HTTPException(422, "The playbook is for businesses operating at least two years.")
-        await blueprint_verification.require_bot_check(payload.bot_token, "playbook_start", request, payload.idempotency_key)
-    core._throttle_or_429(_STARTS, request_context.client_ip(request) or "unknown", 10,
-                         "Please wait before starting another blueprint.")
+    if not mobile_flow:
+        core._throttle_or_429(_STARTS, request_context.client_ip(request) or "unknown", 10,
+                             "Please wait before starting another blueprint.")
     duplicate = (await db.execute(select(PublicUnderwritingIntake.id).where(
         func.lower(PublicUnderwritingIntake.email) == email,
         PublicUnderwritingIntake.intake_state["experience_mode"].astext == "blueprint",
@@ -340,32 +341,40 @@ async def room(db, payload, request):
     return result
 
 
-async def resume(db, email, request, bot_token=None):
+async def resume(db, email, request):
     from app import request_context
     from app.config import get_settings
     from app.routers import dealer_ai_intake as core
     from app.services.messaging import outbox
     protected = blueprint_verification.configuration()["enabled"]
     if protected:
-        await blueprint_verification.require_bot_check(bot_token, "playbook_resume", request)
+        blueprint_verification.require_waf_origin(request)
+    else:
+        core._throttle_or_429(_RESUMES, request_context.client_ip(request) or "unknown", 30,
+                             "Please wait before requesting another access email.")
     recovery_handle = secrets.token_urlsafe(24)
-    core._throttle_or_429(_RESUMES, request_context.client_ip(request) or "unknown", 30,
-                         "Please wait before requesting another access email.")
     intake = (await db.execute(select(PublicUnderwritingIntake).where(
         func.lower(PublicUnderwritingIntake.email) == email.strip().casefold(),
         PublicUnderwritingIntake.intake_state["experience_mode"].astext == "blueprint",
         PublicUnderwritingIntake.archived_at.is_(None)).order_by(PublicUnderwritingIntake.created_at.desc())
         .limit(1).with_for_update())).scalar_one_or_none()
     if intake and blueprint_verification.mobile(intake):
-        if not protected:
-            raise HTTPException(503, "Playbook recovery is temporarily unavailable.")
-        try:
-            recovery_handle = await blueprint_verification.issue(db, intake, None, "recovery", request)
-        except HTTPException as error:
-            if error.status_code not in (422, 429, 503):
-                raise
-        return {"status": "received", "recovery_id": recovery_handle}
+        if protected:
+            try:
+                recovery_handle = await blueprint_verification.issue(db, intake, None, "recovery")
+            except HTTPException as error:
+                if error.status_code not in (422, 429, 503):
+                    raise
+            return {"status": "received", "recovery_id": recovery_handle}
+        intake = None
     if intake:
+        if protected:
+            try:
+                await blueprint_verification.reserve_delivery(db, intake, "email", datetime.now(UTC))
+            except HTTPException as error:
+                if error.status_code != 429:
+                    raise
+                return {"status": "received", "recovery_id": recovery_handle}
         data = dict(blueprint_data(intake))
         # A public resume request must not log the owner out of an active session.
         data.update(resume_token_nonce=secrets.token_hex(16), resume_token_expires_at=(datetime.now(UTC) + timedelta(days=TOKEN_DAYS)).isoformat())

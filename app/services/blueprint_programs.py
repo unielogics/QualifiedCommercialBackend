@@ -524,12 +524,13 @@ async def configuration_health(db) -> dict:
     check("mobile_playbook", "Public mobile Playbook", mobile_active, launch_detail,
           "/settings?section=funding_programs", optional=not settings.blueprint_mobile_enabled)
 
-    site_key_set = bool(settings.blueprint_turnstile_site_key)
-    secret_key_set = bool(settings.blueprint_turnstile_secret_key)
-    bot_configured = site_key_set and secret_key_set
+    waf_origin_ready = blueprint_verification.waf_proxy_configured(settings)
+    waf_script_ready = blueprint_verification.waf_script_url(settings) is not None
+    bot_configured = waf_origin_ready and waf_script_ready
     check("mobile_bot_check", "Playbook bot protection", bot_configured,
-          "Both Turnstile keys are configured." if bot_configured else "Configure both Cloudflare Turnstile keys.",
-          "/settings?section=connections#public-playbook", optional=site_key_set or secret_key_set)
+          "The AWS WAF challenge and web proxy credentials are configured." if bot_configured
+          else "Configure the AWS WAF challenge script and matching private web proxy credentials.",
+          "/settings?section=connections#public-playbook", optional=waf_origin_ready or waf_script_ready)
     redirect_set = bool(settings.blueprint_plaid_redirect_uri)
     check("mobile_plaid_redirect", "Playbook Plaid return URL", redirect_set,
           "The return URL is configured. Plaid registration must be verified separately." if redirect_set
