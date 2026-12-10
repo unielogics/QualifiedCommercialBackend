@@ -51,11 +51,37 @@ States: `pending_completion`, `queued`, `sending`, `submitted`, `retry_pending`,
 
 Business and home address entry can use the existing `/api/v1/public/address/autocomplete` and `/resolve` proxy, or the authenticated property-intelligence address endpoints. No new provider or browser-exposed credential is required.
 
-Supporting-document forwarding is not connected. Quidity requires at least one bank statement to begin underwriting and expects three months, owners' driver's licenses and a voided business check. The accepted application may remain `pending_info_docs`. Automatic forwarding requires a separate explicit selection/category/month mapping and file-access checks; ordinary existing internal attachments are not sent indiscriminately.
+## Supporting documents and editable statement selection
+
+An accepted application and its document delivery are separate. Supporting documents are uploaded to the existing provider reference; sending documents never creates another application or changes the accepted business, owner, loan or amount snapshot. An internal amount above the provider limit does not prevent sending documents to an already accepted, authorized sandbox application.
+
+The private state includes a `documents` manifest. Each row identifies an owned, current source version, its recognized category, statement month, masked account last four, eligibility/review issues, selected state and any delivery receipt. The internal file/month coverage and the number of documents confirmed by Quidity have separate timestamps and counts. A missing provider snapshot means the received count is unknown, not zero.
+
+Default selection uses the latest three available completed statement months for each recognized bank account, newest first. It does not invent absent months or treat old available months as the latest calendar months: coverage separately reports missing expected months. Exact duplicate bytes are represented once for delivery. Unknown accounts/months, multi-month packets, known partial months and unsupported formats require review rather than guessed metadata. Explicit manual choices, including an empty selection, survive refresh and later uploads.
+
+Only accepted evidence for the exact current source can be exported. Business documents require a business identity match and consistent known EIN; an association accepted for internal financial analysis is not a legal alias or permission to export another business's records. A driver's license requires an actual supported license subtype and a unique current owner match. Generic `identity` classification and a credit-authorization certificate do not establish a driver's license. The server also checks the current business identity against the immutable accepted application before forwarding.
+
+Authenticated staff endpoints under `/api/v1/application-profiles/{profile_id}`:
+
+- `PUT /quidity/documents/selection`: `{ "expected_revision": 1, "items": [{ "item_id": "<opaque manifest item>", "document_type": "bank_statement", "statement_month": "2026-09" }] }`. An empty `items` array is a deliberate empty selection. A changed inventory or selection revision returns 409 rather than silently choosing different documents.
+- `POST /quidity/documents/send`: `{ "expected_revision": 2 }`. Commits selected transfers and returns queued state promptly. The durable worker sends them; it does not keep an HTTP request open for an entire batch.
+- `POST /quidity/refresh` (also `/quidity/documents/reconcile`): reads the saved provider reference, updates the confirmed status/documents/readiness snapshot and reconciles uncertain receipts. `GET /quidity` reads the local state; it does not contact the provider.
+
+Responses use the existing private application-state shape, including the document manifest. All routes retain file access, staff role and no-store checks. Source previews use the existing authenticated evidence route. Storage keys, full bank account numbers, file bytes and provider credentials are not exposed in the manifest.
+
+Every queued transfer binds the application, current source bytes/version, recognized month/type and an opaque stable upload filename. The worker rechecks eligibility and its lease after reading storage, verifies the exact bytes/hash/format/size, and posts to Quidity's multipart document endpoint. A unique per-application content-hash ledger prevents duplicate sends. Received, queued, sending and uncertain transfers cannot be deselected as though they had been withdrawn from Quidity; receipts remain visible when a source is later replaced or removed.
+
+Quidity documents idempotency for application creation, but not for separate document uploads. Definitive pre-send failures may be retried; a timeout, disconnection, ambiguous server response or expired sending lease becomes `uncertain`. Such a transfer is not automatically posted again. Refresh can confirm it only against an exact matching provider receipt; an absent or incomplete receipt remains unconfirmed. Provider refresh failure preserves the last confirmed snapshot with its timestamp and an error indicator.
+
+New submissions can bind the files present when authorized, and a pre-saved manual/empty selection takes precedence. Historical accepted applications are not scanned and auto-sent during rollout. The current public working-capital form creates the application from JSON without uploading PDFs; documents added later in the portal become available in the staff picker for explicit selection/send. A completed initial batch is not silently expanded with later uploads.
+
+Quidity's current checklist expects recent business statements, owners' driver's licenses and a voided business check. Its published readiness examples do not establish that three distinct months or all owners' licenses have been validated; month coverage and subtype checks remain explicit locally. Sandbox uploads validate and discard document bytes, retaining metadata without dispatching to underwriting. Sandbox UI must not promise that a human underwriting team received the PDFs.
 
 ## Verification
 
 `app/tests/test_quidity_submissions.py` uses only synthetic fixtures, in-memory test encryption keys, SQLite copies and mocked HTTP. It covers identifier validation/redaction, encrypted snapshots, rollback before dispatch, concurrent leases, stable retries, definitive corrections, expired-worker recovery and provider error classification. No real applicant or credential is written to tests.
+
+`app/tests/test_quidity_documents.py` covers source eligibility, statement month/account recognition, latest-month defaults, editable and empty selections, stale revisions, content deduplication, current-source and lease checks, transfer recovery, and provider receipt reconciliation. `app/tests/test_quidity_client_documents.py` covers the authenticated GET/multipart contract, strict receipt validation, safe metadata, and ambiguous versus safely retryable failures. These tests use synthetic files and mocked storage/provider responses.
 
 ## Transport and vendor security confirmation
 
@@ -63,4 +89,4 @@ The published API requires HTTPS plus the API-key header or Bearer credential. I
 
 Before production security signoff, request Quidity's confirmation of TLS 1.2 or newer, encryption for stored SSNs/documents and backups, key management and access auditing, retention/deletion rules, and any additional production transport requirements. The sandbox documentation says SSNs/DOB are not retained, uploaded documents are checked/discarded, and sandbox records expire after 30 days. Production storage and backup details are not specified by this API document.
 
-Vendor source: https://portal.quidity.fund/api/partner/docs and https://portal.quidity.fund/api/partner/v1/openapi, reviewed December 9, 2026.
+Vendor source: https://portal.quidity.fund/api/partner/docs and https://portal.quidity.fund/api/partner/v1/openapi, reviewed December 10, 2026.
