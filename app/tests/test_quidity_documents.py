@@ -388,8 +388,9 @@ async def queued_document(db):
     return profile, submission, file, analysis, content, identifiers[0]
 
 
+@pytest.mark.parametrize("provider_renames", [False, True])
 async def test_upload_uses_existing_reference_exact_bytes_and_received_is_immutable(
-    document_db, monkeypatch
+    document_db, monkeypatch, provider_renames
 ):
     db = document_db
     profile, submission, file, _analysis, content, identifier = await queued_document(db)
@@ -401,7 +402,9 @@ async def test_upload_uses_existing_reference_exact_bytes_and_received_is_immuta
         receipt = {
             "document_type": "bank_statement",
             "category": "Bank Statement",
-            "file_name": kwargs["file_name"],
+            "file_name": "Bank Statement September 2026.pdf"
+            if provider_renames
+            else kwargs["file_name"],
             "size_bytes": len(content),
             "statement_month": "2026-09",
             "received_at": "2026-12-10T10:00:00Z",
@@ -419,6 +422,9 @@ async def test_upload_uses_existing_reference_exact_bytes_and_received_is_immuta
     await db.refresh(submission)
     transfer = await db.get(QuidityDocumentTransfer, identifier)
     assert transfer.status == "received" and transfer.attempts == 1
+    assert transfer.receipt["file_name"] == (
+        "Bank Statement September 2026.pdf" if provider_renames else transfer.file_name
+    )
     assert send.await_count == 1 and submission.payload_hash == before
     create.assert_not_awaited()
     view = await docs.state(db, profile, submission)
@@ -602,6 +608,67 @@ async def test_expired_sending_becomes_uncertain_and_sparse_get_cannot_reconcile
     receipt.update(document_type=row.document_type, size_bytes=row.size_bytes)
     await docs.refresh_provider(db, profile)
     assert row.status == "received"
+    send.assert_not_awaited()
+
+
+async def test_generated_month_labels_cannot_reconcile_two_uncertain_account_uploads(
+    document_db, monkeypatch
+):
+    db = document_db
+    profile, bucket, requirement = await profile_on(db)
+    for bank, tail in (("Bank One", "1234"), ("Bank Two", "5678")):
+        await statement(db, bucket, requirement, bank=bank, last4=tail)
+    submission = await submitted(db, profile)
+    original_hash = submission.payload_hash
+    view = await docs.state(db, profile, submission)
+    await docs.save_selection(db, profile, selection(view))
+    view = await docs.state(db, profile, submission)
+    identifiers = await docs.queue_selected(db, profile, expected_revision=view["revision"])
+    assert len(identifiers) == 2
+    for identifier in identifiers:
+        transfer = await db.get(QuidityDocumentTransfer, identifier)
+        transfer.status, transfer.attempts = "uncertain", 1
+        transfer.next_attempt_at = None
+    await db.commit()
+    # The provider's list collapses different accounts into the same month label.
+    # Neither list position nor the shared label proves which request was received.
+    received = [
+        {
+            "file_name": "Bank Statement September 2026.pdf",
+            "category": "Business Bank Statements",
+            "received_at": "2026-12-10T10:00:00Z",
+        },
+        {
+            "file_name": "Bank Statement September 2026.pdf",
+            "category": "Business Bank Statements",
+            "received_at": "2026-12-10T10:00:01Z",
+        },
+    ]
+    monkeypatch.setattr(
+        docs.quidity_client,
+        "get_application",
+        AsyncMock(
+            return_value={
+                "request_id": "req_display_labels",
+                "data": provider_data(submission, received),
+            }
+        ),
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(docs.quidity_client, "upload_document", send)
+    await docs.refresh_provider(db, profile)
+    view = await docs.state(db, profile, submission)
+    assert view["provider_received_count"] == 2
+    assert all(
+        item["transfer"]["status"] == "uncertain" and item["locked"] for item in view["items"]
+    )
+    assert not view["can_send"] and submission.payload_hash == original_hash
+    assert await docs.queue_selected(db, profile, expected_revision=view["revision"]) == []
+    await db.commit()
+    await docs.drain_pending()
+    for identifier in identifiers:
+        transfer = await db.get(QuidityDocumentTransfer, identifier)
+        assert transfer.status == "uncertain" and transfer.attempts == 1 and transfer.receipt == {}
     send.assert_not_awaited()
 
 
