@@ -144,6 +144,7 @@ async def seed() -> None:
 
 async def worker() -> None:
     from app.config import get_settings
+    from app.services.middesk_monitoring import drain_due
     from app.services.middesk_sandbox import drain_pending
     from app.services.middesk_sandbox_client import configuration_error
 
@@ -154,9 +155,14 @@ async def worker() -> None:
     reason = configuration_error()
     if reason:
         raise ValueError(reason)
-    print("Processing Middesk inbox events for the localhost sandbox. Ctrl+C to stop.", flush=True)
+    print("Processing webhook receipts and due checks for the localhost sandbox. Ctrl+C to stop.", flush=True)
+    loop = asyncio.get_running_loop()
+    next_check = loop.time()
     while True:
         await drain_pending(poll_pending=False)
+        if loop.time() >= next_check:
+            await drain_due()
+            next_check = loop.time() + 60
         await asyncio.sleep(3)
 
 

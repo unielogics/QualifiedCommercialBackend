@@ -51,6 +51,7 @@ class MiddeskSandboxRun(Base):
     )
     request_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
     reviewed_search_digest: Mapped[str | None] = mapped_column(String(64))
+    monitoring_baseline: Mapped[list | None] = mapped_column(JSONB)
     fixture: Mapped[str] = mapped_column(String(32), nullable=False)
     include_ein: Mapped[bool] = mapped_column(Boolean, nullable=False)
     external_id: Mapped[str] = mapped_column(String(80), nullable=False)
@@ -98,3 +99,48 @@ class MiddeskSandboxEvent(Base):
         DateTime(timezone=True), nullable=False, default=stamp
     )
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MiddeskSandboxMonitor(Base):
+    __tablename__ = "middesk_sandbox_monitors"
+    __table_args__ = (Index("ix_middesk_sandbox_monitors_due", "enabled", "next_check_at"),)
+
+    profile_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("application_profiles.id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    run_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("middesk_sandbox_runs.id", ondelete="RESTRICT"), nullable=False
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    anchor_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_id: Mapped[UUID | None] = mapped_column(PG_UUID(as_uuid=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class MiddeskSandboxCheck(Base):
+    __tablename__ = "middesk_sandbox_checks"
+    __table_args__ = (
+        CheckConstraint(
+            "trigger IN ('manual','scheduled')", name="ck_middesk_sandbox_check_trigger"
+        ),
+        CheckConstraint(
+            "status IN ('baseline','changed','unchanged','failed')",
+            name="ck_middesk_sandbox_check_status",
+        ),
+        Index("ix_middesk_sandbox_checks_history", "run_id", "checked_at", "id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), primary_key=True, default=uuid4)
+    run_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("middesk_sandbox_runs.id", ondelete="RESTRICT"), nullable=False
+    )
+    trigger: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    provider_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    snapshot: Mapped[list | None] = mapped_column(JSONB)
+    changes: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    error: Mapped[str | None] = mapped_column(String(200))

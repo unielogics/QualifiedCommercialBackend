@@ -201,11 +201,16 @@ def start_scheduler() -> None:
     )
 
     from app.services.blueprint_reports import drain_pending as drain_blueprints
+    from app.services.middesk_monitoring import drain_due as check_middesk_sandbox_monitors
     from app.services.middesk_sandbox import drain_pending as drain_middesk_sandbox
 
     scheduler.add_job(
         _wrap(drain_middesk_sandbox), "interval", seconds=30,
         id="middesk_sandbox", replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
+        _wrap(check_middesk_sandbox_monitors), "interval", minutes=5,
+        id="middesk_sandbox_monitoring", replace_existing=True, coalesce=True, max_instances=1,
     )
     scheduler.add_job(
         _wrap(drain_blueprints), "interval", seconds=30,

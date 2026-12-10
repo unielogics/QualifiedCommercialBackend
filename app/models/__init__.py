@@ -287,4 +287,9 @@ from app.models import tax_partner_network  # noqa: F401
 from app.capital_partners.loan_models import CpLoanAccess, CpLoanFile  # noqa: F401
 
 from app.models.blueprint import BlueprintSnapshot, BlueprintDelivery  # noqa: F401
-from app.models.middesk_sandbox import MiddeskSandboxEvent, MiddeskSandboxRun  # noqa: F401
+from app.models.middesk_sandbox import (  # noqa: F401
+    MiddeskSandboxCheck,
+    MiddeskSandboxEvent,
+    MiddeskSandboxMonitor,
+    MiddeskSandboxRun,
+)
