@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     middesk_sandbox_api_key: SecretStr = SecretStr("")
     middesk_sandbox_webhook_secret: SecretStr = SecretStr("")
 
+    # Public Fast Working Capital Loan business prefill with its own live credential.
+    middesk_prefill_enabled: bool = False
+    middesk_prefill_api_key: SecretStr = SecretStr("")
+    middesk_prefill_daily_limit: int = Field(default=250, ge=1, le=10_000)
+
     # CORS
     cors_origins: str = (
         "http://localhost:3000,http://localhost:8081,http://localhost:19006,"
