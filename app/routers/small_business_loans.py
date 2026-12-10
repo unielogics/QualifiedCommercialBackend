@@ -36,7 +36,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.routers.quidity_reviews import naics_codes
 from app.schemas.quidity_review import ReviewRequest
-from app.schemas.quidity_submission import QuidityApplication, SafeValidationRoute
+from app.schemas.quidity_submission import QuidityCapture, SafeValidationRoute
 from app.services import (
     application_profiles,
     funding_programs,
@@ -63,7 +63,7 @@ class LoanReviewRequest(ReviewRequest):
     monthly_revenue: float | None = Field(default=None, ge=0, le=1e13)
     average_daily_balance: float | None = Field(default=None, ge=-1e13, le=1e13)
     years_in_business: float | None = Field(default=None, ge=0, le=200)
-    quidity_application: QuidityApplication | None = None
+    quidity_application: QuidityCapture | None = None
     quidity_consent: Literal[True] | None = None
 
     @model_validator(mode="after")
@@ -82,6 +82,13 @@ class LoanReviewRequest(ReviewRequest):
                 raise ValueError(
                     "Complete the Quidity application and authorize its submission for the Fast Working Capital Loan."
                 )
+            if any(owner.ssn_ref for owner in self.quidity_application.owners):
+                raise ValueError(
+                    "Saved identity references are available only on an authenticated existing file."
+                )
+            owner_emails = [str(owner.email).casefold() for owner in self.quidity_application.owners]
+            if len(set(owner_emails)) != len(owner_emails):
+                raise ValueError("Each owner needs their own personal email address for the internal application record.")
             if self.quidity_application.loan.amount_requested != self.requested_amount:
                 raise ValueError("The Quidity amount must match the requested loan amount.")
             if (
@@ -357,6 +364,7 @@ async def receive(
             loan_purpose=purpose[:255],
             requested_loan_amount=payload.requested_amount,
             intake_state={
+                **(quidity_submissions.public_business_state(payload.quidity_application, payload.industry_description) if payload.quidity_application else {}),
                 "source": "small_business_loans",
                 "signup_attribution": {
                     "campaign": campaign,
@@ -387,7 +395,10 @@ async def receive(
         profile.naics_label = naics_codes().get(payload.naics_code)
         delivery = None
         if payload.quidity_application is not None:
+            from app.services import business_ein
+
             await quidity_submissions.record_public_owners(db, profile, payload.quidity_application)
+            await business_ein.record_application(db, profile, payload.quidity_application.business.tax_id.get_secret_value())
             delivery = await quidity_submissions.enqueue(
                 db,
                 profile,

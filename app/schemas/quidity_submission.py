@@ -108,7 +108,10 @@ class Business(StrictModel):
     @classmethod
     def ein(cls, value):
         raw = value.get_secret_value()
-        if not re.fullmatch(r"[0-9]{9}|[0-9]{2}-[0-9]{7}", raw):
+        if (
+            not re.fullmatch(r"[0-9]{9}|[0-9]{2}-[0-9]{7}", raw)
+            or raw.replace("-", "") == "000000000"
+        ):
             raise ValueError("Use a nine-digit EIN.")
         return SecretStr(raw.replace("-", ""))
 
@@ -196,8 +199,74 @@ class QuidityApplication(StrictModel):
         return result
 
 
+class CapturedOwner(Owner):
+    """The internal application can precede a co-owner's separate identity collection."""
+
+    date_of_birth: date | None = None
+    ssn: SecretStr | None = None
+    ssn_ref: str | None = Field(default=None, max_length=4000, repr=False)
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def adult(cls, value):
+        return Owner.adult(value) if value is not None else None
+
+    @field_validator("ssn")
+    @classmethod
+    def ssn_digits(cls, value):
+        return Owner.ssn_digits(value) if value is not None else None
+
+
+class QuidityCapture(StrictModel):
+    """Canonical encrypted application capture; vendor readiness is a separate check."""
+
+    business: Business
+    contact: Contact
+    loan: Loan
+    owners: list[CapturedOwner] = Field(min_length=1, max_length=25)
+    sole_twenty_percent_owner: bool | None = None
+
+    @model_validator(mode="after")
+    def complete_ownership(self):
+        if sum(owner.ownership_percentage for owner in self.owners) != 100:
+            raise ValueError("Account for exactly 100% ownership using each owner's actual share.")
+        primary = self.owners[0]
+        if primary.date_of_birth is None or (primary.ssn is None and not primary.ssn_ref):
+            raise ValueError(
+                "The primary owner's date of birth and Social Security number are required."
+            )
+        sole = primary.ownership_percentage >= 20 and all(
+            owner.ownership_percentage < 20 for owner in self.owners[1:]
+        )
+        if self.sole_twenty_percent_owner is not None and self.sole_twenty_percent_owner != sole:
+            raise ValueError(
+                "Review the 20% ownership answer against all listed ownership percentages."
+            )
+        if self.sole_twenty_percent_owner is False and len(self.owners) < 2:
+            raise ValueError(
+                "List the other owners without changing the primary owner's actual share."
+            )
+        values = [owner.ssn.get_secret_value() for owner in self.owners if owner.ssn is not None]
+        if len(set(values)) != len(values):
+            raise ValueError("Enter each owner once.")
+        return self
+
+    def wire(self) -> dict:
+        # This is the internal encrypted snapshot, not an outbound vendor body.
+        result = self.model_dump(mode="json", exclude_none=True)
+        result["business"]["tax_id"] = self.business.tax_id.get_secret_value()
+        result["loan"]["amount_requested"] = float(self.loan.amount_requested)
+        result["loan"]["annual_revenue"] = float(self.loan.annual_revenue)
+        for value, owner in zip(result["owners"], self.owners, strict=True):
+            value.pop("ssn_ref", None)
+            if owner.ssn is not None:
+                value["ssn"] = owner.ssn.get_secret_value()
+            value["ownership_percentage"] = float(owner.ownership_percentage)
+        return result
+
+
 class ManualSubmission(StrictModel):
-    application: QuidityApplication | None = None
+    application: QuidityCapture | None = None
     consent: Literal[True] | None = None
 
     @model_validator(mode="after")

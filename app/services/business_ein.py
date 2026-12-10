@@ -138,6 +138,14 @@ async def _application_ein(db, profile, expected_business):
         value = _valid(answers["entity.ein"])
         if answers["entity.ein"] in (None, "") or value:
             return BusinessEinRead(ein=value, source="manual", source_label="Application business information")
+    declared = (await db.execute(select(ApplicationExtractedFact).where(
+        ApplicationExtractedFact.profile_id == profile.id,
+        ApplicationExtractedFact.field_key == FIELD,
+        ApplicationExtractedFact.extraction_method == "application_form",
+        ApplicationExtractedFact.status == "accepted",
+    ).order_by(ApplicationExtractedFact.created_at.desc(), ApplicationExtractedFact.id.desc()).limit(1))).scalar_one_or_none()
+    if declared is not None:
+        return BusinessEinRead(ein=_valid(declared.value), source="manual", source_label="Application business information")
     if getattr(profile, "dealer_id", None):
         dealer = await db.get(DealerBusiness, profile.dealer_id)
         name = getattr(dealer, "legal_name", None) or getattr(dealer, "name", None)
@@ -145,6 +153,24 @@ async def _application_ein(db, profile, expected_business):
         if value and entities_match(expected_business, name):
             return BusinessEinRead(ein=value, source="manual", source_label="Business information")
     return None
+
+
+async def record_application(db, profile, ein) -> None:
+    """Stage a new applicant's declared EIN in its canonical field, without staff impersonation."""
+    value = normalize_ein(ein)
+    if value is None:
+        raise ValueError("A business EIN is required for this application.")
+    current = await db.scalar(select(ApplicationExtractedFact).where(
+        ApplicationExtractedFact.profile_id == profile.id, ApplicationExtractedFact.field_key == FIELD,
+        ApplicationExtractedFact.extraction_method == "application_form", ApplicationExtractedFact.status == "accepted",
+    ).limit(1))
+    if current is not None:
+        if _valid(current.value) != value:
+            raise ValueError("This application's declared EIN has changed.")
+        return
+    db.add(ApplicationExtractedFact(profile_id=profile.id, field_key=FIELD, value={"value": value},
+        normalized_value=value, extraction_method="application_form", status="accepted", confidence=1))
+    await db.flush()
 
 
 async def read(db, profile) -> BusinessEinRead:

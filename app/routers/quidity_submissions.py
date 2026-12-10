@@ -46,10 +46,11 @@ async def submit(
     if payload.application is None:
         row = await service.retry(db, profile)
     else:
+        application = await service.resolve_capture(db, profile, payload.application)
         row = await service.enqueue(
             db,
             profile,
-            payload.application,
+            application,
             source="underwriting_action",
             actor_id=user.id,
             audit={"ip": request_context.client_ip(request)},
