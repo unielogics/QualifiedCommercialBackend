@@ -5,14 +5,11 @@ import hashlib
 import hmac
 import secrets
 from datetime import UTC, datetime, timedelta
-from urllib.parse import urlparse
-from uuid import uuid4
+from urllib.parse import urlsplit
 
-import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from sqlalchemy import func, select, text
 
-from app import request_context
 from app.config import Settings, get_settings
 from app.models.activity import Activity
 from app.services.resource_assessments import _secret
@@ -22,44 +19,52 @@ RESEND = timedelta(minutes=1)
 ATTEMPTS = 5
 
 
+WAF_ORIGIN_HEADER = "x-qc-playbook-waf-origin"
+
+
+def waf_proxy_configured(settings: Settings) -> bool:
+    secret = settings.blueprint_waf_proxy_secret.get_secret_value()
+    return len(secret) >= 32 and secret.isascii() and all(33 <= ord(char) <= 126 for char in secret)
+
+
+def waf_script_url(settings: Settings) -> str | None:
+    value = settings.blueprint_waf_script_url.strip()
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "https" and (url.hostname or "").endswith(".awswaf.com")
+                and url.username is None and url.port in (None, 443)
+                and not url.query and not url.fragment and url.path.endswith("/challenge.js")
+                and value.isascii() and not any(char.isspace() for char in value)):
+            return value
+    except ValueError:
+        pass
+    return None
+
+
 def configuration(settings: Settings | None = None):
     from app.dealer_os.services import plaid_client
 
     settings = settings if settings is not None else get_settings()
+    script_url = waf_script_url(settings)
     try:
-        enabled = bool(settings.blueprint_mobile_enabled and settings.blueprint_turnstile_site_key
-                       and settings.blueprint_turnstile_secret_key and settings.blueprint_plaid_redirect_uri
+        enabled = bool(settings.blueprint_mobile_enabled and waf_proxy_configured(settings)
+                       and script_url and settings.blueprint_plaid_redirect_uri
                        and plaid_client.enabled() and plaid_client.assets_enabled())
     except plaid_client.PlaidUnavailable:
         enabled = False
-    return {"enabled": enabled, "site_key": settings.blueprint_turnstile_site_key if enabled else None}
+    return {"enabled": enabled, "waf_script_url": script_url if enabled else None}
 
 
-async def require_bot_check(token, action, request, key=None):
+def require_waf_origin(request: Request) -> None:
+    """Authenticate the web origin that forwards requests after AWS WAF validation."""
     settings = get_settings()
-    if not settings.blueprint_turnstile_site_key or not settings.blueprint_turnstile_secret_key:
+    if not waf_proxy_configured(settings):
         raise HTTPException(503, "Playbook verification is temporarily unavailable.")
-    if not token:
-        raise HTTPException(422, {"code": "bot_check_required", "message": "Complete the security check to continue."})
-    parameters = {"secret": settings.blueprint_turnstile_secret_key, "response": token,
-                  "idempotency_key": str(key or uuid4())}
-    ip = request_context.client_ip(request)
-    if ip:
-        parameters["remoteip"] = ip
-    try:
-        async with httpx.AsyncClient(timeout=6) as client:
-            response = await client.post("https://challenges.cloudflare.com/turnstile/v0/siteverify", data=parameters)
-            response.raise_for_status()
-            checked = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise HTTPException(503, "The security check is temporarily unavailable. Try again.") from exc
-    hostname = urlparse(settings.resource_marketing_url).hostname
-    allowed = {hostname}
-    if hostname and not hostname.startswith("www."):
-        allowed.add("www." + hostname)
-    if (not isinstance(checked, dict) or not checked.get("success")
-            or checked.get("hostname") not in allowed or checked.get("action") != action):
-        raise HTTPException(422, {"code": "bot_check_required", "message": "Refresh the security check and try again."})
+    expected = settings.blueprint_waf_proxy_secret.get_secret_value().encode()
+    supplied = request.headers.getlist(WAF_ORIGIN_HEADER)
+    if len(supplied) != 1 or not hmac.compare_digest(supplied[0].encode(), expected):
+        raise HTTPException(403, {"code": "bot_check_required",
+                                  "message": "Refresh the security check and try again."})
 
 
 def mobile(intake):
@@ -106,26 +111,25 @@ def public_state(intake):
                                              .get("blueprint_delivery_requested"))}
 
 
-async def _reserve(db, intake, channel, request, moment):
-    ip = str(request_context.client_ip(request) or "unknown")
-    keys = {_digest("destination", channel, destination(intake, channel)): 3,
-            _digest("ip", ip): 20}
-    for key in sorted(keys):
-        await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": "blueprint-code:" + key})
-        total = (await db.execute(select(func.count()).select_from(Activity).where(
-            Activity.kind == "blueprint.verification_requested",
-            Activity.occurred_at >= moment - timedelta(hours=1),
-            Activity.payload["rate_keys"].has_key(key),  # noqa: W601
-        ))).scalar_one()
-        if total >= keys[key]:
-            raise HTTPException(429, "Too many code requests. Please try again later.")
+async def reserve_delivery(db, intake, channel, moment):
+    # AWS WAF applies the source-IP rate limit before the request reaches the
+    # web proxy, whose own address would otherwise pool unrelated customers.
+    key = _digest("destination", channel, destination(intake, channel))
+    await db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": "blueprint-code:" + key})
+    total = (await db.execute(select(func.count()).select_from(Activity).where(
+        Activity.kind == "blueprint.verification_requested",
+        Activity.occurred_at >= moment - timedelta(hours=1),
+        Activity.payload["rate_keys"].has_key(key),  # noqa: W601
+    ))).scalar_one()
+    if total >= 3:
+        raise HTTPException(429, "Too many code requests. Please try again later.")
     db.add(Activity(kind="blueprint.verification_requested", client_id=intake.client_id,
                     actor_label="public_blueprint", summary="Requested a playbook security code",
                     payload={"intake_id": str(intake.id), "channel": channel,
-                             "rate_keys": dict.fromkeys(keys, True)}))
+                             "rate_keys": {key: True}}))
 
 
-async def issue(db, intake, profile, purpose, request):
+async def issue(db, intake, profile, purpose):
     channel = "email" if purpose == "email" else "sms"
     if channel == "email":
         require_sms(intake)
@@ -139,7 +143,7 @@ async def issue(db, intake, profile, purpose, request):
         raise HTTPException(429, "Too many attempts. Wait a few minutes and request a fresh code.")
     if previous.get("sent_at") and datetime.fromisoformat(previous["sent_at"]) + RESEND > moment:
         raise HTTPException(429, "A code was just requested. Wait a minute before resending.")
-    await _reserve(db, intake, channel, request, moment)
+    await reserve_delivery(db, intake, channel, moment)
     code = f"{secrets.randbelow(1_000_000):06d}"
     handle = secrets.token_urlsafe(24)
     state[purpose] = {"handle": handle, "digest": _digest(intake.id, purpose, value, handle, code),

@@ -60,7 +60,6 @@ class Start(BaseModel):
     attribution: dict[str, Any] = Field(default_factory=dict)
     answers: dict[str, Any] = Field(default_factory=dict)
     website: str = Field(default="", max_length=0)
-    bot_token: str | None = Field(default=None, max_length=2048, repr=False)
 
     @field_validator("answers", "attribution")
     @classmethod
@@ -98,9 +97,6 @@ class Resume(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: EmailStr
     locale: Literal["en", "es"] = "en"
-
-
-    bot_token: str | None = Field(default=None, max_length=2048, repr=False)
 
 
 class PlaidGrant(Access):
@@ -216,16 +212,18 @@ async def plaid_exchange(payload: PlaidExchange, background: BackgroundTasks,
 
 @router.post("/verification/send")
 async def send_code(payload: CodeRequest, request: Request, db: AsyncSession = Depends(get_db)):
+    verification.require_waf_origin(request)
     intake, profile, _ = await service.authorize(db, payload.blueprint_token, lock=True)
     if not verification.mobile(intake):
         raise HTTPException(409, "This playbook uses its existing secure-room access.")
     if not verification.confirmed(intake, payload.channel):
-        await verification.issue(db, intake, profile, payload.channel, request)
+        await verification.issue(db, intake, profile, payload.channel)
     return verification.public_state(intake)
 
 
 @router.post("/verification/confirm")
-async def confirm_code(payload: CodeVerify, db: AsyncSession = Depends(get_db)):
+async def confirm_code(payload: CodeVerify, request: Request, db: AsyncSession = Depends(get_db)):
+    verification.require_waf_origin(request)
     intake, profile, link = await service.authorize(db, payload.blueprint_token, lock=True)
     if not verification.mobile(intake):
         raise HTTPException(409, "This playbook uses its existing secure-room access.")
@@ -247,7 +245,8 @@ async def confirm_code(payload: CodeVerify, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/resume/confirm")
-async def confirm_recovery(payload: Recover, db: AsyncSession = Depends(get_db)):
+async def confirm_recovery(payload: Recover, request: Request, db: AsyncSession = Depends(get_db)):
+    verification.require_waf_origin(request)
     return await service.recover(db, payload.recovery_id, payload.code)
 
 
@@ -269,7 +268,7 @@ async def state(payload: Access, db: AsyncSession = Depends(get_db)):
 
 @router.post("/resume")
 async def resume(payload: Resume, request: Request, db: AsyncSession = Depends(get_db)):
-    return await service.resume(db, str(payload.email), request, payload.bot_token)
+    return await service.resume(db, str(payload.email), request)
 
 
 @router.post("/room")
