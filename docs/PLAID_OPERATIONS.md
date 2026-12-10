@@ -1,15 +1,15 @@
 # Plaid operations
 
-Verified 2026-10-15: Assets is enabled in the Plaid Dashboard and working against
-Production. Statements is not enabled. Transfer's Dashboard allows Sandbox only;
-its empty Sandbox task list is not evidence of Production approval.
+Production Plaid accepted a Statements Link token on December 9, 2026.
+Assets is already in production. Transfers require separate approval.
 
 ## Evidence configuration
 
-Use `DEALER_OS_PLAID_ENV=production` and `DEALER_OS_PLAID_PRODUCTS=assets` until
-Statements is approved. Product selection on a file cannot override deployment
-availability. Keep the existing production Client ID/secret and dedicated
-`PROVIDER_SECRETS_ENCRYPTION_KEY` in Secrets Manager `qcbackend/prod`.
+Use `DEALER_OS_PLAID_ENV=production` and `DEALER_OS_PLAID_PRODUCTS=assets,statements`
+to make both products available to funding files. The mobile Playbook starts
+with Assets for its forecast. Request PDFs in the funding file when needed.
+Keep the production credentials and `PROVIDER_SECRETS_ENCRYPTION_KEY` in
+Secrets Manager `qcbackend/prod`.
 
 Registered OAuth returns:
 
@@ -17,10 +17,11 @@ Registered OAuth returns:
 - Client room: `https://app.qualifiedcommercial.com/plaid/oauth`
 - Webhook: `https://api.qualifiedcommercial.com/api/v1/webhooks/plaid`
 
-Statements may be added only after its production entitlement is approved and
-both initial and update-mode Link sessions succeed. Bank support is a separate
-question: combined mode requests Statements only where the institution supports
-it. This does not bypass Plaid account entitlement.
+Combined mode requests Statements at supported institutions. A connection
+with existing Assets authorization can keep refreshing Assets while the owner
+authorizes Statements through Link update mode. After import, download the bank's
+original PDF in the funding file's evidence workspace. Plaid Statements charges
+depend on the requested date range when an Item is created or refreshed.
 
 ## Report and connection lifecycle
 

@@ -365,7 +365,15 @@ async def statements_refresh(access_token: str) -> None:
 
     Downloads begin only after STATEMENTS_REFRESH_COMPLETE arrives.
     """
-    await _post("/statements/refresh", {"access_token": access_token})
+    today = date.today()
+    await _post(
+        "/statements/refresh",
+        {
+            "access_token": access_token,
+            "start_date": (today - timedelta(days=REFRESH_EVERY_DAYS)).isoformat(),
+            "end_date": today.isoformat(),
+        },
+    )
 
 
 async def statements_download(access_token: str, statement_id: str) -> bytes:

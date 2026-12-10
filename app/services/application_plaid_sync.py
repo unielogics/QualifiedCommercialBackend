@@ -338,9 +338,8 @@ async def sync_item(
         item.next_refresh_at = _now() + timedelta(days=1)
         await db.flush()
         return {"pulled": 0, "skipped": 0, "failed": 1}
-    if not await plaid_policy.has_required_consent(db, item, policy):
-        item.status = "active"
-        item.error = None
+    consented = await plaid_policy.consented_products(db, item)
+    if not set(consented).intersection(policy.selected_products):
         item.next_refresh_at = None
         await db.flush()
         return {"pulled": 0, "skipped": 1, "failed": 0}
@@ -353,19 +352,20 @@ async def sync_item(
             item.next_refresh_at = _now() + timedelta(days=1)
             await db.flush()
             return {"pulled": 0, "skipped": 0, "failed": 1}
-    missing = plaid_policy.pending_products(item, policy)
-    if missing:
-        item.status = "active"
-        item.error = None
-        item.update_mode_reason = plaid_policy.update_reason(missing)
+    if (
+        item.status == "error"
+        and item.update_mode_reason
+        and item.update_mode_reason not in plaid_policy.PRODUCT_UPDATE_REASONS
+    ):
+        return {"pulled": 0, "skipped": 1, "failed": 0}
+    policy = plaid_policy.refresh_policy(item, policy, consented)
+    statements_collectible = policy.statements_enabled
+    if not policy.assets_enabled and not statements_collectible:
+        # Await consent or use the fallback without scheduling a provider call.
         item.next_refresh_at = None
         await db.flush()
-        return {"pulled": 0, "skipped": 1, "failed": 0}
-
-    statements_collectible = (
-        policy.statements_enabled
-        and "statements" not in plaid_policy.unavailable_products(item)
-    )
+        skipped = int(item.update_mode_reason in plaid_policy.PRODUCT_UPDATE_REASONS)
+        return {"pulled": 0, "skipped": skipped, "failed": 0}
     asset_pulled = asset_skipped = asset_failed = 0
 
     if policy.assets_enabled:
@@ -459,17 +459,6 @@ async def sync_item(
                     "failed": 0,
                 }
 
-    if not statements_collectible:
-        if not policy.assets_enabled:
-            item.status = "active"
-            item.error = None
-            item.next_refresh_at = None
-            await db.flush()
-        return {
-            "pulled": asset_pulled,
-            "skipped": asset_skipped,
-            "failed": asset_failed,
-        }
     token = plaid_client.decrypt_token(item.encrypted_access_token)
     if not token:
         item.status = "error"
