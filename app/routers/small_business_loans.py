@@ -361,6 +361,7 @@ async def receive(
             loan_purpose=purpose[:255],
             requested_loan_amount=payload.requested_amount,
             intake_state={
+                **(quidity_submissions.public_business_state(payload.quidity_application, payload.industry_description) if payload.quidity_application else {}),
                 "source": "small_business_loans",
                 "signup_attribution": {
                     "campaign": campaign,
@@ -391,7 +392,10 @@ async def receive(
         profile.naics_label = naics_codes().get(payload.naics_code)
         delivery = None
         if payload.quidity_application is not None:
+            from app.services import business_ein
+
             await quidity_submissions.record_public_owners(db, profile, payload.quidity_application)
+            await business_ein.record_application(db, profile, payload.quidity_application.business.tax_id.get_secret_value())
             delivery = await quidity_submissions.enqueue(
                 db,
                 profile,

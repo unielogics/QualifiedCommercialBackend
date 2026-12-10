@@ -108,7 +108,10 @@ class Business(StrictModel):
     @classmethod
     def ein(cls, value):
         raw = value.get_secret_value()
-        if not re.fullmatch(r"[0-9]{9}|[0-9]{2}-[0-9]{7}", raw):
+        if (
+            not re.fullmatch(r"[0-9]{9}|[0-9]{2}-[0-9]{7}", raw)
+            or raw.replace("-", "") == "000000000"
+        ):
             raise ValueError("Use a nine-digit EIN.")
         return SecretStr(raw.replace("-", ""))
 

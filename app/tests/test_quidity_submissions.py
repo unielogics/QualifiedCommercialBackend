@@ -52,7 +52,7 @@ def application(**changes):
                 "ssn": "123-45-6789",
                 "email": "test@example.com",
                 "phone": "2025550104",
-                "home_address": address,
+                "home_address": {**address, "line1": "10 Private Home Lane"},
             }
         ],
     }
@@ -163,6 +163,14 @@ async def test_validation_response_never_echoes_rejected_sensitive_input():
         assert "123-45-6789" not in response.text and '"input"' not in response.text
         response = await browser.post("/test", json={"application": application()})
         assert response.status_code == 422 and "123-45-6789" not in response.text
+        data = application()
+        data["business"]["tax_id"] = "000000000"
+        response = await browser.post("/test", json={"application": data, "consent": True})
+        assert (
+            response.status_code == 422
+            and "000000000" not in response.text
+            and '"input"' not in response.text
+        )
 
 
 @pytest.mark.asyncio
@@ -430,7 +438,7 @@ async def test_public_submission_commits_file_and_ciphertext_before_provider_and
         and owner.zip is None
     )
     assert "1980-01-01" not in json.dumps(intake.intake_state)
-    assert "100 Example Street" not in json.dumps(intake.intake_state)
+    assert "10 Private Home Lane" not in json.dumps(intake.intake_state)
     assert loans._request_values(loans.LoanReviewRequest.model_validate(data))[
         "quidity_application_hash"
     ]

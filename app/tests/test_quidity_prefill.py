@@ -125,7 +125,7 @@ async def test_new_public_capture_is_canonical_and_reopens_encrypted_identity_wi
     primary = view["draft"]["owners"][0]
     assert (
         primary["date_of_birth"] == "1980-01-01"
-        and primary["home_address"]["line1"] == "100 Example Street"
+        and primary["home_address"]["line1"] == "10 Private Home Lane"
     )
     assert (
         primary["ssn"] == ""
@@ -135,7 +135,7 @@ async def test_new_public_capture_is_canonical_and_reopens_encrypted_identity_wi
     )
     assert "123456789" not in json.dumps(view["draft"]["owners"])
     assert (
-        view["draft"]["business"]["tax_id"] == "123456789"
+        view["draft"]["business"]["tax_id"] == "12-3456789"
     )  # EIN is authorized by the existing guarded read convention.
     assert {"owners.1.ssn", "owners.1.date_of_birth"} <= set(view["vendor_missing_fields"])
     original = await service.latest(db, profile.id)
@@ -159,6 +159,76 @@ async def test_new_public_capture_is_canonical_and_reopens_encrypted_identity_wi
     assert current["draft"]["loan"]["amount_requested"] == 30000
     assert (await service.latest(db, profile.id)).payload_hash == original_hash
     assert current["draft"]["owners"][0]["ssn_on_file"]
+
+
+@pytest.mark.asyncio
+async def test_public_company_details_and_ein_are_normal_file_data_and_all_owners_remain_visible(
+    db, monkeypatch
+):
+    from app.models.public_underwriting_intake import PublicUnderwritingIntake
+    from app.services import application_profiles, business_profile
+    from app.tests.test_small_business_catalog_seed import migrate
+
+    await db.run_sync(migrate)
+    await db.commit()
+    payload = public_form()
+    capture = two_owners()
+    capture["owners"][0]["ownership_percentage"] = 50
+    secondary = copy.deepcopy(capture["owners"][1])
+    capture["owners"] = [
+        capture["owners"][0],
+        *[
+            {
+                **secondary,
+                "first_name": name,
+                "email": f"{name.lower()}@example.com",
+                "ownership_percentage": 10,
+            }
+            for name in ("Second", "Third", "Fourth", "Fifth", "Sixth")
+        ],
+    ]
+    capture["sole_twenty_percent_owner"] = True
+    capture["business"]["address"]["line2"] = "Suite 10"
+    payload["quidity_application"] = capture
+    send = AsyncMock()
+    monkeypatch.setattr(quidity_client, "create_application", send)
+    async with AsyncClient(
+        transport=ASGITransport(public_app(db, monkeypatch)), base_url="http://test"
+    ) as browser:
+        response = await browser.post("/public/small-business-loans/reviews", json=payload)
+    assert response.status_code == 201, response.text
+    assert response.json()["quidity_submission"]["status"] == "pending_completion"
+    profile = await db.scalar(select(ApplicationProfile))
+    intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+    company = business_profile.of_intake(intake)
+    assert company["street"] == "100 Example Street, Suite 10"
+    assert company["city"] == "Austin" and company["state"] == "TX" and company["zip"] == "78701"
+    assert company["business_phone"] == "2025550104"
+    assert company["description"] == "Engineering services"
+    draft_address = (await service.state(db, profile))["draft"]["business"]["address"]
+    assert draft_address["line1"] == "100 Example Street" and draft_address["line2"] == "Suite 10"
+    assert (await business_ein.read(db, profile)).ein == "12-3456789"
+    assert "tax_id" not in json.dumps(intake.intake_state)
+    assert "10 Private Home Lane" not in json.dumps(intake.intake_state)
+    assert len(await application_profiles.owner_rows(db, profile)) == 6
+    assert len(await application_profiles.owner_reads_current(db, profile)) == 6
+    send.assert_not_awaited()
+    # Explicit staff corrections and clears retain precedence over the applicant's declaration.
+    manual = ApplicationExtractedFact(
+        profile_id=profile.id,
+        field_key=business_ein.FIELD,
+        extraction_method=business_ein.MANUAL_METHOD,
+        status="accepted",
+        value={"value": "98-7654321"},
+        reviewed_at=datetime.now(UTC),
+    )
+    db.add(manual)
+    await db.flush()
+    assert (await business_ein.read(db, profile)).ein == "98-7654321"
+    manual.value = {"value": None}
+    await db.flush()
+    assert (await business_ein.read(db, profile)).ein is None
+    assert (await service.state(db, profile))["draft"]["business"]["tax_id"] == ""
 
 
 def test_document_identity_requires_own_business_ein_named_owner_and_independent_last_four():
@@ -293,6 +363,10 @@ async def test_ssn_references_are_profile_owner_source_and_environment_bound(db,
     )
     with pytest.raises(HTTPException, match="reference changed"):
         prefill.resolve_references(other, capture, result)
+    capture.owners[0].first_name = "Different"
+    with pytest.raises(HTTPException, match="reference changed"):
+        prefill.resolve_references(profile, capture, result)
+    capture.owners[0].first_name = "Test"
     candidate.proof["hash"] = "b" * 64
     with pytest.raises(HTTPException, match="reference changed"):
         prefill.resolve_references(profile, capture, result)
@@ -307,6 +381,28 @@ async def test_ssn_references_are_profile_owner_source_and_environment_bound(db,
     capture.owners[0].ssn_ref = expired
     with pytest.raises(HTTPException, match="reference changed"):
         prefill.resolve_references(profile, capture, result)
+
+
+def test_known_secondary_identity_is_reused_server_side_without_reentry_or_browser_secrets():
+    saved = two_owners()
+    saved["owners"][1]["date_of_birth"] = "1985-02-02"
+    saved["owners"][1]["ssn"] = "987654321"
+    candidate = prefill.Identifier(
+        prefill.person_key("Second", "Owner"),
+        SecretStr("987654321"),
+        prefill.metadata("document", "Current matched source"),
+        {"file_id": str(uuid4()), "hash": "a" * 64},
+    )
+    result = prefill.Prefill(saved, identifiers=[candidate])
+    capture = QuidityCapture.model_validate(two_owners())
+    resolved = prefill.resolve_references(SimpleNamespace(id=uuid4()), capture, result)
+    assert resolved.owners[1].ssn.get_secret_value() == "987654321"
+    assert resolved.owners[1].date_of_birth.isoformat() == "1985-02-02"
+    assert service.vendor_projection(resolved.wire())[1]["ready"]
+    unknown = prefill.resolve_references(
+        SimpleNamespace(id=uuid4()), capture, prefill.Prefill(two_owners())
+    )
+    assert unknown.owners[1].ssn is None and unknown.owners[1].date_of_birth is None
 
 
 def test_synthetic_or_cross_environment_snapshot_is_never_an_application_fallback(monkeypatch):
@@ -529,3 +625,56 @@ async def test_pending_capture_completes_without_dropping_owner_and_then_dispatc
         and sum(owner["ownership_percentage"] for owner in outbound["owners"]) == 100
     )
     assert "sole_twenty_percent_owner" not in outbound and "ssn_ref" not in json.dumps(outbound)
+    assert "_canonical_baseline" not in outbound
+
+
+@pytest.mark.asyncio
+async def test_pending_manual_working_capture_survives_readback_but_later_canonical_edits_win(db):
+    profile, _, owner = await canonical_profile(db)
+    profile.current_funding_request = {"requested_amount": "40000.00"}
+    capture = two_owners()
+    capture["business"]["address"]["line1"] = "200 Confirmed Business Road"
+    capture["loan"]["amount_requested"] = 25000
+    row = await service.enqueue(
+        db, profile, QuidityCapture.model_validate(capture), source="underwriting_action"
+    )
+    await db.commit()
+    view = await service.state(db, profile)
+    assert [person["ownership_percentage"] for person in view["draft"]["owners"]] == [60, 40]
+    assert view["draft"]["business"]["address"]["line1"] == "200 Confirmed Business Road"
+    assert view["draft"]["loan"]["amount_requested"] == 25000
+    assert profile.current_funding_request["requested_amount"] == "40000.00"
+    assert (
+        owner.ownership_pct == 100
+    )  # The working capture cannot overwrite locked canonical owner records.
+    frozen = row.payload_hash
+    owner.ownership_pct = 70
+    profile.current_funding_request = {"requested_amount": "45000.00"}
+    await db.commit()
+    current = await service.state(db, profile)
+    assert current["draft"]["owners"][0]["ownership_percentage"] == 70
+    assert current["draft"]["loan"]["amount_requested"] == 45000
+    assert (await service.latest(db, profile.id)).payload_hash == frozen
+    owner.archived_at = datetime.now(UTC)
+    await db.commit()
+    assert (await service.state(db, profile))["draft"]["owners"] == []
+
+
+@pytest.mark.asyncio
+async def test_same_named_owner_with_conflicting_current_dob_does_not_reuse_snapshot_identity(db):
+    profile, _, owner = await canonical_profile(db)
+    await service.enqueue(
+        db,
+        profile,
+        QuidityCapture.model_validate(application()),
+        source="public_fast_working_capital",
+    )
+    await db.commit()
+    assert (await service.state(db, profile))["draft"]["owners"][0]["ssn_on_file"]
+    owner.dob = date(1982, 2, 2)
+    await db.commit()
+    view = await service.state(db, profile)
+    assert view["draft"]["owners"][0]["date_of_birth"] == "1982-02-02"
+    assert view["draft"]["owners"][0]["ssn_needs_entry"]
+    assert not view["draft"]["owners"][0]["ssn_ref"]
+    assert any(item["field"] == "owners.0.date_of_birth" for item in view["conflicts"])

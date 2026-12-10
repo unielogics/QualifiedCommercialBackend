@@ -445,7 +445,71 @@ def owner_document_fields(result, sources, eligible):
             result.offer(path, value, source)
 
 
-async def derive(db, profile, draft, *, row=None, saved=None):
+def restore_working_capture(result, row, saved, *, ein_blocked=False):
+    """Keep explicit pending drawer edits until their canonical source is edited."""
+    baseline = (saved or {}).get("_canonical_baseline")
+    if not (
+        row
+        and row.status == "pending_completion"
+        and row.attempts == 0
+        and (row.consent or {}).get("source") == "underwriting_action"
+        and isinstance(baseline, dict)
+        and snapshot_eligible(row, saved)
+    ):
+        return
+    source = metadata("snapshot", "Saved working application")
+
+    def overlay(current, previous, captured, prefix):
+        for key, value in captured.items():
+            path = prefix + "." + key
+            if key in {"ssn", "ssn_ref"} or (ein_blocked and path == "business.tax_id"):
+                continue
+            if isinstance(value, dict):
+                child = current.setdefault(key, {})
+                if isinstance(child, dict):
+                    overlay(child, previous.get(key) or {}, value, path)
+            elif current.get(key) == previous.get(key):
+                current[key] = copy.deepcopy(value)
+                result.sources[path] = source
+
+    for section in ("business", "contact", "loan"):
+        overlay(
+            result.draft[section], baseline.get(section) or {}, saved.get(section) or {}, section
+        )
+    existing, prior = result.draft["owners"], baseline.get("owners") or []
+
+    def identity(item):
+        return item.get("owner_id") or person_key(item.get("first_name"), item.get("last_name"))
+
+    if [identity(item) for item in existing] != [identity(item) for item in prior]:
+        return  # Membership changes, including archival, invalidate the captured owner list.
+    working = []
+    for index, captured in enumerate(saved.get("owners") or []):
+        key = person_key(captured.get("first_name"), captured.get("last_name"))
+        matches = [
+            (current, before)
+            for current, before in zip(existing, prior, strict=True)
+            if person_key(before.get("first_name"), before.get("last_name")) == key
+        ]
+        if len(matches) == 1:
+            current, before = matches[0]
+            owner = copy.deepcopy(current)
+            overlay(owner, before, captured, f"owners.{index}")
+        elif not matches:
+            owner = {
+                key: copy.deepcopy(value)
+                for key, value in captured.items()
+                if key not in {"ssn", "ssn_ref"}
+            }
+        else:
+            return
+        working.append(owner)
+    result.draft["owners"] = working
+    if "sole_twenty_percent_owner" in saved:
+        result.draft["sole_twenty_percent_owner"] = saved["sole_twenty_percent_owner"]
+
+
+async def derive(db, profile, draft, *, row=None, saved=None, canonical_only=False):
     from app.services import application_profiles
 
     result = Prefill(copy.deepcopy(draft))
@@ -536,6 +600,9 @@ async def derive(db, profile, draft, *, row=None, saved=None):
             )
         )
         result.draft["owners"][index]["credit_collection"] = status
+    if canonical_only:
+        return result
+    restore_working_capture(result, row, saved, ein_blocked=ein_conflict or ein_cleared)
     # An encrypted public application is the current home for protected identity,
     # but never overrides later canonical amount, ownership or business edits.
     same_business = missing(result.draft["business"].get("legal_name")) or entities_match(
@@ -566,6 +633,28 @@ async def derive(db, profile, draft, *, row=None, saved=None):
                     path = prefix + "." + key
                     if path == "business.tax_id" and (ein_conflict or ein_cleared):
                         continue
+                    if path == "business.address.line2" and item:
+                        current_address = result.draft["business"]["address"]
+                        original_address = saved.get("business", {}).get("address", {})
+                        same_location = all(
+                            current_address.get(part) == original_address.get(part)
+                            for part in ("city", "state", "zip")
+                        )
+                        combined = ", ".join(
+                            part for part in (original_address.get("line1"), item) if part
+                        )
+                        if (
+                            same_location
+                            and current_address.get("line1") == combined
+                            and not current_address.get("line2")
+                        ):
+                            # The ordinary company profile stores one street field.
+                            # Restore the equivalent two-line address without doubling the unit.
+                            current_address["line1"] = original_address.get("line1")
+                        elif not same_location or current_address.get(
+                            "line1"
+                        ) != original_address.get("line1"):
+                            continue
                     if isinstance(item, dict):
                         fill(item, path)
                     else:
@@ -583,6 +672,13 @@ async def derive(db, profile, draft, *, row=None, saved=None):
                 continue
             known = matches[0]
             index = result.draft["owners"].index(owner)
+            if (
+                owner.get("date_of_birth")
+                and known.get("date_of_birth")
+                and owner["date_of_birth"] != known["date_of_birth"]
+            ):
+                result.conflict(f"owners.{index}.date_of_birth")
+                continue
             for key in ("date_of_birth", "email", "phone"):
                 result.offer(f"owners.{index}.{key}", known.get(key), source)
             for key, value in (known.get("home_address") or {}).items():
@@ -732,6 +828,9 @@ def selected_identifiers(result):
     for index, owner in enumerate(result.draft["owners"]):
         key = person_key(owner.get("first_name"), owner.get("last_name"))
         matches = [value for value in result.identifiers if value.owner == key]
+        if any(item["field"] == f"owners.{index}.date_of_birth" for item in result.conflicts):
+            result.conflict(f"owners.{index}.ssn")
+            continue
         duplicate_names = (
             sum(
                 person_key(item.get("first_name"), item.get("last_name")) == key
@@ -782,7 +881,29 @@ def resolve_references(profile, application, result):
     selected = selected_identifiers(result)
     values = application.wire()
     for index, owner in enumerate(application.owners):
-        if owner.ssn is not None or not owner.ssn_ref:
+        key = person_key(owner.first_name, owner.last_name)
+        known = [
+            item
+            for item in result.draft["owners"]
+            if person_key(item.get("first_name"), item.get("last_name")) == key
+        ]
+        current = known[0] if len(known) == 1 else None
+        candidate = selected.get(key)
+        known_birth = current.get("date_of_birth") if current else None
+        if index > 0 and owner.date_of_birth is None and known_birth:
+            values["owners"][index]["date_of_birth"] = known_birth
+        if owner.ssn is not None:
+            continue
+        birth_conflict = (
+            owner.date_of_birth is not None
+            and known_birth
+            and owner.date_of_birth.isoformat() != known_birth
+        )
+        if not owner.ssn_ref:
+            # Hidden co-owner identity fields need not be typed twice when the
+            # same current file already establishes them. Unknown stays unknown.
+            if index > 0 and candidate is not None and not birth_conflict:
+                values["owners"][index]["ssn"] = candidate.value.get_secret_value()
             continue
         try:
             claims = jwt.decode(
@@ -792,13 +913,12 @@ def resolve_references(profile, application, result):
                 issuer="qc-quidity-prefill",
                 audience="quidity",
             )
-            key = person_key(owner.first_name, owner.last_name)
-            candidate = selected.get(key)
             if (
                 claims.get("sub") != str(profile.id)
                 or claims.get("owner") != key
                 or claims.get("environment") != quidity_client.environment()
                 or candidate is None
+                or birth_conflict
                 or not hmac.compare_digest(claims.get("fingerprint", ""), fingerprint(candidate))
             ):
                 raise ValueError

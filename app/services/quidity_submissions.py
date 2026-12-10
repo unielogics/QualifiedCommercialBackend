@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidTag
@@ -186,6 +187,14 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
                 409,
                 "This file already has a saved Quidity application. Retry that request without changing its details.",
             )
+    if source == "underwriting_action":
+        from app.services import quidity_prefill
+
+        canonical_view = await quidity_prefill.derive(
+            db, profile, await draft_for_profile(db, profile), canonical_only=True
+        )
+        payload["_canonical_baseline"] = canonical_view.draft
+    if current is not None:
         # A documented validation rejection is definitive. Ambiguous timeouts and
         # duplicate conflicts never unlock edits or receive a new idempotency key.
         current.encrypted_payload = await encrypt(profile.id, current.id, payload)
@@ -421,6 +430,24 @@ async def record_public_owners(db, profile, application):
         # Do not duplicate those values into ordinary ApplicationOwner columns.
         db.add(row)
     await db.flush()
+
+
+def public_business_state(application, description=None):
+    from app.services import business_profile
+
+    business = application.business
+    address = business.address
+    payload = SimpleNamespace(
+        business_street=", ".join(part for part in (address.line1, address.line2) if part),
+        business_city=address.city,
+        business_state=address.state,
+        business_zip=address.zip,
+        business_phone=business.phone,
+        business_description=description
+        if description and len(description) >= business_profile.MIN_DESCRIPTION
+        else None,
+    )
+    return business_profile.state_entry(payload)
 
 
 async def draft_for_profile(db, profile):
