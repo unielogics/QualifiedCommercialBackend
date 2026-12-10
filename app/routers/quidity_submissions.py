@@ -14,8 +14,10 @@ from app.db import get_db
 from app.deps import require_role
 from app.enums import Role
 from app.models.user import User
+from app.schemas.quidity_documents import DocumentSelectionWrite, DocumentSend
 from app.schemas.quidity_submission import ManualSubmission, SafeValidationRoute
 from app.services import application_profiles
+from app.services import quidity_documents as documents
 from app.services import quidity_submissions as service
 
 router = APIRouter(
@@ -29,6 +31,50 @@ Underwriter = Annotated[User, Depends(require_role(Role.SUPER_ADMIN, Role.LOAN_E
 async def read(profile_id: UUID, response: Response, db: Db, user: Underwriter):
     response.headers["Cache-Control"] = "no-store"
     profile = await application_profiles.load_profile(db, profile_id, user)
+    return await service.state(db, profile)
+
+
+@router.put("/{profile_id}/quidity/documents/selection")
+async def save_document_selection(
+    profile_id: UUID,
+    payload: DocumentSelectionWrite,
+    response: Response,
+    db: Db,
+    user: Underwriter,
+):
+    response.headers["Cache-Control"] = "no-store"
+    profile = await application_profiles.load_profile(db, profile_id, user)
+    await documents.save_selection(db, profile, payload)
+    await db.commit()
+    return await service.state(db, profile)
+
+
+@router.post("/{profile_id}/quidity/documents/send")
+async def send_documents(
+    profile_id: UUID,
+    payload: DocumentSend,
+    response: Response,
+    db: Db,
+    user: Underwriter,
+):
+    response.headers["Cache-Control"] = "no-store"
+    profile = await application_profiles.load_profile(db, profile_id, user)
+    await documents.queue_selected(
+        db, profile, expected_revision=payload.expected_revision
+    )
+    await db.commit()
+    # The durable worker drains committed uploads without tying a browser
+    # request to a potentially long multi-document provider operation.
+    return await service.state(db, profile)
+
+
+@router.post("/{profile_id}/quidity/refresh")
+@router.post("/{profile_id}/quidity/documents/reconcile")
+async def refresh_status(profile_id: UUID, response: Response, db: Db, user: Underwriter):
+    response.headers["Cache-Control"] = "no-store"
+    profile = await application_profiles.load_profile(db, profile_id, user)
+    await documents.refresh_provider(db, profile)
+    await db.commit()
     return await service.state(db, profile)
 
 

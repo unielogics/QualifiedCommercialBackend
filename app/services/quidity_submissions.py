@@ -241,6 +241,9 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
         readiness=readiness,
     )
     db.add(row)
+    from app.services import quidity_documents
+
+    await quidity_documents.bind_initial(db, profile, row)
     activity(
         db,
         profile,
@@ -337,6 +340,7 @@ async def dispatch(submission_id):
         identifier, profile_id = row.id, row.profile_id
         encrypted, key, environment = row.encrypted_payload, row.idempotency_key, row.environment
         await db.commit()
+
     failure, result, completion = None, None, None
     try:
         payload = await decrypt(profile_id, identifier, encrypted)
@@ -570,6 +574,8 @@ async def state(db, profile):
         missing = [".".join(str(x) for x in e["loc"]) or "owners" for e in exc.errors()]
         actual = validation
     _, readiness = vendor_projection(actual)
+    from app.services import quidity_documents
+
     return {
         "configured": quidity_client.configured() and secure_ssns.configured(),
         "environment": row.environment if row else quidity_client.environment(),
@@ -579,6 +585,7 @@ async def state(db, profile):
         "vendor_missing_fields": readiness["vendor_missing_fields"],
         "sources": result.sources,
         "conflicts": result.conflicts,
+        "documents": await quidity_documents.state(db, profile, row),
     }
 
 
