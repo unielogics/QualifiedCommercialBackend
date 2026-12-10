@@ -179,10 +179,15 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
     fingerprint = hashlib.sha256(canonical(payload)).hexdigest()
     _, readiness = vendor_projection(payload)
     status = "queued" if readiness["ready"] else "pending_completion"
+    same_body = current is not None and current.payload_hash == fingerprint
     if current is not None:
-        if current.payload_hash == fingerprint:
+        if same_body and not (
+            source == "underwriting_action"
+            and current.status == "pending_completion"
+            and current.attempts == 0
+        ):
             return current
-        if not can_correct(current):
+        if not same_body and not can_correct(current):
             raise HTTPException(
                 409,
                 "This file already has a saved Quidity application. Retry that request without changing its details.",
@@ -194,6 +199,13 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
             db, profile, await draft_for_profile(db, profile), canonical_only=True
         )
         payload["_canonical_baseline"] = canonical_view.draft
+    if same_body:
+        # Explicitly reaffirming an unattempted working capture refreshes its
+        # comparison baseline without changing the saved request or provider key.
+        current.encrypted_payload = await encrypt(profile.id, current.id, payload)
+        current.consent = consent_record(source, actor_id, audit)
+        await db.flush()
+        return current
     if current is not None:
         # A documented validation rejection is definitive. Ambiguous timeouts and
         # duplicate conflicts never unlock edits or receive a new idempotency key.

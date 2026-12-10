@@ -145,9 +145,10 @@ class Prefill:
     sources: dict = field(default_factory=dict)
     conflicts: list = field(default_factory=list)
     identifiers: list[Identifier] = field(default_factory=list, repr=False)
+    authoritative: set[str] = field(default_factory=set, repr=False)
 
     def offer(self, path, value, source):
-        if missing(value):
+        if path in self.authoritative or missing(value):
             return
         if missing(at(self.draft, path)):
             put(self.draft, path, value)
@@ -471,6 +472,8 @@ def restore_working_capture(result, row, saved, *, ein_blocked=False):
             elif current.get(key) == previous.get(key):
                 current[key] = copy.deepcopy(value)
                 result.sources[path] = source
+            else:
+                result.authoritative.add(path)
 
     for section in ("business", "contact", "loan"):
         overlay(
@@ -828,7 +831,9 @@ def selected_identifiers(result):
     for index, owner in enumerate(result.draft["owners"]):
         key = person_key(owner.get("first_name"), owner.get("last_name"))
         matches = [value for value in result.identifiers if value.owner == key]
-        if any(item["field"] == f"owners.{index}.date_of_birth" for item in result.conflicts):
+        if f"owners.{index}.date_of_birth" in result.authoritative or any(
+            item["field"] == f"owners.{index}.date_of_birth" for item in result.conflicts
+        ):
             result.conflict(f"owners.{index}.ssn")
             continue
         duplicate_names = (

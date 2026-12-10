@@ -655,6 +655,22 @@ async def test_pending_manual_working_capture_survives_readback_but_later_canoni
     assert current["draft"]["owners"][0]["ownership_percentage"] == 70
     assert current["draft"]["loan"]["amount_requested"] == 45000
     assert (await service.latest(db, profile.id)).payload_hash == frozen
+    previous_key = row.idempotency_key
+    reaffirmed = await service.enqueue(
+        db, profile, QuidityCapture.model_validate(capture), source="underwriting_action"
+    )
+    await db.commit()
+    assert reaffirmed.payload_hash == frozen and reaffirmed.idempotency_key == previous_key
+    view = await service.state(db, profile)
+    assert view["draft"]["loan"]["amount_requested"] == 25000
+    assert view["draft"]["owners"][0]["ownership_percentage"] == 60
+    owner.email = None
+    owner.phone = None
+    owner.dob = None
+    await db.commit()
+    cleared = (await service.state(db, profile))["draft"]["owners"][0]
+    assert not cleared["email"] and not cleared["phone"] and not cleared["date_of_birth"]
+    assert not cleared["ssn_on_file"]
     owner.archived_at = datetime.now(UTC)
     await db.commit()
     assert (await service.state(db, profile))["draft"]["owners"] == []
