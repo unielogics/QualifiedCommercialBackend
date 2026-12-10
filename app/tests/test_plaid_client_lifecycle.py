@@ -233,6 +233,29 @@ async def test_statement_download_requires_a_pdf(monkeypatch):
         await plaid_client.statements_download("access-production", "statement-1")
 
 
+@pytest.mark.asyncio
+async def test_statements_refresh_requests_only_the_recent_refresh_window(monkeypatch):
+    calls = []
+
+    class FixedDate(plaid_client.date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 9)
+
+    async def fake_post(path, payload):
+        calls.append((path, payload))
+
+    monkeypatch.setattr(plaid_client, "date", FixedDate)
+    monkeypatch.setattr(plaid_client, "_post", fake_post)
+
+    await plaid_client.statements_refresh("access-1")
+
+    assert calls == [(
+        "/statements/refresh",
+        {"access_token": "access-1", "start_date": "2026-11-09", "end_date": "2026-12-09"},
+    )]
+
+
 def test_production_environment_never_uses_the_sandbox_host():
     assert plaid_client.environment() == "production"
     assert plaid_client._base() == "https://production.plaid.com"

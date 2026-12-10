@@ -214,6 +214,9 @@ async def start(db, payload, request):
     await db.flush()
     profile = await core.profiles_service.provision_profile_for_intake(db, intake)
     profile.underwriting_status = "screening"
+    if mobile_flow:
+        # The initial Playbook connection authorizes data for the forecast.
+        profile.plaid_statements_enabled = False
     db.add(Activity(client_id=client.id, actor_label="public_blueprint", kind="blueprint.screening_created",
                     summary="Created a Screening file for a capital blueprint", payload={"intake_id": str(intake.id)}))
     await onboarding_consent.record_choices(db, profile, phone=intake.phone, consenter_name=intake.full_name,

@@ -26,6 +26,7 @@ from app.models.application_profile import (
 
 PlaidItem = DealerPlaidItem | ApplicationPlaidItem
 PRODUCT_ORDER = ("assets", "statements")
+PRODUCT_UPDATE_REASONS = {"add_assets", "add_statements", "add_products"}
 
 
 class InvalidPlaidPolicy(ValueError):
@@ -142,36 +143,38 @@ async def for_item(
     return await for_profile(db, owner)
 
 
-async def has_required_consent(
-    db: AsyncSession,
-    item: PlaidItem,
-    policy: PlaidProductPolicy,
-) -> bool:
-    if isinstance(item, DealerPlaidItem):
-        from app.dealer_os.services import bank_consent
+async def consented_products(db: AsyncSession, item: PlaidItem) -> list[str]:
+    """Read the owner's active consent independently of the file's preferences."""
+    from app.dealer_os.services import bank_consent
 
-        return await bank_consent.has_consent(
-            db, item.dealer_id, policy.selected_products
-        )
-    row = (
-        await db.execute(
-            select(ApplicationBankConsent)
-            .where(
-                ApplicationBankConsent.profile_id == item.profile_id,
-                ApplicationBankConsent.granted.is_(True),
-                ApplicationBankConsent.revoked_at.is_(None),
+    if isinstance(item, DealerPlaidItem):
+        consent = await bank_consent.state(db, item.dealer_id)
+        if not consent.granted:
+            return []
+        version, scope = consent.version, consent.product_scope
+    else:
+        row = (
+            await db.execute(
+                select(ApplicationBankConsent)
+                .where(
+                    ApplicationBankConsent.profile_id == item.profile_id,
+                    ApplicationBankConsent.granted.is_(True),
+                    ApplicationBankConsent.revoked_at.is_(None),
+                )
+                .order_by(ApplicationBankConsent.created_at.desc())
+                .limit(1)
             )
-            .order_by(ApplicationBankConsent.created_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        return False
-    required = set(policy.selected_products)
-    version_allowed = row.disclosure_version == "2026-09-02-products-v1" or (
-        row.disclosure_version == "2026-08-24-assets-v1" and required <= {"assets"}
-    )
-    return version_allowed and required <= set(row.product_scope or [])
+        ).scalar_one_or_none()
+        if row is None:
+            return []
+        version, scope = row.disclosure_version, row.product_scope
+
+    products = _clean_products(scope)
+    if version == bank_consent.BANK_DISCLOSURE_VERSION:
+        return products
+    if version == "2026-08-24-assets-v1":
+        return [product for product in products if product == "assets"]
+    return []
 
 
 def item_products(item: PlaidItem) -> list[str]:
@@ -190,6 +193,24 @@ def pending_products(item: PlaidItem, policy: PlaidProductPolicy) -> list[str]:
         for value in policy.selected_products
         if value not in initialized and value not in unavailable
     ]
+
+
+def refresh_policy(
+    item: PlaidItem, policy: PlaidProductPolicy, granted: Iterable[str]
+) -> PlaidProductPolicy:
+    """Keep already authorized products refreshable when another is requested."""
+    selected = set(policy.selected_products) - set(unavailable_products(item))
+    permitted = set(granted) & set(item_products(item))
+    missing = selected - permitted
+    if item.update_mode_reason is None or item.update_mode_reason in PRODUCT_UPDATE_REASONS:
+        item.update_mode_reason = update_reason(missing)
+        if missing and item.status == "error":
+            # A transient refresh failure does not retire an otherwise healthy
+            # product while the owner considers an added permission.
+            item.status = "active"
+            item.error = None
+    allowed = selected & permitted
+    return PlaidProductPolicy("assets" in allowed, "statements" in allowed)
 
 
 def mark_optional_statements_unavailable(
@@ -218,7 +239,13 @@ def authorization_state(item: PlaidItem, policy: PlaidProductPolicy) -> str:
         return "removed"
     if item.plaid_products_checked_at is None:
         return "checking"
-    if pending_products(item, policy):
+    selected = set(policy.selected_products)
+    reason = getattr(item, "update_mode_reason", None)
+    if pending_products(item, policy) or (
+        (reason == "add_assets" and "assets" in selected)
+        or (reason == "add_statements" and "statements" in selected)
+        or (reason == "add_products" and bool(selected))
+    ):
         return "client_authorization_required"
     if set(unavailable_products(item)) & set(policy.selected_products):
         return "fallback_required"
