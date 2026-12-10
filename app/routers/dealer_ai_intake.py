@@ -8574,13 +8574,16 @@ async def _complete_upload(
     # Queue this file (and any files extracted from it as a zip) for background
     # analysis so the review composes from a warm per-file cache.
     try:
-        await _reconcile_completed_bucket_file(
-            db,
-            file,
-            request,
-            actor_name=actor_name,
-            actor_email=actor_email,
-        )
+        from app.services.blueprint_mobile import PHOTO_SOURCE
+
+        if file.source_detail != PHOTO_SOURCE:
+            await _reconcile_completed_bucket_file(
+                db,
+                file,
+                request,
+                actor_name=actor_name,
+                actor_email=actor_email,
+            )
     except Exception:  # noqa: BLE001
         log.exception("enqueue file analysis failed intake=%s file=%s", intake.id, file.id)
     # One timeline line for the upload itself; files extracted from a zip

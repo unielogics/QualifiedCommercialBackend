@@ -118,6 +118,7 @@ def tax_suggestions(rows, answers, *, business_name=None):
         if period_conflict:
             reasons.append("conflicting_period")
         aliases = {"annual_revenue": ("gross_receipts", "gross_receipts_or_sales", "annual_revenue", "revenue"),
+                   "cost_of_goods_sold": ("cost_of_goods_sold", "total_cost_of_goods_sold"),
                    "tax_income": PROFIT_KEYS.get(form, ()), "interest": ("interest", "interest_expense", "interest_deduction", "interest_paid"),
                    "depreciation": ("depreciation", "depreciation_expense", "depreciation_current", "current_year_depreciation", "depreciation_current_year"),
                    "amortization": ("amortization", "amortization_expense", "amortization_current", "current_year_amortization", "amortization_current_year", "amortization_within_other_deductions")}

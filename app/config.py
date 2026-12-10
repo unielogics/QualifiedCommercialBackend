@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     capital_app_url: str = "https://capital.qualifiedcommercial.com"
     public_api_url: str = "https://api.qualifiedcommercial.com"
     resource_marketing_url: str = "https://qualifiedcommercial.com"
+    blueprint_mobile_enabled: bool = False
+    blueprint_plaid_redirect_uri: str = ""
+    blueprint_turnstile_site_key: str = ""
+    blueprint_turnstile_secret_key: str = ""
 
     # Clerk (auth)
     clerk_secret_key: str = ""

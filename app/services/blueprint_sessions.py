@@ -17,7 +17,7 @@ from app.models.application_profile import ApplicationProfile, ApplicationProgra
 from app.models.bucket import Bucket, BucketRequestedDocument, BucketUploadLink
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.services import resource_assessments
+from app.services import blueprint_verification, resource_assessments
 
 _STARTS: dict[str, float] = {}
 _RESUMES: dict[str, float] = {}
@@ -42,6 +42,7 @@ def token_for(intake, *, nonce=None):
 def _stamp(payload):
     record = payload.model_dump(mode="json")
     # Old clients omitted this field and always requested delivery. Keep their retry stamp valid.
+    record.pop("bot_token", None)
     if record.get("email_delivery_requested") is True:
         record.pop("email_delivery_requested")
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
@@ -66,6 +67,10 @@ def state_for(intake, profile, link, token=None):
               "answers": data.get("answers", {}), "current_step": data.get("current_step", 1),
               "room_pin_setup_required": client_room.passcode_needs_setup(link),
               "room_url": client_room.room_url(link.token), "locale": str(intake.preferred_language or "en")}
+    if blueprint_verification.mobile(intake):
+        result["verification"] = blueprint_verification.public_state(intake)
+        if not result["verification"]["sms_verified"] or result["room_pin_setup_required"]:
+            result["room_url"] = None
     if token is not None:
         result["blueprint_token"] = token
     return result
@@ -127,6 +132,16 @@ async def start(db, payload, request):
         token = token_for(existing)
         intake, profile, link = await authorize(db, token)
         return state_for(intake, profile, link, token)
+    mobile_flow = payload.answers.get("public_flow_version") == 3
+    mobile_enabled = blueprint_verification.configuration()["enabled"]
+    if mobile_flow and not mobile_enabled:
+        raise HTTPException(503, "Mobile playbook access is temporarily unavailable.")
+    if mobile_enabled:
+        if not mobile_flow:
+            raise HTTPException(409, {"code": "blueprint_refresh_required", "message": "Refresh for the current playbook."})
+        if payload.answers.get("business_age_band") not in ("2_to_4", "5_plus"):
+            raise HTTPException(422, "The playbook is for businesses operating at least two years.")
+        await blueprint_verification.require_bot_check(payload.bot_token, "playbook_start", request, payload.idempotency_key)
     core._throttle_or_429(_STARTS, request_context.client_ip(request) or "unknown", 10,
                          "Please wait before starting another blueprint.")
     duplicate = (await db.execute(select(PublicUnderwritingIntake.id).where(
@@ -161,8 +176,10 @@ async def start(db, payload, request):
                             allow_multiple_sessions=True, can_use_ai_chat=True, can_view_ai_tasks=True, expires_at=None)
     client_room._store_passcode(link, client_room._generate_passcode())
     db.add(link)
-    for key, label in (("business_tax_return", "Most recently filed business tax return"),
-                       ("bank_statements", "Business bank evidence")):
+    requirements = [("business_tax_return", "Most recently filed business tax return")]
+    if not mobile_flow:
+        requirements.append(("bank_statements", "Business bank evidence"))
+    for key, label in requirements:
         db.add(BucketRequestedDocument(bucket_id=bucket.id, name=label, category="financials",
                requirement_key=key, required=False, allow_multiple_files=True, status="requested", is_custom=False))
     await db.flush()
@@ -170,11 +187,15 @@ async def start(db, payload, request):
     choices = {"email_marketing_consent": payload.email_marketing_consent,
                "lending_updates_consent": payload.lending_updates_consent,
                **onboarding_consent.choices_record(payload, email=email)}
-    first_step = 4 if payload.answers.get("public_flow_version") == 2 else 1
+    first_step = 4 if payload.answers.get("public_flow_version") in (2, 3) else 1
     data = {"version": 1, "revision": 1, "current_step": first_step, "answers": payload.answers,
             "start_stamp": _stamp(payload), "owns_client_contact": owns_client,
             "created_at": now.isoformat(), "updated_at": now.isoformat(),
             "token_nonce": secrets.token_hex(16), "token_expires_at": (now + timedelta(days=TOKEN_DAYS)).isoformat()}
+    if mobile_flow:
+        data["mobile"] = True
+        data["answers"] = {key: value for key, value in payload.answers.items()
+                            if key not in ("forecast_confirmed_fingerprint", "forecast_cpa_review", "business_age_years")}
     intake = PublicUnderwritingIntake(id=identifier, client_id=client.id, bucket_id=bucket.id,
               bucket_upload_link_id=link.id, token_hash="pending:" + identifier.hex,
               variant="main_street_v1", status="collecting", outcome_status="screening",
@@ -198,11 +219,12 @@ async def start(db, payload, request):
     await onboarding_consent.record_choices(db, profile, phone=intake.phone, consenter_name=intake.full_name,
                                           payload=payload, request=request, entry="saving a capital blueprint")
     from app.services import email_marketing
-    await email_marketing.enroll(db, email=email, consent=payload.email_marketing_consent,
-        source="capital_blueprint", program="term_loan", outcome="resource_requested", client_id=client.id,
-        intake_id=intake.id, locale=payload.locale)
+    if not mobile_flow:
+        await email_marketing.enroll(db, email=email, consent=payload.email_marketing_consent,
+            source="capital_blueprint", program="term_loan", outcome="resource_requested", client_id=client.id,
+            intake_id=intake.id, locale=payload.locale)
     await db.commit()
-    if payload.sms_transactional_consent:
+    if payload.sms_transactional_consent and not mobile_flow:
         # Claim before provider handoff. A repeated start never texts twice.
         claim = Activity(id=uuid5(identifier, "confirmation_sms"), client_id=client.id,
             actor_label="public_blueprint", kind="blueprint.confirmation_sms",
@@ -230,6 +252,15 @@ async def save_authorized(db, intake, profile, link, payload):
     data = dict(blueprint_data(intake))
     _reject_revision(data, payload.expected_revision)
     answers = {**data.get("answers", {}), **payload.answers}
+    mobile_flow = blueprint_verification.mobile(intake)
+    if mobile_flow:
+        answers["public_flow_version"] = 3
+        answers.pop("business_age_years", None)
+        if answers.get("business_age_band") not in ("2_to_4", "5_plus"):
+            raise HTTPException(422, "Choose a business age of two years or more.")
+        for key in ("forecast_confirmed_fingerprint", "forecast_cpa_review"):
+            if payload.answers.get(key) is not None:
+                raise HTTPException(422, "Review and confirm this forecast in your private room.")
     resource_assessments.validate_json_object(answers)
     # Unknown is preserved as null; no debt or credit value is invented here.
     for key in ("has_term_loans", "more_than_two_mcas"):
@@ -263,6 +294,13 @@ async def save_authorized(db, intake, profile, link, payload):
         data["current_step"] = payload.current_step
     if payload.contact is not None:
         changes = payload.contact.model_dump(exclude_unset=True)
+        if mobile_flow:
+            state = dict(data.get("verification") or {})
+            for contact_key, channel in (("phone", "sms"), ("email", "email")):
+                if contact_key in changes and changes[contact_key] != getattr(intake, contact_key):
+                    for key in (channel, f"{channel}_verified", *(("recovery",) if channel == "sms" else ())):
+                        state.pop(key, None)
+            data["verification"] = state
         if any(changes.get(k, "valid") is None for k in ("name", "email", "phone")):
             raise HTTPException(422, "Name, email, and phone are required for blueprint delivery.")
         for source, target in (("name", "full_name"), ("email", "email"), ("phone", "phone"), ("business_name", "business_name")):
@@ -294,14 +332,20 @@ async def room(db, payload, request):
     result = await core._secure_room_handoff(db, loaded, request, tab="blueprint", new_passcode=payload.secure_room_pin)
     # Do not disclose a server-generated PIN. The client must choose their own.
     result.room_code = None
+    if blueprint_verification.mobile(intake):
+        return state_for(intake, _profile, _link)
     return result
 
 
-async def resume(db, email, request):
+async def resume(db, email, request, bot_token=None):
     from app import request_context
     from app.config import get_settings
     from app.routers import dealer_ai_intake as core
     from app.services.messaging import outbox
+    protected = blueprint_verification.configuration()["enabled"]
+    if protected:
+        await blueprint_verification.require_bot_check(bot_token, "playbook_resume", request)
+    recovery_handle = secrets.token_urlsafe(24)
     core._throttle_or_429(_RESUMES, request_context.client_ip(request) or "unknown", 30,
                          "Please wait before requesting another access email.")
     intake = (await db.execute(select(PublicUnderwritingIntake).where(
@@ -309,6 +353,15 @@ async def resume(db, email, request):
         PublicUnderwritingIntake.intake_state["experience_mode"].astext == "blueprint",
         PublicUnderwritingIntake.archived_at.is_(None)).order_by(PublicUnderwritingIntake.created_at.desc())
         .limit(1).with_for_update())).scalar_one_or_none()
+    if intake and blueprint_verification.mobile(intake):
+        if not protected:
+            raise HTTPException(503, "Playbook recovery is temporarily unavailable.")
+        try:
+            recovery_handle = await blueprint_verification.issue(db, intake, None, "recovery", request)
+        except HTTPException as error:
+            if error.status_code not in (422, 429, 503):
+                raise
+        return {"status": "received", "recovery_id": recovery_handle}
     if intake:
         data = dict(blueprint_data(intake))
         # A public resume request must not log the owner out of an active session.
@@ -330,7 +383,27 @@ async def resume(db, email, request):
             artifact_locale=locale, secrets=(token,))
         await outbox.deliver_email(db, draft, context="blueprint_resume", template_key="blueprint_resume",
                                   subject=outbox.Subject(client_id=intake.client_id, intake_id=intake.id), durable_handoff=True)
+    if protected:
+        return {"status": "received", "recovery_id": recovery_handle}
     return {"status": "received", "message": "If a saved blueprint matches, its access link will be emailed to the saved recipient."}
+
+
+async def recover(db, handle, code):
+    intake = (await db.execute(select(PublicUnderwritingIntake).where(
+        PublicUnderwritingIntake.intake_state["blueprint"]["verification"]["recovery"]["handle"].astext == handle,
+        PublicUnderwritingIntake.archived_at.is_(None),
+    ).with_for_update())).scalar_one_or_none()
+    if intake is None or not blueprint_verification.mobile(intake):
+        raise HTTPException(403, "The code could not be verified.")
+    await blueprint_verification.verify(db, intake, "recovery", code, handle)
+    data = dict(blueprint_data(intake))
+    data.update(resume_token_nonce=secrets.token_hex(16),
+                resume_token_expires_at=(datetime.now(UTC) + timedelta(days=TOKEN_DAYS)).isoformat())
+    intake.intake_state = {**intake.intake_state, "blueprint": data}
+    token = token_for(intake, nonce=data["resume_token_nonce"])
+    intake, profile, link = await authorize(db, token)
+    await db.commit()
+    return state_for(intake, profile, link, token)
 
 
 async def change_type(db, intake_id, payload, request, user):

@@ -117,6 +117,9 @@ def _month_facts(month: dict) -> dict:
         "negative_balance_dates": month.get("negative_balance_dates"),
         "low_daily_balance": month.get("low_daily_balance"),
         "nsf_or_overdraft_count": month.get("nsf_count"),
+        **{key: month[key] for key in ("eligible_deposits", "excluded_deposits", "unclassified_deposits",
+                                      "identified_customer_receipts", "transfer_deposits", "loan_proceeds_deposits",
+                                      "owner_contribution_deposits") if key in month},
     }
 
 

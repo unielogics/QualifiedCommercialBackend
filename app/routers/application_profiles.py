@@ -4075,6 +4075,11 @@ async def _public_application_room(
                 "Use of funds is not enabled for this room yet. Ask your team to open the funding file.",
             )
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Application banking is not enabled for this room")
+    if getattr(profile, "intake_id", None) and getattr(profile, "underwriting_status", None) == "screening":
+        from app.services.blueprint_verification import require_sms
+
+        intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+        require_sms(intake)
     return link, profile
 
 
@@ -4922,6 +4927,10 @@ async def public_application_room_exchange(
     policy = plaid_policy.from_owner(profile)
     if not await _application_consent_granted(db, profile.id, policy.selected_products):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Bank authorization is required")
+    return await _exchange_application_room_plaid(db, profile, link, policy, payload, background)
+
+
+async def _exchange_application_room_plaid(db, profile, link, policy, payload, background):
     try:
         access_token, plaid_item_id = await plaid_client.exchange_public_token(payload.public_token)
     except plaid_client.PlaidUnavailable as exc:
