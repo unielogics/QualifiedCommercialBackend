@@ -4177,14 +4177,15 @@ async def request_upload_init(
         await db.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid access code")
     client_room.require_passcode_setup(link)
-    from app.services.blueprint_verification import mobile as is_mobile_playbook
+    if (getattr(link.bucket, "ai_context", None) or {}).get("experience_mode") == "blueprint":
+        from app.services.blueprint_verification import mobile as is_mobile_playbook
 
-    intake = (await db.execute(select(PublicUnderwritingIntake).where(
-        PublicUnderwritingIntake.bucket_upload_link_id == link.id,
-        PublicUnderwritingIntake.archived_at.is_(None),
-    ).limit(1))).scalar_one_or_none()
-    if is_mobile_playbook(intake):
-        raise HTTPException(422, "Use the tax-photo option in the private playbook.")
+        intake = (await db.execute(select(PublicUnderwritingIntake).where(
+            PublicUnderwritingIntake.bucket_upload_link_id == link.id,
+            PublicUnderwritingIntake.archived_at.is_(None),
+        ).limit(1))).scalar_one_or_none()
+        if is_mobile_playbook(intake):
+            raise HTTPException(422, "Use the tax-photo option in the private playbook.")
     if payload.requested_document_id:
         req = await db.get(BucketRequestedDocument, payload.requested_document_id)
         if (

@@ -589,6 +589,22 @@ def _pdf_bank(b, report):
             b.paragraph("- " + label, size=9.2)
     if report.get("mobile"):
         sourced = (report.get("facts") or {}).get("bank_months") or []
+        deposits = [
+            (t("Identified customer receipts", "Cobros identificados"), ("identified_customer_receipts", "eligible_deposits"), TEAL),
+            (t("Transfers", "Transferencias"), ("transfer_deposits",), NAVY),
+            (t("Borrowed funds", "Fondos prestados"), ("loan_proceeds_deposits",), MUTED),
+            (t("Owner contributions", "Aportes del titular"), ("owner_contribution_deposits",), GOLD),
+            (t("Unclassified", "Sin clasificar"), ("unclassified_deposits",), LINE),
+        ]
+        breakdown = []
+        for label, keys, color in deposits:
+            values = [next((row[key] for key in keys if _numeric(row.get(key))), None) for row in sourced]
+            if values and all(value is not None for value in values):
+                breakdown.append((label, sum(values), color))
+        if any(amount > 0 for _, amount, _ in breakdown):
+            b.bars(t("Deposit source breakdown", "Origen de los depósitos"), breakdown,
+                   t("Amounts cover the displayed account and period. Unclassified deposits await reconciliation.",
+                     "Los montos corresponden a esta cuenta y período. Los depósitos sin clasificar quedan pendientes."))
         metrics = ("withdrawals", "average_daily_balance", "negative_balance_days", "nsf_count", "unclassified_deposits")
         if any(_numeric(row.get(key)) for row in sourced for key in metrics):
             def bank_cell(row, key):
@@ -870,8 +886,16 @@ def _pdf_funding_gap(b, report):
         b.label(name + " · " + label)
         b.paragraph(f"Policy {result['criteria_version']} | Terms {result['terms_version']}", size=8, color=MUTED)
         if not terms:
-            b.paragraph(t("Range pending. Confirm the program’s remaining requirements in the preparation plan.",
-                          "Rango pendiente. Confirme los requisitos restantes del programa en el plan."), size=8.7)
+            limits = result.get("published_amount_limits") or {}
+            minimum, maximum = limits.get("minimum"), limits.get("maximum")
+            if _numeric(requested) and _numeric(minimum) and _numeric(maximum) and not minimum <= requested <= maximum:
+                b.paragraph(t("The goal falls outside this program’s published limits.",
+                              "La meta está fuera de los límites publicados del programa."), size=8.7)
+            else:
+                b.paragraph(t("Range pending. Confirm the program’s remaining requirements in the preparation plan.",
+                              "Rango pendiente. Confirme los requisitos restantes del programa en el plan."), size=8.7)
+                for reason in (result.get("missing_information") or result.get("screening_reasons") or [])[:3]:
+                    b.paragraph(reason, size=8, color=MUTED, gap=5)
             continue
         two_year = next((row for row in terms if row["months"] == 24), None)
         if two_year and _numeric(two_year.get("cash_gap")) and two_year["cash_gap"] > 0:

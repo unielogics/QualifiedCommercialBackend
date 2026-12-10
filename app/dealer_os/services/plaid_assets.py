@@ -113,15 +113,20 @@ def _merge_document_evidence_month(
 
 def classify_playbook_inflows(transactions):
     """Recognize explicit settlement and non-sales descriptions. Leave other credits unclassified."""
-    classes = dict.fromkeys(("eligible_deposits", "excluded_deposits", "unclassified_deposits"), 0.0)
+    sales = ("eligible_deposits", "unclassified_deposits")
+    non_sales = ("transfer_deposits", "loan_proceeds_deposits", "owner_contribution_deposits")
+    classes = dict.fromkeys((*sales, *non_sales), 0.0)
     for row in transactions:
         amount = row["amount"]
         if amount <= 0:
             continue
         label = row["description"].casefold()
-        if any(marker in label for marker in ("internal transfer", "account transfer", "transfer from ",
-                                               "loan proceeds", "owner contribution", "capital contribution")):
-            category = "excluded_deposits"
+        if any(marker in label for marker in ("internal transfer", "account transfer", "transfer from ")):
+            category = "transfer_deposits"
+        elif "loan proceeds" in label:
+            category = "loan_proceeds_deposits"
+        elif "owner contribution" in label or "capital contribution" in label:
+            category = "owner_contribution_deposits"
         elif any(marker in label for marker in ("stripe payout", "square payout", "shopify payout",
                                                  "merchant settlement", "merchant card deposit")):
             category = "eligible_deposits"
@@ -130,6 +135,7 @@ def classify_playbook_inflows(transactions):
         classes[category] += amount
     for category in classes:
         classes[category] = round(classes[category], 2)
+    classes["excluded_deposits"] = round(sum(classes[key] for key in non_sales), 2)
     if classes["unclassified_deposits"]:
         # A subtotal of identified receipts cannot stand in for the full month's eligible deposits.
         classes["identified_customer_receipts"] = classes.pop("eligible_deposits")

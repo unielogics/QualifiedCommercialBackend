@@ -4075,7 +4075,7 @@ async def _public_application_room(
                 "Use of funds is not enabled for this room yet. Ask your team to open the funding file.",
             )
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Application banking is not enabled for this room")
-    if profile.intake_id:
+    if getattr(profile, "intake_id", None) and getattr(profile, "underwriting_status", None) == "screening":
         from app.services.blueprint_verification import require_sms
 
         intake = await db.get(PublicUnderwritingIntake, profile.intake_id)

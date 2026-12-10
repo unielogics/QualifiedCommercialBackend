@@ -86,7 +86,8 @@ def bank_and_contact_suggestions(rows, answers):
             entry = {"month": month,
                      "deposits": _number(_value(raw, "total_deposits_and_credits", "total_deposits", "deposits")),
                      "withdrawals": _number(_value(raw, "total_withdrawals_and_debits", "total_withdrawals", "withdrawals")),
-                     **{key: raw[key] for key in ("cost_of_goods_sold_cash", "operating_expenses_cash", "unclassified_deposits", "identified_customer_receipts")
+                     **{key: raw[key] for key in ("cost_of_goods_sold_cash", "operating_expenses_cash", "unclassified_deposits", "identified_customer_receipts",
+                                   "transfer_deposits", "loan_proceeds_deposits", "owner_contribution_deposits")
                         if _number(raw.get(key)) is not None},
                      "average_daily_balance": _number(_value(raw, "average_daily_balance", "average_ledger_balance")),
                      "negative_balance_days": _number(_value(raw, "negative_balance_days", "negative_days")),
