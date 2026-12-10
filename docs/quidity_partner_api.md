@@ -29,11 +29,11 @@ Coordinated release order: deploy migration/backend with the public flag false; 
 
 ## Use of funds
 
-The public Fast Working Capital Loan form sends the applicant's selections as the optional top-level `use_of_funds` array. It uses Quidity's existing purpose values. The applicant's primary selection must be in the array and is the single `quidity_application.loan.purpose` sent to Quidity. The full array and primary selection are retained in the internal loan application facts. Older requests can still send the single purpose without the array.
+The public UltraFlex Term Loan form sends the applicant's selections as the optional top-level `use_of_funds` array. It uses Quidity's existing purpose values. The applicant's primary selection must be in the array and is the single `quidity_application.loan.purpose` sent to Quidity. The full array and primary selection are retained in the internal loan application facts. Older requests can still send the single purpose without the array.
 
 ## Business details from EIN
 
-The Fast Working Capital Loan form can use [Middesk Smart Populate](https://docs.middesk.com/accelerate-onboarding/smart-populate) for an applicant-initiated lookup. The applicant confirms or edits the business details before application submission. The server sends the EIN alone and returns only supported business fields. A formation date is informational and the applicant supplies their actual business start date. Manual entry is available if the lookup is unavailable or returns no match.
+The UltraFlex Term Loan form can use [Middesk Smart Populate](https://docs.middesk.com/accelerate-onboarding/smart-populate) for an applicant-initiated lookup. The applicant confirms or edits the business details before application submission. The server sends the EIN alone and returns only supported business fields. A formation date is informational and the applicant supplies their actual business start date. Manual entry is available if the lookup is unavailable or returns no match.
 
 Confirm Smart Populate access, pricing and expected request volume with Middesk before activating. Add `MIDDESK_PREFILL_API_KEY` to the backend's `qcbackend/prod` secret using the production key with Smart Populate access. Set `MIDDESK_PREFILL_ENABLED=true` in the same secret and deploy or restart the backend through the normal release process. The public form checks backend availability before showing the lookup. It uses the existing public Quidity form flag and requires no new frontend environment variable.
 

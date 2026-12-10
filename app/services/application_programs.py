@@ -4273,7 +4273,7 @@ async def get_program_readiness(
             ProgramReadinessItem(
                 selection_id=selection.id,
                 program_key=selection.program_key,
-                program_name=selection.program_name,
+                program_name=program_catalog.program_display_name(selection.program_key, selection.program_name),
                 complete=bool(required_keys) and not blocking and not qualification_blocking,
                 completion_percent=percent,
                 required_count=len(required_keys),
@@ -4452,7 +4452,7 @@ async def get_program_readiness(
             ApplicationProgramSelectionRead(
                 id=item.id,
                 program_key=item.program_key,
-                program_name=item.program_name,
+                program_name=program_catalog.program_display_name(item.program_key, item.program_name),
                 playbook_id=item.playbook_id,
                 playbook_version=item.playbook_version,
                 source=item.source,

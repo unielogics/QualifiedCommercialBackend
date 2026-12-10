@@ -520,7 +520,7 @@ def _document_progress(bucket: Bucket | None) -> UnifiedDocumentProgress:
 
 def _program_tags_for_intake(intake: PublicUnderwritingIntake) -> list[str]:
     tags = [_titleize(_variant_vertical(intake.variant))]
-    names = [item["name"] for item in funding_requests.requested_programs(intake) if item.get("name")]
+    names = [item["name"] for item in funding_requests.requested_programs_for_display(intake) if item.get("name")]
     if len(names) > 1:
         tags.extend(names)
     elif intake.loan_purpose:

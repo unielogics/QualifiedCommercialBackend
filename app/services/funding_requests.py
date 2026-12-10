@@ -24,6 +24,7 @@ from app.models.funding_request import FundingRequestChange
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.schemas.funding_request import FundingRequestPatch, FundingRequestRead
+from app.services import funding_programs
 from app.services.financial_snapshot_objects import snapshot_object, sql_mark_snapshot
 
 EDIT_ROLES = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
@@ -36,6 +37,16 @@ def requested_programs(intake: PublicUnderwritingIntake) -> list[dict]:
     if not isinstance(snapshots, list):
         snapshots = [state.get("requested_funding_program")]
     return [item for item in snapshots if isinstance(item, dict) and item]
+
+
+def requested_program_for_display(snapshot: dict) -> dict:
+    name = snapshot.get("name")
+    display_name = funding_programs.program_display_name(snapshot.get("program_key") or snapshot.get("key"), name)
+    return {**snapshot, "name": display_name} if display_name != name else snapshot
+
+
+def requested_programs_for_display(intake: PublicUnderwritingIntake) -> list[dict]:
+    return [requested_program_for_display(item) for item in requested_programs(intake)]
 
 
 def require_editor(user: User) -> None:
