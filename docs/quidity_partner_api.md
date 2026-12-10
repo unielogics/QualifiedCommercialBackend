@@ -37,7 +37,7 @@ Owner SSNs are never returned. The view supplies only masked last four digits an
 
 ## Delivery guarantees and status
 
-`enqueue` is transaction-aware and never commits or calls Quidity. Its caller must create the internal application and delivery row in the same transaction, commit, then invoke `dispatch`; periodic `drain_pending` recovers queued work and expired leases after restarts. Snapshots use AES-GCM with a per-file key held outside PostgreSQL in private SSE-KMS storage. Payloads are decrypted only for authorized private reads (SSN/EIN removed) or delivery.
+`enqueue` is transaction-aware and never commits or calls Quidity. Its caller must create the internal application and delivery row in the same transaction, commit, then invoke `dispatch`; periodic `drain_pending` recovers queued work and expired leases after restarts. Snapshots use AES-GCM with a per-file key held outside PostgreSQL in private SSE-KMS storage. Payloads are decrypted only for authorized file/environment-scoped prefill or delivery. Full SSNs stay server-side; the private view exposes only their masked last four and opaque references. Trusted business EINs are reused through the existing guarded read convention.
 
 For the new public form, SSNs, owner dates of birth and home addresses remain exclusively in that encrypted snapshot. Canonical owner rows receive only names, contact details and ownership percentages; DOB/address are not duplicated into ordinary owner columns. The protected Quidity drawer can display DOB/address after decrypting the snapshot for an authorized underwriter. This change does not alter the platform's existing storage architecture for identifiers previously collected through other workflows.
 

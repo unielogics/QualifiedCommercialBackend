@@ -181,7 +181,9 @@ async def current_sources(db, profile):
     by_id = {
         file.id: file
         for file in files
-        if file.deleted_at is None and file.status == "uploaded" and file.content_hash
+        if file.deleted_at is None
+        and file.status == "uploaded"
+        and re.fullmatch(r"[a-fA-F0-9]{64}", file.content_hash or "")
     }
     if not by_id:
         return []
@@ -206,6 +208,7 @@ async def current_sources(db, profile):
         (by_id[identifier], row)
         for identifier, row in latest.items()
         if row.status == "completed"
+        and row.bucket_id == by_id[identifier].bucket_id
         and not document_associations.source_excluded(associations.get(str(identifier)))
     ]
 

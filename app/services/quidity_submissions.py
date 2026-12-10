@@ -166,6 +166,10 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
         select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update()
     )
     current = await latest(db, profile.id)
+    if current is not None and current.environment != quidity_client.environment():
+        raise HTTPException(
+            409, "Restore the saved submission's Quidity environment before editing or retrying."
+        )
     payload = {
         **application.wire(),
         "product": "two_year_term_loan",
@@ -501,7 +505,11 @@ async def state(db, profile):
 
     row = await latest(db, profile.id)
     saved = None
-    if row is not None:
+    if (
+        row is not None
+        and row.environment == quidity_client.environment()
+        and (row.consent or {}).get("source") != "operator_requested_sandbox_test"
+    ):
         try:
             encrypted = await db.scalar(
                 select(QuiditySubmission.encrypted_payload).where(QuiditySubmission.id == row.id)
@@ -540,7 +548,11 @@ async def resolve_capture(db, profile, application):
 
     row = await latest(db, profile.id)
     saved = None
-    if row is not None:
+    if (
+        row is not None
+        and row.environment == quidity_client.environment()
+        and (row.consent or {}).get("source") != "operator_requested_sandbox_test"
+    ):
         encrypted = await db.scalar(
             select(QuiditySubmission.encrypted_payload).where(QuiditySubmission.id == row.id)
         )

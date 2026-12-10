@@ -1,5 +1,6 @@
 import copy
 import json
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,7 +13,12 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import select
 
-from app.models.application_profile import ApplicationOwner, ApplicationProfile
+from app.models.application_profile import (
+    ApplicationExtractedFact,
+    ApplicationOwner,
+    ApplicationProfile,
+)
+from app.models.bucket import Bucket, BucketFile, BucketFileAnalysis
 from app.schemas.business_ein import BusinessEinRead
 from app.schemas.quidity_submission import QuidityCapture
 from app.services import business_ein, quidity_client
@@ -330,3 +336,196 @@ async def test_current_ein_conflict_cannot_be_filled_by_a_saved_snapshot(db, mon
     view = await service.state(db, profile)
     assert view["draft"]["business"]["tax_id"] == ""
     assert any(item["field"] == "business.tax_id" for item in view["conflicts"])
+
+
+async def file_on(
+    db, bucket, facts, *, classification="other", content="a" * 64, status="completed"
+):
+    file = BucketFile(
+        bucket_id=bucket.id,
+        file_name="Synthetic current source.pdf",
+        s3_key="synthetic/current-source.pdf",
+        content_hash=content,
+    )
+    db.add(file)
+    await db.flush()
+    analysis = BucketFileAnalysis(
+        bucket_id=bucket.id,
+        bucket_file_id=file.id,
+        content_hash=content,
+        status=status,
+        classification=classification,
+        confidence="high",
+        analysis={"key_facts": facts},
+    )
+    db.add(analysis)
+    await db.flush()
+    return file, analysis
+
+
+async def canonical_profile(db):
+    bucket = Bucket(name="Synthetic Test Company", bucket_type="main_street_intake")
+    db.add(bucket)
+    await db.flush()
+    profile = ApplicationProfile(primary_bucket_id=bucket.id, vertical="main_street")
+    db.add(profile)
+    await db.flush()
+    owner = ApplicationOwner(
+        profile_id=profile.id,
+        first_name="Test",
+        last_name="Applicant",
+        ownership_pct=100,
+        is_primary=True,
+        phone="2025550104",
+        email="test@example.com",
+        dob=date(1980, 1, 1),
+        street="10 Home Road",
+        city="Austin",
+        state="TX",
+        zip="78701",
+    )
+    db.add(owner)
+    db.add(
+        ApplicationExtractedFact(
+            profile_id=profile.id,
+            field_key=business_ein.FIELD,
+            extraction_method=business_ein.MANUAL_METHOD,
+            status="accepted",
+            value={"value": "12-3456789"},
+            normalized_value="12-3456789",
+            reviewed_at=datetime.now(UTC),
+        )
+    )
+    await db.flush()
+    return profile, bucket, owner
+
+
+@pytest.mark.asyncio
+async def test_actual_current_source_acl_hash_completion_and_revocation(db):
+    profile, bucket, _ = await canonical_profile(db)
+    foreign = Bucket(name="Different Company", bucket_type="main_street_intake")
+    db.add(foreign)
+    await db.flush()
+    contract, _ = await file_on(
+        db,
+        bucket,
+        {
+            "merchant_legal_name": "Synthetic Test Company",
+            "ein": "12-3456789",
+            "guarantor_name": "Test Middle Applicant",
+            "guarantor_ssn": "123-45-6789",
+        },
+    )
+    await file_on(
+        db,
+        bucket,
+        {"entity": "Synthetic Test Company", "ein": "12-3456789", "shareholder_ssn_last4": "6789"},
+        classification="tax_return",
+        content="b" * 64,
+    )
+    wrong, _ = await file_on(
+        db,
+        foreign,
+        {
+            "merchant_legal_name": "Synthetic Test Company",
+            "ein": "12-3456789",
+            "guarantor_name": "Test Applicant",
+            "guarantor_ssn": "987654321",
+        },
+    )
+    pending, _ = await file_on(db, bucket, {}, content="c" * 64, status="pending")
+    stale, _ = await file_on(db, bucket, {}, content="d" * 64)
+    stale.content_hash = "e" * 64
+    deleted, _ = await file_on(db, bucket, {}, content="f" * 64)
+    deleted.deleted_at = datetime.now(UTC)
+    await db.commit()
+    sources = await prefill.current_sources(db, profile)
+    ids = {file.id for file, _ in sources}
+    assert contract.id in ids and not {wrong.id, pending.id, stale.id, deleted.id} & ids
+    view = await service.state(db, profile)
+    assert view["draft"]["owners"][0]["ssn_on_file"]
+    values = application()
+    values["owners"][0].pop("ssn")
+    values["owners"][0]["ssn_ref"] = view["draft"]["owners"][0]["ssn_ref"]
+    capture = QuidityCapture.model_validate(values)
+    assert (await service.resolve_capture(db, profile, capture)).owners[
+        0
+    ].ssn.get_secret_value() == "123456789"
+    contract.content_hash = "0" * 64
+    await db.commit()
+    with pytest.raises(HTTPException, match="reference changed"):
+        await service.resolve_capture(db, profile, capture)
+    assert not (await service.state(db, profile))["draft"]["owners"][0]["ssn_on_file"]
+
+
+@pytest.mark.asyncio
+async def test_archived_canonical_owner_is_not_resurrected_from_protected_capture(db):
+    profile, _, owner = await canonical_profile(db)
+    await service.enqueue(
+        db,
+        profile,
+        QuidityCapture.model_validate(application()),
+        source="public_fast_working_capital",
+    )
+    await db.commit()
+    view = await service.state(db, profile)
+    capture = QuidityCapture.model_validate(prefill.capture_fields(view["draft"]))
+    assert capture.owners[0].ssn_ref
+    owner.archived_at = datetime.now(UTC)
+    await db.commit()
+    assert (await service.state(db, profile))["draft"]["owners"] == []
+    with pytest.raises(HTTPException, match="reference changed"):
+        await service.resolve_capture(db, profile, capture)
+
+
+@pytest.mark.asyncio
+async def test_cross_environment_capture_is_not_decrypted_or_editable(db, monkeypatch):
+    profile, _, _ = await canonical_profile(db)
+    await service.enqueue(
+        db,
+        profile,
+        QuidityCapture.model_validate(application()),
+        source="public_fast_working_capital",
+    )
+    await db.commit()
+    monkeypatch.setattr(quidity_client, "environment", lambda: "live")
+    decrypt = AsyncMock(
+        side_effect=AssertionError("A different environment must not open this snapshot")
+    )
+    monkeypatch.setattr(service, "decrypt", decrypt)
+    view = await service.state(db, profile)
+    assert view["draft"]["owners"][0]["ssn_needs_entry"]
+    decrypt.assert_not_awaited()
+    with pytest.raises(HTTPException, match="environment"):
+        await service.enqueue(
+            db, profile, QuidityCapture.model_validate(application()), source="underwriting_action"
+        )
+
+
+@pytest.mark.asyncio
+async def test_pending_capture_completes_without_dropping_owner_and_then_dispatches_once(
+    db, monkeypatch
+):
+    profile, _, _ = await canonical_profile(db)
+    pending = QuidityCapture.model_validate(two_owners())
+    row = await service.enqueue(db, profile, pending, source="underwriting_action")
+    await db.commit()
+    send = AsyncMock(return_value=helpers.accepted())
+    monkeypatch.setattr(quidity_client, "create_application", send)
+    await service.dispatch(row.id)
+    send.assert_not_awaited()
+    complete = two_owners()
+    complete["owners"][1].update(ssn="987654321", date_of_birth="1985-02-02")
+    completed = await service.enqueue(
+        db, profile, QuidityCapture.model_validate(complete), source="underwriting_action"
+    )
+    assert completed.id == row.id and completed.status == "queued"
+    await db.commit()
+    await service.dispatch(row.id)
+    assert send.await_count == 1
+    outbound = send.await_args.args[0]
+    assert (
+        len(outbound["owners"]) == 2
+        and sum(owner["ownership_percentage"] for owner in outbound["owners"]) == 100
+    )
+    assert "sole_twenty_percent_owner" not in outbound and "ssn_ref" not in json.dumps(outbound)
