@@ -5,6 +5,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     JSON,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Integer,
@@ -107,3 +108,26 @@ class QuidityDocumentTransfer(TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(String(300))
     receipt: Mapped[dict] = mapped_column(JSON, default=dict)
     received_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class QuidityDocumentSendBatch(Base):
+    """Append-only authorization and selected-source summary, never an attempt log."""
+
+    __tablename__ = "quidity_document_send_batches"
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('staff_documents','initial_application')", name="ck_quidity_batch_source"
+        ),
+        CheckConstraint("json_array_length(items) > 0", name="ck_quidity_batch_not_empty"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    submission_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("quidity_submissions.id"), index=True
+    )
+    actor_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+    source: Mapped[str] = mapped_column(String(32))
+    selection_revision: Mapped[int] = mapped_column(Integer)
+    authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    items: Mapped[list] = mapped_column(JSON)

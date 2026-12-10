@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
+import re
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -24,6 +27,7 @@ from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.quidity_submission import QuiditySubmission
 from app.schemas.quidity_submission import QuidityApplication, QuidityCapture
+from app.schemas.quidity_submission_history import SubmittedApplicationRead
 from app.services import application_profiles, quidity_client, secure_ssns
 
 CONSENT_VERSION = "quidity-two-year-submission-v1"
@@ -80,6 +84,7 @@ def summary(row) -> dict | None:
         "provider_status": row.provider_status,
         "error": row.error,
         "attempts": row.attempts,
+        "submitted_at": row.submitted_at.isoformat() if row.submitted_at else None,
         "missing_required": readiness.get("missing_required", []),
         "recommended": readiness.get("recommended", []),
         "vendor_missing_fields": readiness.get("vendor_missing_fields", []),
@@ -543,6 +548,198 @@ async def draft_for_profile(db, profile):
     }
 
 
+def _history_value(data, path):
+    value = data
+    for key in path.split("."):
+        if not isinstance(value, dict):
+            return None
+        value = value.get(key)
+    return value
+
+
+def _history_known(value):
+    return isinstance(value, (str, int, float, Decimal)) and not isinstance(value, bool) and (
+        bool(value.strip()) if isinstance(value, str) else math.isfinite(value)
+    )
+
+
+def _history_normal(value, path):
+    if value is None:
+        return None
+    if path.endswith(("amount_requested", "annual_revenue", "ownership_percentage")):
+        try:
+            return Decimal(str(value))
+        except InvalidOperation:
+            return value
+    text = " ".join(str(value).split())
+    if path.endswith("phone"):
+        digits = re.sub(r"\D", "", text)
+        return digits[1:] if len(digits) == 11 and digits.startswith("1") else digits
+    if path == "business.tax_id":
+        return re.sub(r"\D", "", text)
+    return text.casefold()
+
+
+def _history_mask(value, *, ein=False):
+    digits = re.sub(r"\D", "", str(value or ""))
+    if len(digits) != 9:
+        return None
+    return ("**-***" if ein else "***-**-") + digits[-4:]
+
+
+def _submitted_values(body):
+    business = body["business"]
+    return {
+        "business": {
+            **{key: business[key] for key in (
+                "legal_name", "entity_type", "address", "phone", "phone_type", "email"
+            )},
+            **{key: business.get(key) for key in ("dba_name", "start_month", "start_year")},
+            "tax_id_masked": _history_mask(business["tax_id"], ein=True),
+            "tax_id_provided": bool(business["tax_id"]),
+        },
+        "contact": {key: body["contact"][key] for key in ("first_name", "last_name", "phone")},
+        "loan": {key: body["loan"].get(key) for key in (
+            "amount_requested", "annual_revenue", "purpose", "average_daily_balance", "comments"
+        )},
+        "owners": [{
+            **{key: owner[key] for key in (
+                "first_name", "last_name", "ownership_percentage", "email", "phone"
+            )},
+            "ssn_masked": _history_mask(owner.get("ssn")),
+            "ssn_provided": bool(owner.get("ssn")),
+            "date_of_birth_provided": bool(owner.get("date_of_birth")),
+            "home_address_provided": bool(owner.get("home_address")),
+        } for owner in body["owners"]],
+    }
+
+
+def _submitted_comparison(body, current, conflicts, *, ein_cleared=False):
+    compared, different, unavailable, review, values = [], [], [], [], {}
+
+    def compare(path, sent, now, *, source_path=None, known=None):
+        source_path = source_path or path
+        conflicted = any(
+            source_path == field or source_path.startswith(field + ".") for field in conflicts
+        )
+        if conflicted or not (_history_known(now) if known is None else known):
+            unavailable.append(path)
+            if conflicted:
+                review.append(path)
+            return
+        compared.append(path)
+        values[path] = (
+            _history_mask(now, ein=True) if path == "business.tax_id"
+            else float(now) if isinstance(now, Decimal) else now
+        )
+        if _history_normal(sent, path) != _history_normal(now, path):
+            different.append(path)
+
+    paths = [
+        *["business." + key for key in (
+            "legal_name", "dba_name", "tax_id", "entity_type", "start_month", "start_year",
+            "phone", "phone_type", "email",
+        )],
+        *["business.address." + key for key in ("line1", "line2", "city", "state", "zip")],
+        *["contact." + key for key in ("first_name", "last_name", "phone")],
+        *["loan." + key for key in (
+            "amount_requested", "annual_revenue", "purpose", "average_daily_balance", "comments"
+        )],
+    ]
+    for path in paths:
+        value = _history_value(current, path)
+        known = None
+        if path == "business.phone_type":
+            # The current draft's mobile default is not a canonical phone-type fact.
+            known = False
+        elif path == "business.tax_id":
+            known = ein_cleared or bool(_history_mask(value, ein=True))
+        compare(path, _history_value(body, path), value, known=known)
+
+    def name(owner):
+        return tuple(" ".join(str(owner.get(key) or "").split()).casefold()
+                     for key in ("first_name", "last_name"))
+
+    current_owners = current.get("owners") or []
+    names = [name(owner) for owner in current_owners]
+    sent_names = [name(owner) for owner in body["owners"]]
+    roster_known = isinstance(current.get("owners"), list) and all(all(value) for value in names) and len(set(names)) == len(names)
+    if roster_known and len(set(sent_names)) == len(sent_names) and "owners" not in conflicts:
+        compared.append("owners")
+        values["owners"] = ", ".join(" ".join((owner["first_name"], owner["last_name"])) for owner in current_owners)
+        if sorted(names) != sorted(sent_names):
+            different.append("owners")
+    else:
+        unavailable.append("owners")
+        review.append("owners")
+    for index, owner in enumerate(body["owners"]):
+        matches = [position for position, value in enumerate(names) if value == name(owner)]
+        matched = matches[0] if len(matches) == 1 and sent_names.count(name(owner)) == 1 else None
+        for key in ("first_name", "last_name", "ownership_percentage", "email", "phone"):
+            path = f"owners.{index}.{key}"
+            compare(path, owner.get(key), current_owners[matched].get(key) if matched is not None else None,
+                    source_path=f"owners.{matched}.{key}" if matched is not None else path)
+        for key in ("ssn", "date_of_birth", "home_address"):
+            # History proves inclusion; it does not disclose or compare protected identity.
+            unavailable.append(f"owners.{index}.{key}")
+    return {
+        "different_fields": different, "compared_fields": compared, "current_values": values,
+        "comparison_unavailable_fields": unavailable, "review_fields": review,
+    }
+
+
+def _redact_history_identifiers(value, body):
+    """A pasted identifier in an allowed free-text field must still stay masked."""
+    if isinstance(value, dict):
+        return {key: _redact_history_identifiers(item, body) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_history_identifiers(item, body) for item in value]
+    if isinstance(value, str):
+        for owner in body["owners"]:
+            digits = re.sub(r"\D", "", str(owner.get("ssn") or ""))
+            if len(digits) == 9:
+                value = re.sub(
+                    rf"(?<!\d){digits[:3]}[ .-]?{digits[3:5]}[ .-]?{digits[5:]}(?!\d)",
+                    "***-**-" + digits[-4:], value,
+                )
+    return value
+
+
+async def submitted_application_read(db, profile, row, *, conflicts=()):
+    """Only the accepted vendor projection, never the encrypted internal capture."""
+    if row is None or row.profile_id != profile.id or row.status != "submitted" or not row.reference_id:
+        return None
+    base = {
+        "available": False, "reference_id": row.reference_id,
+        "environment": row.environment, "submitted_at": row.submitted_at,
+    }
+    try:
+        encrypted = await db.scalar(select(QuiditySubmission.encrypted_payload).where(
+            QuiditySubmission.id == row.id, QuiditySubmission.profile_id == profile.id,
+        ))
+        saved = await decrypt(profile.id, row.id, encrypted)
+        if not isinstance(saved, dict) or not isinstance(saved.get("owners"), list) or not all(isinstance(owner, dict) for owner in saved["owners"]):
+            raise ValueError
+        projected, _readiness = vendor_projection(saved)
+        if projected is None:
+            raise ValueError
+    except (HTTPException, InvalidTag, ValueError, KeyError, TypeError, AttributeError):
+        return SubmittedApplicationRead(**base).model_dump(mode="json")
+    from app.services import quidity_prefill
+
+    canonical = await draft_for_profile(db, profile)
+    ein_cleared = canonical.get("_ein_explicitly_cleared") is True
+    current = await quidity_prefill.derive(db, profile, canonical, canonical_only=True)
+    fields = {item.get("field") for item in [*conflicts, *current.conflicts] if isinstance(item, dict) and isinstance(item.get("field"), str)}
+    comparison = _submitted_comparison(projected, current.draft, fields, ein_cleared=ein_cleared)
+    result = SubmittedApplicationRead(
+        **{**base, "available": True}, values=_submitted_values(projected), **comparison
+    ).model_dump(mode="json")
+    for key in ("values", "current_values"):
+        result[key] = _redact_history_identifiers(result[key], projected)
+    return result
+
+
 async def state(db, profile):
     from app.services import quidity_prefill
 
@@ -580,6 +777,7 @@ async def state(db, profile):
         "configured": quidity_client.configured() and secure_ssns.configured(),
         "environment": row.environment if row else quidity_client.environment(),
         "submission": summary(row),
+        "submitted_application": await submitted_application_read(db, profile, row, conflicts=result.conflicts),
         "draft": draft,
         "missing_fields": missing,
         "vendor_missing_fields": readiness["vendor_missing_fields"],
