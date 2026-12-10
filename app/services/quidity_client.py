@@ -346,8 +346,19 @@ async def upload_document(
         application = _application_metadata(
             data.get("application"), reference_id, saved_environment, expected_external_reference
         )
+        expected_names = {file_name}
+        if document_type == "bank_statement" and content_type == "application/pdf" and statement_month:
+            # Confirmed by an isolated sandbox POST: monthly bank-statement
+            # PDFs receive this display name. This is a direct POST receipt
+            # rule only; duplicate GET display names cannot identify uploads.
+            months = (
+                "January", "February", "March", "April", "May", "June",
+                "July", "August", "September", "October", "November", "December",
+            )
+            year, month = statement_month.split("-")
+            expected_names.add(f"Bank Statement {months[int(month) - 1]} {year}.pdf")
         if (
-            document["file_name"] != file_name
+            document["file_name"] not in expected_names
             or document["document_type"] != document_type
             or document["size_bytes"] != len(content)
             or ("statement_month" in document and document["statement_month"] != statement_month)

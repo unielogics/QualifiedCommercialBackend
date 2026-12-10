@@ -234,6 +234,71 @@ async def test_upload_omits_absent_optionals_and_accepts_documented_empty_descri
     assert b'name="description"' in requests[1].read()
 
 
+async def test_direct_monthly_bank_pdf_receipt_matches_confirmed_provider_shape(transport):
+    display_name = "Bank Statement September 2026.pdf"
+    receipt = {
+        "document_type": "bank_statement",
+        "category": "Last 3 months business bank statements (or connect bank with Plaid)",
+        "file_name": display_name,
+        "size_bytes": len(CONTENT),
+        "received_at": "2026-12-10T13:20:38.346995+00:00",
+    }
+    app = application()
+    app["documents_received"] = [
+        {key: receipt[key] for key in ("category", "file_name", "received_at")}
+    ]
+    requests = transport(lambda request: success({"document": receipt, "application": app}, 201))
+    result = await upload(statement_month="2026-09")
+    assert result["data"]["document"] == receipt
+    assert result["data"]["document"]["file_name"] != FILE_NAME
+    assert "statement_month" not in result["data"]["document"]
+    assert "size_bytes" not in result["data"]["application"]["documents_received"][0]
+    assert len(requests) == 1
+
+
+@pytest.mark.parametrize("name", [
+    "Bank Statement August 2026.pdf", "Bank Statement September 2025.pdf",
+    "bank statement September 2026.pdf", "Bank Statement Sept 2026.pdf",
+    "Bank Statement September 2026.pdf ", "Bank Statement September 2026.png",
+    "Bank Statement September 2026 (1).pdf", "Other Bank Statement September 2026.pdf",
+])
+async def test_monthly_bank_display_name_match_is_exact_and_not_fuzzy(transport, name):
+    transport(lambda request: success({"document": document(file_name=name), "application": application()}, 201))
+    with pytest.raises(client.QuidityError) as error:
+        await upload(statement_month="2026-09")
+    assert error.value.ambiguous is True and error.value.retryable is False
+
+
+@pytest.mark.parametrize("changes", [
+    {"statement_month": None},
+    {"document_type": "bank_statement_mtd"},
+    {"document_type": "tax_return"},
+    {"content_type": "image/jpeg", "file_name": "qc-transfer-synthetic01.jpg"},
+])
+async def test_display_name_rule_does_not_expand_to_unknown_month_subtype_or_format(transport, changes):
+    receipt = document(
+        file_name="Bank Statement September 2026.pdf",
+        document_type=changes.get("document_type", "bank_statement"),
+    )
+    transport(lambda request: success({"document": receipt, "application": application()}, 201))
+    values = {"statement_month": "2026-09", **changes}
+    with pytest.raises(client.QuidityError) as error:
+        await upload(**values)
+    assert error.value.ambiguous is True and error.value.retryable is False
+
+
+@pytest.mark.parametrize("changes", [
+    {"size_bytes": len(CONTENT) + 1}, {"document_type": "drivers_license"},
+    {"statement_month": "2026-10"},
+])
+async def test_known_display_name_does_not_bypass_other_receipt_guards(transport, changes):
+    receipt = document(file_name="Bank Statement September 2026.pdf", **changes)
+    transport(lambda request: success({"document": receipt, "application": application()}, 201))
+    with pytest.raises(client.QuidityError) as error:
+        await upload(statement_month="2026-09")
+    assert error.value.ambiguous is True and error.value.retryable is False
+
+
 @pytest.mark.parametrize("document_type", sorted(client.DOCUMENT_TYPES))
 async def test_every_documented_category_is_supported(transport, document_type):
     transport(lambda request: success({"document": document(document_type=document_type), "application": application()}, 201))
