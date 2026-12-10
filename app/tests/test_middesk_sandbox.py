@@ -5,11 +5,12 @@ import hmac
 import json
 import os
 from types import SimpleNamespace
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 import pytest
 from fastapi import FastAPI
+from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -20,6 +21,7 @@ from app.enums import Role
 from app.models.middesk_sandbox import MiddeskSandboxEvent, MiddeskSandboxRun
 from app.models.user import User
 from app.routers import middesk_sandbox as routes
+from app.schemas.middesk_sandbox import MiddeskReviewedSearch, sandbox_review_options
 from app.services import middesk_sandbox as research
 from app.services import middesk_sandbox_client as provider
 from scripts import middesk_sandbox_webhook as installer
@@ -58,6 +60,13 @@ def signed(body: bytes) -> dict:
     }
 
 
+def reviewed_search(fixture="corporation", include_ein=True, **updates):
+    search = getattr(sandbox_review_options().defaults, fixture).model_dump()
+    if not include_ein:
+        search["ein"] = None
+    return {**search, **updates}
+
+
 async def test_ordinary_profiles_cannot_show_start_or_refresh_sandbox(config):
     app = app_with_routes()
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=Role.SUPER_ADMIN)
@@ -70,11 +79,16 @@ async def test_ordinary_profiles_cannot_show_start_or_refresh_sandbox(config):
             "visible": False,
             "enabled": False,
             "disabled_reason": None,
+            "block_reason": "pilot_file_required",
+            "review_options": None,
             "runs": [],
         }
         assert (
             await client.post(
-                path + "/runs", json={"fixture": "corporation", "request_id": str(uuid4())}
+                path + "/runs", json={
+                    "fixture": "corporation", "request_id": str(uuid4()),
+                    "reviewed_search": reviewed_search(),
+                }
             )
         ).status_code == 404
         assert (await client.post(path + f"/runs/{uuid4()}/refresh")).status_code == 404
@@ -119,8 +133,14 @@ async def test_only_sandbox_key_and_fixture_values_reach_provider(config):
 
     client = provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
     external_id = f"qc-sandbox-{uuid4()}"
-    await client.create("corporation", False, external_id)
-    await client.create("ein_mismatch", True, external_id)
+    await client.create(
+        "corporation", False, external_id,
+        MiddeskReviewedSearch.model_validate(reviewed_search(include_ein=False)),
+    )
+    await client.create(
+        "ein_mismatch", True, external_id,
+        MiddeskReviewedSearch.model_validate(reviewed_search("ein_mismatch")),
+    )
     assert payloads[0] == {
         "name": "Corporation",
         "addresses": [
@@ -141,6 +161,128 @@ async def test_only_sandbox_key_and_fixture_values_reach_provider(config):
     ).middesk_sandbox_api_key
     with pytest.raises(provider.MiddeskError, match="test API key"):
         provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        (None, None, None),
+        ("middesk_sandbox_enabled", False, "sandbox_disabled"),
+        ("middesk_sandbox_profile_ids", "", "pilot_file_required"),
+        ("middesk_sandbox_api_key", "mk_live_fixture", "test_key_required"),
+        ("middesk_sandbox_webhook_secret", "", "webhook_signing_required"),
+    ],
+)
+async def test_read_returns_review_options_only_when_enabled(config, monkeypatch, field, value, code):
+    if field:
+        if field.endswith(("api_key", "webhook_secret")):
+            value = getattr(Settings(_env_file=None, **{field: value}), field)
+        setattr(config, field, value)
+
+    class EmptyDb:
+        async def scalars(self, _query):
+            return SimpleNamespace(all=lambda: [])
+
+    async def load_profile(*_args):
+        return SimpleNamespace(id=installer.FIXTURE_PROFILE_ID)
+
+    app = app_with_routes()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=Role.SUPER_ADMIN)
+    app.dependency_overrides[get_db] = lambda: EmptyDb()
+    monkeypatch.setattr(routes.profiles, "load_profile", load_profile)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/api/v1/application-profiles/{installer.FIXTURE_PROFILE_ID}/middesk")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["block_reason"] == code
+    assert data["enabled"] is (code is None)
+    assert (data["review_options"] is not None) is (code is None)
+    if code is None:
+        assert data["review_options"] == sandbox_review_options().model_dump()
+    if code == "pilot_file_required":
+        assert data["visible"] is False
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "missing", "null", "name", "address", "address_extra", "ein", "ein_off", "ein_missing",
+        "extra", "number",
+    ],
+)
+async def test_unreviewed_or_non_catalogue_payload_never_reaches_provider(config, monkeypatch, change):
+    def unexpected_provider():
+        pytest.fail("Invalid input reached the provider boundary")
+
+    async def unexpected_profile(*_args):
+        pytest.fail("Invalid input reached the profile lookup")
+
+    monkeypatch.setattr(research, "MiddeskSandboxClient", unexpected_provider)
+    monkeypatch.setattr(routes.profiles, "load_profile", unexpected_profile)
+    app = app_with_routes()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(role=Role.SUPER_ADMIN)
+    app.dependency_overrides[get_db] = lambda: None
+    payload = {
+        "fixture": "corporation", "include_ein": True, "request_id": str(uuid4()),
+        "reviewed_search": reviewed_search(),
+    }
+    if change == "missing":
+        del payload["reviewed_search"]
+    elif change == "null":
+        payload["reviewed_search"] = None
+    elif change == "name":
+        payload["reviewed_search"]["business_name"] = "Unreviewed client company"
+    elif change == "address":
+        payload["reviewed_search"]["address"]["city"] = "Miami"
+    elif change == "address_extra":
+        payload["reviewed_search"]["address"]["address_line2"] = "private input"
+    elif change == "ein":
+        payload["reviewed_search"]["ein"] = "999999999"
+    elif change == "ein_off":
+        payload["include_ein"] = False
+    elif change == "ein_missing":
+        payload["reviewed_search"]["ein"] = None
+    elif change == "extra":
+        payload["reviewed_search"]["owners"] = []
+    elif change == "number":
+        payload["reviewed_search"]["ein"] = 111111111
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            f"/api/v1/application-profiles/{installer.FIXTURE_PROFILE_ID}/middesk/runs", json=payload,
+        )
+    assert response.status_code == 422, response.text
+
+
+async def test_provider_payload_exactly_matches_edited_catalogue_search(config):
+    requests = []
+
+    def respond(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(201, json={"object": "business", "id": "fixture-id"})
+
+    client = provider.MiddeskSandboxClient(transport=httpx.MockTransport(respond))
+    search = MiddeskReviewedSearch.model_validate(reviewed_search(
+        business_name="LLC", address={
+            "address_line1": "423 Grand St.", "city": "New York", "state": "NY", "postal_code": "10013",
+        }, ein="111222333",
+    ))
+    external_id = f"qc-sandbox-{uuid4()}"
+    await client.create("corporation", True, external_id, search)
+    assert requests == [{
+        "name": "LLC", "addresses": [search.address.model_dump()],
+        "external_id": external_id, "unique_external_id": external_id,
+        "orders": [{"product": "business_verification_verify"}], "tin": {"tin": "111222333"},
+    }]
+    forged = search.model_copy(update={"business_name": "Not in catalogue"})
+    with pytest.raises(ValidationError):
+        await client.create("corporation", True, external_id, forged)
+    with pytest.raises(ValueError, match="reviewed EIN"):
+        await client.create("corporation", False, external_id, search)
+    assert len(requests) == 1
 
 
 PDF = b"%PDF-1.7\\nsynthetic report fixture\\n%%EOF"
@@ -362,6 +504,7 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
                         "fixture": "corporation",
                         "include_ein": False,
                         "request_id": str(uuid4()),
+                        "reviewed_search": reviewed_search(include_ein=False),
                     }
                     assert (
                         await client.post(
@@ -377,6 +520,10 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
                     report_path = path + f"/runs/{run['id']}/report.pdf"
                     assert (await client.get(report_path)).status_code == 404
                     assert (await client.post(path + "/runs", json=opts)).json()["id"] == run["id"]
+                    changed_search = reviewed_search(include_ein=False, business_name="LLC")
+                    assert (await client.post(
+                        path + "/runs", json={**opts, "reviewed_search": changed_search},
+                    )).status_code == 409
                     assert (
                         await client.post(path + "/runs", json={**opts, "request_id": str(uuid4())})
                     ).status_code == 409
@@ -415,6 +562,13 @@ async def test_manual_run_and_signed_callback_are_idempotent(config, monkeypatch
                     pdf_response = await client.get(report_path)
                     assert pdf_response.status_code == 200 and pdf_response.content == PDF
                     assert calls == ["POST", "GET", "PDF"]
+                    stored = await db.get(MiddeskSandboxRun, UUID(run["id"]))
+                    assert stored is not None and len(stored.reviewed_search_digest) == 64
+                    # Historical receipts are readable but cannot acquire invented approval.
+                    stored.reviewed_search_digest = None
+                    await db.commit()
+                    assert (await client.get(report_path)).status_code == 200
+                    assert (await client.post(path + "/runs", json=opts)).status_code == 409
                     assert (
                         await db.scalar(
                             select(func.count())

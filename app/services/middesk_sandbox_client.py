@@ -7,6 +7,7 @@ from uuid import UUID
 import httpx
 
 from app.config import get_settings
+from app.schemas.middesk_sandbox import MiddeskBlockReason, MiddeskReviewedSearch
 
 BASE_URL = "https://api-sandbox.middesk.com/v1"
 MAX_RESPONSE = 2_000_000
@@ -38,44 +39,45 @@ def allowed_profile_ids() -> frozenset[UUID]:
         return frozenset()
 
 
-def configuration_error() -> str | None:
+def configuration_issue() -> tuple[MiddeskBlockReason, str] | None:
     settings = get_settings()
     if not settings.middesk_sandbox_enabled:
-        return "Middesk sandbox is not enabled."
+        return "sandbox_disabled", "Middesk sandbox is not enabled."
     if not allowed_profile_ids():
-        return "A synthetic Middesk sandbox file must be designated."
+        return "pilot_file_required", "A synthetic Middesk sandbox file must be designated."
     key = settings.middesk_sandbox_api_key.get_secret_value()
     if not re.fullmatch(r"mk_test_[A-Za-z0-9_-]{8,}", key):
-        return "A Middesk test API key is required. Production keys are not accepted."
+        return "test_key_required", "A Middesk test API key is required. Production keys are not accepted."
     if not settings.middesk_sandbox_webhook_secret.get_secret_value():
-        return "The Middesk sandbox webhook signing secret is required."
+        return "webhook_signing_required", "The Middesk sandbox webhook signing secret is required."
     return None
 
 
-def fixture_payload(fixture: str, include_ein: bool, external_id: str) -> dict:
+def configuration_error() -> str | None:
+    issue = configuration_issue()
+    return issue[1] if issue else None
+
+
+def fixture_payload(
+    fixture: str, include_ein: bool, external_id: str, reviewed_search: MiddeskReviewedSearch
+) -> dict:
     if fixture not in {"corporation", "ein_mismatch"} or not isinstance(include_ein, bool):
         raise ValueError("Unsupported sandbox fixture")
     if not re.fullmatch(r"qc-sandbox-[0-9a-f-]{36}", external_id):
         raise ValueError("Invalid sandbox correlation")
-    # Official standard-sandbox trigger values. Never read a client profile.
+    search = MiddeskReviewedSearch.model_validate(reviewed_search)
+    if include_ein != (search.ein is not None):
+        raise ValueError("The reviewed EIN does not match the selected check.")
+    # Only exact, reviewed catalogue values. Never read a client profile.
     payload = {
-        "name": "Corporation",
-        "addresses": [
-            {
-                "address_line1": "223 Grand St.",
-                "city": "New York",
-                "state": "NY",
-                "postal_code": "10013",
-            }
-        ],
+        "name": search.business_name,
+        "addresses": [search.address.model_dump()],
         "external_id": external_id,
         "unique_external_id": external_id,
         "orders": [{"product": "business_verification_verify"}],
     }
     if include_ein:
-        # 123456789 is the documented Not Found trigger. A non-trigger value
-        # uses the standard sandbox's successful default, never a client EIN.
-        payload["tin"] = {"tin": "110000099" if fixture == "ein_mismatch" else "111111111"}
+        payload["tin"] = {"tin": search.ein}
     return payload
 
 
@@ -133,9 +135,13 @@ class MiddeskSandboxClient:
             )
         return data
 
-    async def create(self, fixture: str, include_ein: bool, external_id: str) -> dict:
+    async def create(
+        self, fixture: str, include_ein: bool, external_id: str,
+        reviewed_search: MiddeskReviewedSearch,
+    ) -> dict:
         return await self._request(
-            "POST", "/businesses", payload=fixture_payload(fixture, include_ein, external_id)
+            "POST", "/businesses",
+            payload=fixture_payload(fixture, include_ein, external_id, reviewed_search),
         )
 
     async def retrieve(self, business_id: str) -> dict:

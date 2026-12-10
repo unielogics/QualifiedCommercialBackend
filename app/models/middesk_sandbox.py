@@ -50,6 +50,7 @@ class MiddeskSandboxRun(Base):
         PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
     )
     request_id: Mapped[UUID] = mapped_column(PG_UUID(as_uuid=True), nullable=False)
+    reviewed_search_digest: Mapped[str | None] = mapped_column(String(64))
     fixture: Mapped[str] = mapped_column(String(32), nullable=False)
     include_ein: Mapped[bool] = mapped_column(Boolean, nullable=False)
     external_id: Mapped[str] = mapped_column(String(80), nullable=False)

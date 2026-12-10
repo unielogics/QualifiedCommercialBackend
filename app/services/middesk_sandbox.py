@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
@@ -13,13 +14,19 @@ from sqlalchemy.exc import IntegrityError
 
 from app.models.application_profile import ApplicationProfile
 from app.models.middesk_sandbox import MiddeskSandboxEvent, MiddeskSandboxRun
-from app.schemas.middesk_sandbox import MiddeskRead, MiddeskRunRead, MiddeskRunRequest
+from app.schemas.middesk_sandbox import (
+    MiddeskRead,
+    MiddeskRunRead,
+    MiddeskRunRequest,
+    sandbox_review_options,
+)
 from app.services.middesk_sandbox_client import (
     MiddeskError,
     MiddeskReportUnavailable,
     MiddeskSandboxClient,
     allowed_profile_ids,
     configuration_error,
+    configuration_issue,
 )
 
 EVENT_TYPES = frozenset({"business.created", "business.updated", "order.updated", "tin.retried"})
@@ -77,11 +84,13 @@ async def read(db, profile_id: UUID) -> MiddeskRead:
             )
         ).all()
     )
-    reason = configuration_error()
+    issue = configuration_issue()
     return MiddeskRead(
         visible=True,
-        enabled=reason is None,
-        disabled_reason=reason,
+        enabled=issue is None,
+        disabled_reason=issue[1] if issue else None,
+        block_reason=issue[0] if issue else None,
+        review_options=sandbox_review_options() if issue is None else None,
         runs=[read_run(run) for run in rows],
     )
 
@@ -259,6 +268,11 @@ async def start(db, profile, actor, payload: MiddeskRunRequest) -> MiddeskRunRea
     reason = configuration_error()
     if reason:
         raise HTTPException(503, reason)
+    # Revalidate even internal callers; no unreviewed/forged input may buy an order.
+    payload = MiddeskRunRequest.model_validate(payload.model_dump())
+    reviewed_digest = hashlib.sha256(
+        json.dumps(payload.reviewed_search.model_dump(), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     # Serialize starts by file, including separate browser retries/workers.
     await db.execute(
         select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update()
@@ -272,7 +286,11 @@ async def start(db, profile, actor, payload: MiddeskRunRequest) -> MiddeskRunRea
         )
     ).first()
     if existing:
-        if existing.fixture != payload.fixture or existing.include_ein != payload.include_ein:
+        if (
+            existing.fixture != payload.fixture
+            or existing.include_ein != payload.include_ein
+            or existing.reviewed_search_digest != reviewed_digest
+        ):
             raise HTTPException(
                 409, "This request ID was already used with different sandbox options."
             )
@@ -298,6 +316,7 @@ async def start(db, profile, actor, payload: MiddeskRunRequest) -> MiddeskRunRea
         profile_id=profile.id,
         requested_by_user_id=actor.id,
         request_id=payload.request_id,
+        reviewed_search_digest=reviewed_digest,
         fixture=payload.fixture,
         include_ein=payload.include_ein,
         status="submitting",
@@ -313,7 +332,9 @@ async def start(db, profile, actor, payload: MiddeskRunRequest) -> MiddeskRunRea
     await db.commit()  # Durable identity before the one provider POST.
     run_id = run.id
     try:
-        data = await MiddeskSandboxClient().create(run.fixture, run.include_ein, run.external_id)
+        data = await MiddeskSandboxClient().create(
+            run.fixture, run.include_ein, run.external_id, payload.reviewed_search,
+        )
         current = await locked_run(db, run_id)
         try:
             apply_snapshot(current, data)
