@@ -439,6 +439,14 @@ async def _load_upload_link_or_404(db: AsyncSession, token: str) -> BucketUpload
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Upload link not found or inactive")
     if link.completed_at and not link.allow_multiple_sessions:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "This upload link has already been completed")
+    if (getattr(link.bucket, "ai_context", None) or {}).get("experience_mode") == "blueprint":
+        from app.services.blueprint_verification import require_sms
+
+        intake = (await db.execute(select(PublicUnderwritingIntake).where(
+            PublicUnderwritingIntake.bucket_upload_link_id == link.id,
+            PublicUnderwritingIntake.archived_at.is_(None),
+        ).limit(1))).scalar_one_or_none()
+        require_sms(intake)
     return link
 
 
@@ -4029,6 +4037,9 @@ async def _request_access_read(
             and blueprint_intake.bucket_upload_link_id == link.id
             and (blueprint_intake.intake_state or {}).get("experience_mode") == "blueprint")
         if blueprint_mode:
+            from app.services.blueprint_verification import require_sms
+
+            require_sms(blueprint_intake)
             capabilities = ["blueprint", "documents", "business_banking"]
             payment_documents_visible = False
     if not blueprint_mode and payment_documents_visible and secure_ssns.configured():
@@ -4166,6 +4177,14 @@ async def request_upload_init(
         await db.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid access code")
     client_room.require_passcode_setup(link)
+    from app.services.blueprint_verification import mobile as is_mobile_playbook
+
+    intake = (await db.execute(select(PublicUnderwritingIntake).where(
+        PublicUnderwritingIntake.bucket_upload_link_id == link.id,
+        PublicUnderwritingIntake.archived_at.is_(None),
+    ).limit(1))).scalar_one_or_none()
+    if is_mobile_playbook(intake):
+        raise HTTPException(422, "Use the tax-photo option in the private playbook.")
     if payload.requested_document_id:
         req = await db.get(BucketRequestedDocument, payload.requested_document_id)
         if (

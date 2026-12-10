@@ -15,6 +15,7 @@ from app.dealer_os.services import client_room
 from app.models.blueprint import BlueprintDelivery
 from app.models.bucket import BucketFile, BucketRequestedDocument, BucketShare
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.services import blueprint_mobile, blueprint_verification
 from app.services import blueprint_reports as reports
 from app.services import blueprint_sessions as sessions
 
@@ -66,7 +67,35 @@ class UploadInit(Access):
     idempotency_key: UUID
 
 
+class TaxPacket(Access):
+    file_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+
+class RoomTaxPacket(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    room_token: str = Field(min_length=16, max_length=255, repr=False)
+    passcode: str = Field(min_length=1, max_length=20, repr=False)
+    file_ids: list[UUID] = Field(min_length=1, max_length=20)
+
+
 class UploadComplete(Access):
+    file_id: UUID
+
+
+class RoomPhotoUpload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    room_token: str = Field(min_length=16, max_length=255, repr=False)
+    passcode: str = Field(min_length=1, max_length=20, repr=False)
+    file_name: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(max_length=160)
+    size_bytes: int = Field(ge=1, le=12 * 1024 * 1024)
+    idempotency_key: UUID
+
+
+class RoomPhotoComplete(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    room_token: str = Field(min_length=16, max_length=255, repr=False)
+    passcode: str = Field(min_length=1, max_length=20, repr=False)
     file_id: UUID
 
 
@@ -79,6 +108,7 @@ class RoomAccess(BaseModel):
 
 async def _owner(db, token, lock=False):
     intake, profile, link = await sessions.authorize(db, token, lock=lock)
+    blueprint_verification.require_sms(intake)
     client_room.require_passcode_setup(link)
     return intake, profile, link
 
@@ -99,8 +129,71 @@ async def _room(db, payload, request):
         or (intake.intake_state or {}).get("experience_mode") != "blueprint"
     ):
         raise HTTPException(404, "Blueprint room not found")
+    blueprint_verification.require_sms(intake)
     client_room.require_passcode_setup(link)
     return intake, profile, link
+
+
+@router.post("/progress")
+async def mobile_progress(payload: Access, db: AsyncSession = Depends(get_db)):
+    intake, _, _ = await sessions.authorize(db, payload.blueprint_token)
+    if not blueprint_verification.mobile(intake):
+        raise HTTPException(404, "Mobile playbook unavailable.")
+    answers = sessions.blueprint_data(intake).get("answers") or {}
+    evidence = await reports.suggested_evidence(db, intake)
+    return blueprint_mobile.evidence_progress(answers, evidence)
+
+
+@router.post("/tax-packet")
+async def tax_packet(payload: TaxPacket, request: Request, db: AsyncSession = Depends(get_db)):
+    intake, _, link = await sessions.authorize(db, payload.blueprint_token, lock=True)
+    if not blueprint_verification.mobile(intake):
+        raise HTTPException(404, "Mobile playbook unavailable.")
+    return await blueprint_mobile.create_tax_packet(db, intake, link, payload.file_ids, request)
+
+
+@router.post("/room/tax-packet")
+async def room_tax_packet(payload: RoomTaxPacket, request: Request, db: AsyncSession = Depends(get_db)):
+    intake, _, link = await _room(db, payload, request)
+    intake = (await db.execute(select(PublicUnderwritingIntake).where(PublicUnderwritingIntake.id == intake.id)
+                              .with_for_update().execution_options(populate_existing=True))).scalar_one()
+    if not blueprint_verification.mobile(intake):
+        raise HTTPException(404, "Mobile playbook unavailable.")
+    return await blueprint_mobile.create_tax_packet(db, intake, link, payload.file_ids, request)
+
+
+@router.post("/room/photo-init")
+async def room_photo_init(payload: RoomPhotoUpload, request: Request, db: AsyncSession = Depends(get_db)):
+    intake, _, link = await _room(db, payload, request)
+    if not blueprint_verification.mobile(intake) or payload.content_type not in blueprint_mobile.IMAGE_TYPES:
+        raise HTTPException(422, "Add a JPG, PNG or WebP image of the tax return.")
+    from app.routers import dealer_ai_intake as core
+
+    doc = (await db.execute(select(BucketRequestedDocument).where(
+        BucketRequestedDocument.bucket_id == link.bucket_id,
+        BucketRequestedDocument.requirement_key == "business_tax_return",
+        BucketRequestedDocument.status != "not_applicable",
+    ).limit(1))).scalar_one_or_none()
+    if doc is None:
+        raise HTTPException(409, "The return request is unavailable.")
+    return await core._start_upload(db, intake, core.DealerFileUploadInit(
+        **payload.model_dump(exclude={"room_token", "passcode"}), requested_document_id=doc.id), request,
+        actor_name=intake.full_name, actor_email=intake.email, source_kind="client_room",
+        source_detail=blueprint_mobile.PHOTO_SOURCE)
+
+
+@router.post("/room/photo-complete")
+async def room_photo_complete(payload: RoomPhotoComplete, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.routers import dealer_ai_intake as core
+
+    intake, _, link = await _room(db, payload, request)
+    file = await db.get(BucketFile, payload.file_id)
+    if (not blueprint_verification.mobile(intake) or file is None or file.bucket_id != intake.bucket_id
+            or file.upload_link_id != link.id or file.source_detail != blueprint_mobile.PHOTO_SOURCE):
+        raise HTTPException(404, "Return photo not found.")
+    await core._complete_upload(db, intake, core.DealerUploadComplete(file_id=file.id), request,
+                                actor_name=intake.full_name, actor_email=intake.email)
+    return {"id": str(file.id), "status": file.status}
 
 
 @router.post("/report")
@@ -108,7 +201,10 @@ async def report(payload: Access, db: AsyncSession = Depends(get_db)):
     intake, profile, _ = await _owner(db, payload.blueprint_token, True)
     row = await reports.snapshot_for(db, intake, profile)
     await db.commit()
-    return reports.snapshot_read(row)
+    result = reports.snapshot_read(row)
+    if blueprint_verification.mobile(intake):
+        result["cover_url"] = reports.cover_url(intake, row)
+    return result
 
 
 @router.post("/pdf")
@@ -135,13 +231,17 @@ async def upload_init(payload: UploadInit, request: Request, db: AsyncSession = 
     import app.routers.dealer_ai_intake as core
 
     intake, _, link = await sessions.authorize(db, payload.blueprint_token)
+    mobile = blueprint_verification.mobile(intake)
+    if mobile and (payload.document_kind != "tax_return" or payload.content_type not in blueprint_mobile.IMAGE_TYPES
+                   or payload.size_bytes > 12 * 1024 * 1024):
+        raise HTTPException(422, "Add tax-return photos in JPG, PNG or WebP format.")
     # A scoped blueprint token can supply a new document before PIN setup.
     # Reading source analysis, downloading and sharing still use _owner.
     if payload.document_kind is None:
         client_room.require_passcode_setup(link)
     if payload.document_kind == "bank_statement" and payload.content_type != "application/pdf":
         raise HTTPException(422, "Upload a business bank statement PDF")
-    if payload.content_type not in {"application/pdf", "image/jpeg", "image/png", "image/heic"}:
+    if payload.content_type not in {"application/pdf", "image/jpeg", "image/png", "image/heic", *blueprint_mobile.IMAGE_TYPES}:
         raise HTTPException(422, "Upload a PDF or a supported return image")
 
     doc = None
@@ -153,7 +253,8 @@ async def upload_init(payload: UploadInit, request: Request, db: AsyncSession = 
         ).limit(1))).scalar_one_or_none()
         if doc is None:
             raise HTTPException(409, "The document request is unavailable. Refresh your playbook and retry.")
-    label = "Blueprint bank-statement upload" if payload.document_kind == "bank_statement" else "Blueprint tax-return upload"
+    label = ("Blueprint bank-statement upload" if payload.document_kind == "bank_statement"
+             else blueprint_mobile.PHOTO_SOURCE if mobile else "Blueprint tax-return upload")
     return await core._start_upload(
         db,
         intake,
@@ -181,7 +282,7 @@ async def upload_complete(
     if pre_pin:
         pending = await db.get(BucketFile, payload.file_id)
         if (pending is None or pending.bucket_id != intake.bucket_id or pending.upload_link_id != link.id
-                or pending.source_detail not in _PLAYBOOK_UPLOADS or pending.requested_document_id is None):
+                or pending.source_detail not in {*_PLAYBOOK_UPLOADS, blueprint_mobile.PHOTO_SOURCE} or pending.requested_document_id is None):
             raise HTTPException(404, "Upload not found in this playbook")
     file = await core._complete_upload(
         db,
@@ -191,7 +292,7 @@ async def upload_complete(
         actor_name=intake.full_name,
         actor_email=intake.email,
     )
-    if pre_pin:
+    if pre_pin or blueprint_verification.mobile(intake):
         return {"id": str(file.id), "status": file.status}
     return BucketFileRead.model_validate(file)
 
@@ -287,6 +388,7 @@ async def room_report(payload: RoomAccess, request: Request, db: AsyncSession = 
     row = await reports.snapshot_for(db, intake, profile)
     await db.commit()
     result = reports.snapshot_read(row)
+    result["mobile"] = blueprint_verification.mobile(intake)
     progress = (intake.intake_state or {}).get("blueprint", {})
     result["progress"] = {
         key: progress.get(key) for key in ("revision", "current_step", "answers", "updated_at")
@@ -308,6 +410,91 @@ async def room_pdf(
 class RoomSave(RoomAccess):
     expected_revision: int = Field(ge=1)
     answers: dict = Field(default_factory=dict)
+
+
+class RoomForecast(RoomAccess):
+    expected_revision: int | None = Field(default=None, ge=1)
+    drivers: dict | None = None
+    monthly_actuals: dict | None = None
+    calendar_year_confirmed: bool | None = None
+    confirmed_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    cpa_review: dict | None = None
+    post_funding: dict | None = None
+
+
+@router.post("/room/forecast")
+async def room_forecast(payload: RoomForecast, request: Request, db: AsyncSession = Depends(get_db)):
+    from datetime import UTC, datetime
+
+    from app.services.blueprint_forecast import (
+        DRIVERS,
+        MONTH_FIELDS,
+        clean_post_funding,
+        forecast_preview,
+    )
+    from app.services.resource_assessments import validate_json_object
+
+    intake, _, _ = await _room(db, payload, request)
+    if not blueprint_verification.mobile(intake):
+        raise HTTPException(404, "Forecast review is unavailable for this playbook.")
+    editing = payload.expected_revision is not None
+    if editing:
+        intake = (await db.execute(select(PublicUnderwritingIntake).where(PublicUnderwritingIntake.id == intake.id)
+                                  .with_for_update().execution_options(populate_existing=True))).scalar_one()
+        blueprint_verification.require_sms(intake)
+    data = dict(sessions.blueprint_data(intake))
+    answers = dict(data.get("answers") or {})
+    if editing:
+        sessions._reject_revision(data, payload.expected_revision)
+        if payload.drivers is not None:
+            answers["forecast_drivers"] = {key: payload.drivers[key] for key in DRIVERS if key in payload.drivers}
+        if payload.monthly_actuals is not None:
+            answers["forecast_monthly_actuals"] = {
+                key: {field: row[field] for field in MONTH_FIELDS if field in row}
+                for key, row in payload.monthly_actuals.items() if isinstance(row, dict) and len(key) == 7
+            }
+        if payload.post_funding is not None:
+            answers["forecast_post_funding"] = clean_post_funding(payload.post_funding)
+        if payload.calendar_year_confirmed is not None:
+            answers["forecast_calendar_year_confirmed"] = payload.calendar_year_confirmed
+    validate_json_object(answers)
+    evidence = await reports.suggested_evidence(db, intake, answers=answers)
+    draft = forecast_preview(blueprint_mobile.assessable_answers(intake, answers, evidence), evidence)
+    if editing:
+        if payload.confirmed_fingerprint:
+            if not draft["ready_for_review"] or payload.confirmed_fingerprint != draft["fingerprint"]:
+                raise HTTPException(409, "Refresh the forecast and review the latest evidence before confirming.")
+            answers["forecast_confirmed_fingerprint"] = draft["fingerprint"]
+            draft["confirmed"] = True
+        if payload.cpa_review is not None:
+            if not draft["confirmed"]:
+                raise HTTPException(422, "Confirm the forecast assumptions before adding an accountant-reviewed what-if.")
+            from app.services.blueprint_forecast import allowed_tax_what_if
+
+            answers["forecast_cpa_review"] = {**payload.cpa_review, "forecast_fingerprint": draft["fingerprint"]}
+            if not allowed_tax_what_if(answers, draft):
+                raise HTTPException(422, "Add the accountant's documented alternative, source, and supported amount.")
+        validate_json_object(answers)
+        data.update(answers=answers, revision=data.get("revision", 1) + 1, updated_at=datetime.now(UTC).isoformat())
+        intake.intake_state = {**intake.intake_state, "blueprint": data}
+        await db.commit()
+    return {"forecast": draft, "revision": data.get("revision", 1),
+            "drivers": answers.get("forecast_drivers") or {}, "monthly_actuals": answers.get("forecast_monthly_actuals") or {},
+            "calendar_year_confirmed": answers.get("forecast_calendar_year_confirmed") is True,
+            "cpa_review": answers.get("forecast_cpa_review"), "post_funding": answers.get("forecast_post_funding")}
+
+
+@router.post("/email", status_code=202)
+async def email_pdf(payload: PdfAccess, db: AsyncSession = Depends(get_db)):
+    intake, _, _ = await _owner(db, payload.blueprint_token, True)
+    if not blueprint_verification.mobile(intake) or not blueprint_verification.confirmed(intake, "email"):
+        raise HTTPException(403, "Verify your email address to request delivery.")
+    row = await reports.scoped_snapshot(db, intake, payload.snapshot_id)
+    if row.pdf_status != "ready":
+        raise HTTPException(409, "Your PDF is still being prepared.")
+    await reports.queue_owner_delivery(db, intake, row)
+    await db.commit()
+    return {"status": "queued"}
 
 
 class RoomShare(RoomAccess):

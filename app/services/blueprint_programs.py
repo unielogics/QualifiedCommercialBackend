@@ -320,9 +320,22 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
         context["business_age_years"] = number(answers.get("years_in_business"))
     if answers.get("credit_score") is None:
         context["credit_score"] = number(answers.get("estimated_credit_score"))
-    evaluation = evaluate_rules(_value(_value(program, "published_version"), "rules"), context)
+    rules = _value(_value(program, "published_version"), "rules")
+    band = answers.get("business_age_band")
+    if band in {"2_to_4", "5_plus"}:
+        from app.services.blueprint_forecast import evaluate_business_age_band
+
+        evaluation, age_pending = evaluate_business_age_band(rules, context, band)
+        if age_pending and not quote_only:
+            result["missing_information"].append("Confirm the business start date for this program’s published age requirement.")
+            return result
+    else:
+        evaluation = evaluate_rules(rules, context)
     result["rule_state"] = evaluation.state
     result["screening_reasons"].extend(evaluation.reasons)
+    if not quote_only and answers.get("public_flow_version") == 3 and evaluation.state not in ("pass", "fail"):
+        result["missing_information"].append("Confirm the remaining facts required by this program’s published criteria.")
+        return result
     if not quote_only and evaluation.state == "fail":
         result["status"] = "manual_review"
         return result
@@ -336,6 +349,9 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
             return result
         if scope_match is None:
             result["rule_state"] = "unknown"
+            if answers.get("public_flow_version") == 3:
+                result["missing_information"].append("Confirm all required facts for the published program scope.")
+                return result
     financial_limits = _value(_value(program, "published_version"), "financial_limits")
     minimum_earnings = _value(financial_limits, "minimum_annual_ebitda")
     if not quote_only and minimum_earnings is not None and annual is not None and annual < minimum_earnings:
@@ -366,6 +382,15 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
             "funding_gap": money(max(0, requested - principal)) if requested is not None else None,
             "monthly_difference": None, "factor": None, "amount_basis": "gross_principal"})
     result["status"] = "preliminary" if result["scenarios"] else "manual_review"
+    if not quote_only and answers.get("public_flow_version") == 3:
+        from app.services.blueprint_forecast import loan_goal_table
+
+        result["goal_terms"] = loan_goal_table(
+            requested, minimum, maximum, months, rates[1], retained, annual,
+            config.minimum_dscr if config.sizing_method in {"dscr", "dscr_and_revenue"} else None,
+            config.revenue_multiplier if config.sizing_method in {"revenue_percentage", "dscr_and_revenue"} else None,
+            sizing_revenue, balances, config.debt_balance_treatment, config, fees[1], fixed[1],
+        )
     return result
 
 

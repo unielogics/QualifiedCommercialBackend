@@ -80,13 +80,19 @@ def bank_and_contact_suggestions(rows, answers):
             group = groups.setdefault(key, {"key": key, "label": f"{bank or 'Source account'}" + (f" ending {mask}" if known_account else " · " + file.file_name),
                                            "source_file_ids": set(), "months": {}, "conflicts": set()})
             group["source_file_ids"].add(str(file.id))
+            group.setdefault("plaid", False)
+            if facts.get("source") == "plaid_assets":
+                group["plaid"] = True
             entry = {"month": month,
                      "deposits": _number(_value(raw, "total_deposits_and_credits", "total_deposits", "deposits")),
                      "withdrawals": _number(_value(raw, "total_withdrawals_and_debits", "total_withdrawals", "withdrawals")),
+                     **{key: raw[key] for key in ("cost_of_goods_sold_cash", "operating_expenses_cash", "unclassified_deposits", "identified_customer_receipts")
+                        if _number(raw.get(key)) is not None},
                      "average_daily_balance": _number(_value(raw, "average_daily_balance", "average_ledger_balance")),
                      "negative_balance_days": _number(_value(raw, "negative_balance_days", "negative_days")),
                      "eligible_deposits": _number(_value(raw, "eligible_business_deposits", "eligible_deposits")),
-                     "excluded_deposits": _number(_value(raw, "excluded_deposits", "non_sales_inflows", "non_revenue_deposits")),
+                     "excluded_deposits": (_number(_value(raw, "excluded_deposits", "non_sales_inflows", "non_revenue_deposits"))
+                                           if not _number(raw.get("unclassified_deposits")) else None),
                      "beginning_balance": _number(raw.get("beginning_balance")),
                      "ending_balance": _number(raw.get("ending_balance")),
                      "nsf_count": _number(_value(raw, "nsf_or_overdraft_count", "nsf_count"))}
@@ -120,8 +126,11 @@ def bank_and_contact_suggestions(rows, answers):
                 group["conflicts"].add(month)
             else:
                 group["months"][month] = entry
+    now_month = datetime.now(ZoneInfo("America/New_York")).strftime("%Y-%m")
     accounts = [{"key": g["key"], "label": g["label"], "months_count": len(g["months"]),
-                 "source_file_ids": sorted(g["source_file_ids"])} for g in groups.values()]
+                 "complete_months": sum(row.get("complete_month") is True and month < now_month and month not in g["conflicts"]
+                                        for month, row in g["months"].items()),
+                 "plaid": g["plaid"], "source_file_ids": sorted(g["source_file_ids"])} for g in groups.values()]
     selected = answers.get("bank_account_key")
     if not isinstance(selected, str):
         selected = None

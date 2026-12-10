@@ -111,6 +111,31 @@ def _merge_document_evidence_month(
     return merged
 
 
+def classify_playbook_inflows(transactions):
+    """Recognize explicit settlement and non-sales descriptions. Leave other credits unclassified."""
+    classes = dict.fromkeys(("eligible_deposits", "excluded_deposits", "unclassified_deposits"), 0.0)
+    for row in transactions:
+        amount = row["amount"]
+        if amount <= 0:
+            continue
+        label = row["description"].casefold()
+        if any(marker in label for marker in ("internal transfer", "account transfer", "transfer from ",
+                                               "loan proceeds", "owner contribution", "capital contribution")):
+            category = "excluded_deposits"
+        elif any(marker in label for marker in ("stripe payout", "square payout", "shopify payout",
+                                                 "merchant settlement", "merchant card deposit")):
+            category = "eligible_deposits"
+        else:
+            category = "unclassified_deposits"
+        classes[category] += amount
+    for category in classes:
+        classes[category] = round(classes[category], 2)
+    if classes["unclassified_deposits"]:
+        # A subtotal of identified receipts cannot stand in for the full month's eligible deposits.
+        classes["identified_customer_receipts"] = classes.pop("eligible_deposits")
+    return classes
+
+
 def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Convert Plaid Asset Report JSON to per-account canonical extractions.
 
@@ -197,6 +222,7 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                         "month": month_key,
                         "total_deposits": deposits,
                         "total_withdrawals": withdrawals,
+                        **classify_playbook_inflows(month_transactions),
                         "transaction_period_complete": month_key in covered_months,
                         "balance_days_observed": len({observed for observed, _ in balances}),
                         "ending_balance_date": balances[-1][0].isoformat() if balances else None,

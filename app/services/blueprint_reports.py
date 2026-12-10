@@ -16,7 +16,6 @@ from app.config import get_settings
 from app.models.blueprint import BlueprintDelivery, BlueprintSnapshot
 from app.models.bucket import BucketFile, BucketFileAnalysis, BucketShare, BucketUploadLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.services.blueprint_evidence import statement_backed_answers
 from app.services.blueprint_pdf import DEFAULT_BRANDING, render_blueprint_pdf
 
 
@@ -103,9 +102,14 @@ def report_copy(answers: dict, current: dict, prospective: dict | None, locale: 
             }
         )
     if needs_bank and (not answers.get("bank_months") or any("bank" in item.casefold() or "deposit" in item.casefold() for item in missing)):
-        actions.append({"key": "bank", "label": t(
-            "Connect your business bank or upload complete bank statement PDFs. Review the extracted figures with your accountant.",
-            "Conecte su cuenta comercial o cargue estados bancarios completos en PDF. Revise las cifras extraídas con su contador.")})
+        label = (
+            t("Connect your business bank in Plaid. Six complete months are preferred; three are needed for analysis.",
+              "Conecte la banca de su negocio en Plaid. Se recomiendan seis meses completos; se necesitan tres para el análisis.")
+            if answers.get("public_flow_version") == 3 else t(
+                "Connect your business bank or upload complete bank statement PDFs. Review the extracted figures with your accountant.",
+                "Conecte su cuenta comercial o cargue estados bancarios completos en PDF. Revise las cifras extraídas con su contador.")
+        )
+        actions.append({"key": "bank", "label": label})
     if answers.get("has_term_loans") is None:
         actions.append(
             {
@@ -301,15 +305,42 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
     state = dict(intake.intake_state or {})
     draft = dict(state.get("blueprint") or {})
     answers = dict(draft.get("answers") or {})
+    from app.services import blueprint_mobile, blueprint_verification
+    from app.services.blueprint_forecast import (
+        allowed_tax_what_if,
+        forecast_preview,
+        post_funding_plan,
+        projected_answers,
+    )
+
     evidence = await suggested_evidence(db, intake)
-    answers = statement_backed_answers(answers, evidence)
+    mobile = blueprint_verification.mobile(intake)
+    answers = blueprint_mobile.assessable_answers(intake, answers, evidence)
+    progress = blueprint_mobile.evidence_progress(answers, evidence) if mobile else {}
+    awaiting_tax = bool(progress.get("tax_upload_required") and progress.get("tax_status") != "ready")
     current = await build_blueprint_program_report(db, answers, playbook_only=True)
     prospective = None
-    planned = prospective_answers(answers)
+    forecast = forecast_preview(answers, evidence) if mobile else None
+    planned = projected_answers(answers, forecast) if forecast else prospective_answers(answers)
     if planned is not None:
         prospective = await build_blueprint_program_report(db, planned, playbook_only=True)
         prospective = {**prospective, "conditional": True, "requires_accountant_review": True}
     report = report_copy(answers, current, prospective, intake.preferred_language, evidence=evidence, playbook_only=True)
+    if mobile:
+        report.update(version=3, mobile=True, evidence_progress=progress, upload_pending=awaiting_tax)
+        # The portal reads the draft through its dedicated review endpoint, never from a downloadable report.
+        report["forecast"] = forecast if forecast and forecast["confirmed"] else {
+            "year": forecast["year"], "filed_year": forecast["filed_year"], "baseline": forecast["baseline"],
+            "missing": forecast["missing"], "period": forecast["period"], "confirmed": False,
+        }
+        report["cpa_what_if"] = allowed_tax_what_if(answers, forecast)
+        report["post_funding"] = post_funding_plan(answers)
+        if not forecast["confirmed"]:
+            report["actions"].insert(0, {
+                "key": "forecast", "label": "Review the forecast assumptions in your private playbook."
+                if intake.preferred_language != "es" else "Revise los supuestos del pronóstico en su plan privado.",
+            })
+        report["goal_comparison"] = {"requested_amount": answers.get("requested_amount"), "state": "per_program"}
     from pydantic import ValidationError
 
     from app.models.app_settings import AppSettings
@@ -367,6 +398,7 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
             profile_id=profile.id,
             input_fingerprint=mark,
             report=report,
+            pdf_status="waiting_evidence" if awaiting_tax else "queued",
             contact=contact,
             locale=intake.preferred_language,
         )
@@ -380,7 +412,7 @@ def snapshot_read(row: BlueprintSnapshot) -> dict:
     es = row.locale == "es"
     report = {
         key: value for key, value in row.report.items()
-        if key not in {"current", "prospective", "program_results", "goal_comparison", "missing_information", "status"}
+        if key not in {"current", "prospective", "program_results", "goal_comparison", "missing_information", "status", "forecast", "cpa_what_if", "post_funding"}
     }
     report["headline"] = "Su plan personalizado está listo" if es else "Your funding playbook"
     report["summary"] = (
@@ -412,6 +444,15 @@ async def scoped_snapshot(db, intake, snapshot_id=None):
     if row is None:
         raise HTTPException(404, "Blueprint version not found")
     return row
+
+
+def cover_url(intake, row):
+    if row.pdf_status != "ready" or not row.report.get("mobile"):
+        return None
+    from app.services.payment_authorization import presign_private_s3_object
+
+    key = f"{get_settings().buckets_s3_prefix}/blueprints/{intake.bucket_id}/{row.id}-cover.png"
+    return presign_private_s3_object(key, ttl_seconds=900)
 
 
 async def pdf_link(db, intake, snapshot_id=None):
@@ -536,6 +577,13 @@ async def suggested_evidence(db, intake, *, answers=None):
     if answers is None:
         answers = (state.get("blueprint") or {}).get("answers") or {}
     contact = (state.get("blueprint") or {}).get("contact") or state.get("contact") or {}
+    from app.services import blueprint_mobile, blueprint_verification
+
+    if blueprint_verification.mobile(intake):
+        selected_packet = (state.get("blueprint") or {}).get("selected_return_packet")
+        rows = [(file, analysis) for file, analysis in rows
+                if file.source_detail != blueprint_mobile.PHOTO_SOURCE
+                and (file.source_entity_type != blueprint_mobile.PACKET_TYPE or str(file.id) == selected_packet)]
     tax = tax_suggestions(rows, answers, business_name=getattr(intake, "business_name", None) or contact.get("business_name") or answers.get("business_name"))
     bank = bank_and_contact_suggestions(rows, answers)
     return {
@@ -591,8 +639,27 @@ async def _make_pdf(db, row):
         )
         db.add(file)
         await db.flush()
+    if row.report.get("mobile"):
+        import fitz
+
+        with fitz.open(stream=content, filetype="pdf") as document:
+            cover = document[0].get_pixmap(matrix=fitz.Matrix(0.55, 0.55), alpha=False).tobytes("png")
+        put_private_s3_object(key=key.removesuffix(".pdf") + "-cover.png", body=cover,
+                              content_type="image/png", prevent_overwrite=True)
     row.pdf_file_id = file.id
     row.pdf_status, row.error = "ready", None
+    from app.services.blueprint_verification import mobile
+
+    if not mobile(intake):
+        await queue_owner_delivery(db, intake, row)
+
+
+async def queue_owner_delivery(db, intake, row):
+    from app.services.blueprint_verification import confirmed, mobile
+
+    if mobile(intake) and (not confirmed(intake, "sms") or not confirmed(intake, "email")):
+        return
+    idempotency_key = f"owner:{row.id}" if mobile(intake) else "owner:ready"
     consent = (intake.intake_state or {}).get("legal_acceptance") or {}
     if consent.get("blueprint_delivery_requested") is False:
         return
@@ -600,7 +667,7 @@ async def _make_pdf(db, row):
         await db.execute(
             select(BlueprintDelivery.id).where(
                 BlueprintDelivery.intake_id == intake.id,
-                BlueprintDelivery.idempotency_key == "owner:ready",
+                BlueprintDelivery.idempotency_key == idempotency_key,
             )
         )
     ).scalar_one_or_none()
@@ -609,7 +676,7 @@ async def _make_pdf(db, row):
             BlueprintDelivery(
                 intake_id=intake.id,
                 snapshot_id=row.id,
-                idempotency_key="owner:ready",
+                idempotency_key=idempotency_key,
                 kind="owner",
                 recipient_name=intake.full_name,
                 recipient_email=intake.email,
@@ -623,6 +690,13 @@ async def _deliver(db, delivery):
 
     snapshot = await db.get(BlueprintSnapshot, delivery.snapshot_id)
     intake = await db.get(PublicUnderwritingIntake, delivery.intake_id)
+    from app.services.blueprint_verification import confirmed, mobile
+
+    if mobile(intake) and (not confirmed(intake, "sms") or
+                           delivery.kind == "owner" and
+                           (not confirmed(intake, "email") or delivery.recipient_email != intake.email)):
+        delivery.status, delivery.error = "cancelled", "Destination verification changed"
+        return
     link = await db.get(BucketUploadLink, intake.bucket_upload_link_id)
     base = get_settings().frontend_app_url.rstrip("/")
     es = snapshot.locale == "es"

@@ -579,12 +579,28 @@ def _pdf_bank(b, report):
                       "Solo se muestran meses cerrados y la cuenta seleccionada. Las exclusiones desconocidas siguen pendientes; aquí no se combinan cuentas ni se anualizan depósitos."), size=8, color=MUTED)
     else:
         b.callout(t("Start with complete source records", "Comience con documentos completos"),
+                  t("Connect your business account through Plaid to confirm your latest complete months.",
+                    "Conecte su cuenta empresarial por Plaid para confirmar los últimos meses completos.") if report.get("mobile") else
                   t("Connect your business account through Plaid or upload complete original statements. Confirm the account and closed-month coverage before using any deposit total.",
                     "Conecte su cuenta empresarial mediante Plaid o cargue estados originales completos. Confirme la cuenta y los meses cerrados antes de usar totales."))
         for label in [t("Identify the business account and the complete statement period.", "Identifique la cuenta y el período completo del estado."),
                       t("Label transfers, loan proceeds and owner contributions with supporting records.", "Identifique transferencias, préstamos y aportes con respaldo."),
                       t("Confirm gross deposits and exclusions separately. An unknown amount is not zero.", "Confirme depósitos brutos y exclusiones por separado. Un importe desconocido no equivale a cero.")]:
             b.paragraph("- " + label, size=9.2)
+    if report.get("mobile"):
+        sourced = (report.get("facts") or {}).get("bank_months") or []
+        metrics = ("withdrawals", "average_daily_balance", "negative_balance_days", "nsf_count", "unclassified_deposits")
+        if any(_numeric(row.get(key)) for row in sourced for key in metrics):
+            def bank_cell(row, key):
+                value = row.get(key)
+                if key in {"negative_balance_days", "nsf_count"} and _numeric(value):
+                    return str(int(value))
+                return _pdf_amount(value, b)
+
+            b.table([t("Month", "Mes"), t("Withdrawals", "Retiros"), t("Avg. daily balance", "Saldo diario prom."),
+                     t("Negative days", "Días negativos"), t("NSF", "NSF"), t("Unclassified", "Sin clasificar")],
+                    [[row["month"], *(bank_cell(row, key) for key in metrics)] for row in sourced],
+                    [66, 96, 98, 81, 69, 114], row_min=23)
     b.callout(t("Reconcile the period, not just the total", "Concilie el período, no solo el total"),
               t("Customer collections and filed sales can differ because of timing, receivables, refunds, fees and accounting method. Match the entity, accounts and exact dates before comparing. Do not force deposits to equal tax revenue or profit.",
                 "Los cobros y ventas declaradas pueden diferir por plazos, cuentas por cobrar, reembolsos, cargos y método contable. Confirme entidad, cuentas y fechas antes de comparar. No fuerce depósitos a igualar ingresos o ganancias fiscales."))
@@ -646,6 +662,14 @@ def _pdf_accountant(b, report):
         b.callout(t("Make the next discussion useful", "Prepare una conversación útil"),
                   t("A numeric earnings target is still pending. Ask your accountant to reconcile the bank, books and filed return, confirm continuing debt and identify supportable operating improvements for the next unfiled year.",
                     "El objetivo numérico sigue pendiente. Pida conciliar bancos, libros y declaración, confirmar deuda vigente e identificar mejoras operativas justificables para el próximo año sin declarar."))
+    adjustment = report.get("cpa_what_if")
+    if adjustment:
+        b.callout(t("Accountant-reviewed what-if", "Alternativa revisada por el contador"),
+                  adjustment["reference"] + " · " + adjustment["explanation"] + " · " +
+                  t("Projected profit", "Ganancia proyectada") + " " + money(adjustment["projected_profit"]))
+    if report.get("mobile"):
+        b.paragraph(t("Prepare a separate post-funding monthly cash plan. Include use of proceeds, expected operating benefit and all continuing payments.",
+                      "Prepare una proyección mensual de caja posterior al financiamiento. Incluya el uso de los fondos, el beneficio y los pagos que continúan."))
     conflicts = worksheet.get("conflicts") or []
     if conflicts:
         b.label(t("RESOLVE SOURCE DIFFERENCES FIRST", "RESUELVA PRIMERO LAS DIFERENCIAS"))
@@ -705,15 +729,205 @@ def _pdf_actions(b, report):
                   "Solo planificación educativa. No es decisión crediticia, aprobación, compromiso, oferta ni cálculo fiscal. El financiamiento y tratamiento fiscal requieren revisión profesional y del prestamista."), size=7.5, color=MUTED, gap=4)
 
 
+
+def _pdf_forecast(b, report):
+    t = b.t
+    forecast = report.get("forecast") or {}
+    filed = forecast.get("baseline") or {}
+    reviewed = forecast.get("confirmed") is True
+    base = (forecast.get("scenarios") or {}).get("base") or {} if reviewed else {}
+    filed_year = forecast.get("filed_year") or t("Filed", "Declarado")
+    year = forecast.get("year") or t("Projected", "Proyectado")
+    b.new_page(t("Filed results and the forecast.", "Resultados declarados y pronóstico."),
+               t("01 / FINANCIAL COMPARISON", "01 / COMPARACIÓN FINANCIERA"),
+               t("Review the baseline, each estimate and the records behind it.",
+                 "Revise la base, cada estimado y los documentos de respaldo."))
+    labels = (
+        ("revenue", t("Revenue", "Ingresos"), t("Filed sales; books and reconciled receipts for forecast.", "Ventas declaradas; libros y cobros conciliados.")),
+        ("cost_of_goods_sold", t("Cost of goods sold", "Costo de ventas"), t("Filed cost basis; actual costs or reviewed ratio.", "Costo declarado; costos reales o proporción revisada.")),
+        ("gross_profit", t("Gross profit", "Ganancia bruta"), t("Revenue less cost of goods sold.", "Ingresos menos costo de ventas.")),
+        ("operating_expenses", t("Operating expenses before interest and D&A", "Gastos operativos antes de intereses y D&A"), t("Books and reviewed operating expense assumptions.", "Libros y supuestos de gastos revisados.")),
+        ("ebitda", "EBITDA", t("Gross profit less operating expenses on the forecast basis.", "Ganancia bruta menos gastos operativos del pronóstico.")),
+        ("interest", t("Interest", "Intereses"), t("Return and supporting schedules; review timing.", "Declaración y anexos; revise el período.")),
+        ("depreciation", t("Depreciation", "Depreciación"), t("Review applicable schedules.", "Revise anexos aplicables.")),
+        ("amortization", t("Amortization", "Amortización"), t("Review applicable schedules.", "Revise anexos aplicables.")),
+        ("profit", t("Business profit measure", "Medida de ganancia del negocio"), t("Filed profit or projected profit after interest and D&A.", "Ganancia declarada o proyectada después de intereses y D&A.")),
+    )
+    period = forecast.get("period") or []
+    if len(period) == 2:
+        b.paragraph(t("Forecast reporting period", "Período del pronóstico") + " " + " – ".join(period), size=8, color=MUTED)
+    rows = []
+    for key, label, basis in labels:
+        past = filed.get(key)
+        next_value = base.get(key)
+        change = t("Pending", "Pendiente")
+        if _numeric(past) and _numeric(next_value):
+            change = f"{(next_value - past) / past:+.1%}" if past > 0 else money(next_value - past)
+        rows.append([label, _pdf_amount(past, b), _pdf_amount(next_value, b), change, basis])
+    b.table([t("Measure", "Medida"), f"{filed_year} " + t("reported / derived", "declarado / derivado"),
+             f"{year} " + t("forecast", "pronóstico"), t("Change", "Cambio"), t("Basis / review", "Base / revisión")],
+            rows, [141, 83, 87, 65, 148], row_min=26)
+    if not reviewed:
+        b.callout(t("Forecast pending", "Pronóstico pendiente"),
+                  t("Review and confirm the period, source records and assumptions in your private playbook. The preparation steps below explain how to complete the forecast.",
+                    "Revise y confirme el período, los documentos y los supuestos en su plan privado. Los pasos explican cómo completar el pronóstico."))
+        return
+    months = forecast.get("monthly") or []
+    b.new_page(t("How the forecast was built.", "Cómo se construyó el pronóstico."),
+               t("02 / MONTHLY EVIDENCE", "02 / EVIDENCIA MENSUAL"),
+               t("Each month has a source. Replacing estimates with reviewed accounting figures updates the forecast.",
+                 "Cada mes tiene una fuente. Los datos contables revisados actualizan el pronóstico."))
+    colors = {"books": NAVY, "bank_proxy": TEAL, "earlier_estimate": (0.38, 0.53, 0.65),
+              "remaining_forecast": GOLD, "missing": LINE}
+    captions = {"books": t("Books", "Libros"), "bank_proxy": t("Receipts proxy", "Base de cobros"),
+                "earlier_estimate": t("Earlier estimate", "Estimado previo"),
+                "remaining_forecast": t("Remaining forecast", "Pronóstico restante"), "missing": t("Pending", "Pendiente")}
+    values = [row.get("revenue") for row in months if _numeric(row.get("revenue"))]
+    if values and max(values) > 0:
+        b.ensure(165)
+        bottom = b.y + 105
+        for index, row in enumerate(months):
+            value = row.get("revenue")
+            x = 46 + index * 43.5
+            if _numeric(value) and value >= 0:
+                height = 99 * value / max(values)
+                b.page.draw_rect(fitz.Rect(x, bottom - height, x + 27, bottom), color=None, fill=colors[row["source"]])
+            b.draw(str(row["month"])[5:], x + 6, bottom + 7, 24, 7, color=MUTED)
+        b.y = bottom + 24
+        legend = [captions[key] for key in colors if any(row["source"] == key for row in months)]
+        b.paragraph(" · ".join(legend), size=8, color=MUTED)
+    summary = []
+    for key, label in captions.items():
+        matching = [row for row in months if row["source"] == key]
+        if not matching:
+            continue
+        amounts = [row.get("revenue") for row in matching]
+        total = sum(amounts) if all(_numeric(amount) for amount in amounts) else None
+        summary.append([label, ", ".join(row["month"] for row in matching), _pdf_amount(total, b)])
+    if summary:
+        b.table([t("Source", "Fuente"), t("Months", "Meses"), t("Revenue", "Ingresos")], summary, [143, 262, 119], row_min=25)
+    assumptions = forecast.get("assumptions") or {}
+    drivers = (
+        ("earlier_sales_growth_pct", t("Earlier-month sales growth", "Crecimiento de ventas previas")),
+        ("earlier_expense_growth_pct", t("Earlier-month expense growth", "Crecimiento de gastos previos")),
+        ("cost_ratio_pct", t("Cost of goods ratio", "Proporción de costo de ventas")),
+        ("remaining_monthly_sales", t("Remaining-month sales", "Ventas de meses restantes")),
+        ("remaining_monthly_expenses", t("Remaining-month expenses", "Gastos de meses restantes")),
+    )
+    b.table([t("Reviewed driver", "Supuesto revisado"), t("Value", "Valor")],
+            [[label, f"{assumptions[key]:.2f}%" if key.endswith("_pct") else money(assumptions[key])]
+             for key, label in drivers if _numeric(assumptions.get(key))], [304, 220], row_min=23)
+    b.new_page(t("From revenue to operating profit.", "De los ingresos a la ganancia operativa."),
+               t("03 / EARNINGS BRIDGE", "03 / COMPOSICIÓN DE GANANCIAS"),
+               t("Read operating earnings separately from the reported profit and lender policy.",
+                 "Considere las ganancias operativas por separado de la utilidad fiscal y la política crediticia."))
+    bridge = [(labels[index][1], base.get(key), color) for index, key, color in (
+        (0, "revenue", NAVY), (1, "cost_of_goods_sold", MUTED), (3, "operating_expenses", GOLD),
+        (4, "ebitda", TEAL), (8, "profit", NAVY))]
+    b.bars(t("Revenue and cost components", "Componentes de ingresos y costos"), bridge)
+    scenarios = forecast.get("scenarios") or {}
+    if len(scenarios) > 1:
+        options = {"downside": t("Downside", "Desfavorable"), "base": t("Base", "Base"), "upside": t("Upside", "Favorable")}
+        b.table([t("Scenario", "Escenario"), t("Sales", "Ventas"), "EBITDA", t("Profit", "Ganancia")],
+                [[options[key], _pdf_amount(scenarios[key]["revenue"], b), _pdf_amount(scenarios[key]["ebitda"], b),
+                  _pdf_amount(scenarios[key]["profit"], b)] for key in options if key in scenarios], [140, 128, 128, 128])
+    earlier_revenue, earlier_profit = filed.get("revenue"), filed.get("profit")
+    if _numeric(earlier_revenue) and earlier_revenue > 0 and _numeric(earlier_profit) and earlier_profit > 0 and _numeric(base.get("revenue")) and _numeric(base.get("profit")):
+        sales_change = base["revenue"] / earlier_revenue - 1
+        profit_change = base["profit"] / earlier_profit - 1
+        if profit_change > sales_change:
+            b.callout(t("Explain the margin change", "Explique el cambio de margen"),
+                      t(f"Forecast profit changes {profit_change:+.1%} while sales change {sales_change:+.1%}. Reconcile payroll and supplier costs with the books before using the forecast for review.",
+                        f"La ganancia proyectada cambia {profit_change:+.1%} y las ventas {sales_change:+.1%}. Concilie nómina y costos de proveedores con los libros."))
+
+
+def _pdf_funding_gap(b, report):
+    t = b.t
+    now = (report.get("current") or {}).get("program_results") or []
+    later = (report.get("prospective") or {}).get("program_results") or []
+    b.new_page(t("Work backward from the two-year goal.", "Parta de la meta a dos años."),
+               t("FINANCING AND REPAYMENT", "FINANCIAMIENTO Y PAGO"),
+               t("Each program uses its own published payment, sizing and evidence rules.",
+                 "Cada programa usa sus propias reglas publicadas de pago, monto y respaldo."))
+    requested = (report.get("facts") or {}).get("requested_amount")
+    b.cards([(t("PLANNING GOAL", "META DE PLANIFICACIÓN"), _pdf_amount(requested, b),
+              t("Requested gross principal", "Capital bruto solicitado")),
+             (t("CONTINUING DEBT / MONTH", "DEUDA MENSUAL VIGENTE"),
+              _pdf_amount((report.get("facts") or {}).get("current_monthly_debt_payments"), b),
+              t("Include obligations that stay in place", "Incluya obligaciones que siguen vigentes"))])
+    if not now and not later:
+        b.callout(t("Program range pending", "Rango del programa pendiente"),
+                  t("Use the preparation plan to confirm your records. A program illustration needs a complete published policy and the required evidence.",
+                    "Confirme sus documentos con el plan de preparación. Una ilustración requiere reglas publicadas completas y el respaldo exigido."))
+        return
+    combined = [("filed", row) for row in now] + [("forecast", row) for row in later]
+    combined.sort(key=lambda item: (not any(term["months"] == 24 for term in item[1].get("goal_terms", [])),
+                                    item[1]["program_key"], item[0]))
+    for basis, result in combined:
+        terms = result.get("goal_terms") or []
+        label = t("Reviewed forecast", "Pronóstico revisado") if basis == "forecast" else t("Current figures", "Cifras actuales")
+        name = result.get("program_name") or result["program_key"]
+        b.label(name + " · " + label)
+        b.paragraph(f"Policy {result['criteria_version']} | Terms {result['terms_version']}", size=8, color=MUTED)
+        if not terms:
+            b.paragraph(t("Range pending. Confirm the program’s remaining requirements in the preparation plan.",
+                          "Rango pendiente. Confirme los requisitos restantes del programa en el plan."), size=8.7)
+            continue
+        two_year = next((row for row in terms if row["months"] == 24), None)
+        if two_year and _numeric(two_year.get("cash_gap")) and two_year["cash_gap"] > 0:
+            b.bars(t("Two-year annual cash-flow gap", "Brecha anual de flujo a dos años"),
+                   [(t("Cash available", "Flujo disponible"), two_year["cash_available"], TEAL),
+                    (t("Cash required", "Flujo requerido"), two_year["annual_cash_required"], NAVY),
+                    (t("Additional cash flow", "Flujo adicional"), two_year["cash_gap"], GOLD)])
+        b.table([t("Term / rate", "Plazo / tasa"), t("Monthly at goal", "Pago de la meta"),
+                 t("Annual cash needed", "Flujo anual requerido"), "DSCR", t("Modeled capacity", "Capacidad estimada")],
+                [[f"{row['months']} " + t("mo", "mes") + f" / {row['rate']:g}%", money(row["payment"]),
+                  _pdf_amount(row["annual_cash_required"], b), f"{row['dscr']:.2f}x" if _numeric(row.get("dscr")) else "—",
+                  _pdf_amount(row["capacity"], b)] for row in terms], [102, 117, 120, 58, 127], row_min=28)
+        for row in terms:
+            b.paragraph(f"{row['months']} " + t("months", "meses") + f" · {t('Net proceeds', 'Efectivo neto')} {money(row['net_proceeds'])} · {t('Fees', 'Cargos')} {money(row['fee'])} · {t('Scheduled interest', 'Intereses programados')} {money(row['total_interest'])}", size=7.6, color=MUTED, gap=5)
+        b.y += 12
+    b.paragraph(t("The conditional examples depend on the verified evidence, policy versions and the stated pricing used.",
+                  "Los ejemplos condicionales dependen del respaldo, las versiones y el precio indicados."), size=8, color=MUTED)
+
+
+
+def _pdf_post_funding(b, report):
+    t = b.t
+    data = report.get("post_funding") or {}
+    rows = data.get("rows") or []
+    if not rows and not data.get("use"):
+        return
+    b.new_page(t("Plan cash after funding.", "Planifique la caja después del financiamiento."),
+               t("POST-FUNDING MONTHLY PROJECTION", "PROYECCIÓN MENSUAL POSTERIOR"),
+               t("Owner estimates for a separate post-funding period. Confirm costs, taxes and cash timing before reliance.",
+                 "Estimados del titular para un período posterior. Confirme costos, impuestos y tiempos antes de usarlos."))
+    if data.get("use"):
+        b.callout(t("Use of proceeds", "Uso de los fondos"), data["use"])
+    if rows:
+        b.table([t("Month", "Mes"), t("Sales", "Ventas"), t("Cost of goods / operating", "Costo de ventas / operación"),
+                 t("Continuing / new debt", "Deuda vigente / nueva"), t("Cash after debt", "Caja tras deuda")],
+                [[str(row["month"]), _pdf_amount(row.get("revenue"), b),
+                  _pdf_amount(row.get("cost_of_goods_sold"), b) + " / " + _pdf_amount(row.get("operating_expenses"), b),
+                  _pdf_amount(row.get("continuing_payment"), b) + " / " + _pdf_amount(row.get("new_payment"), b),
+                  _pdf_amount(row.get("after_debt"), b)] for row in rows], [52, 106, 126, 125, 115], row_min=32)
+
+
 def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: datetime) -> bytes:
     """Personalized edition: actual figures and explicit gaps, never sample defaults."""
     b = Editorial(locale, report.get("branding"), created_at.strftime("%Y-%m-%d"), report.get("reference", ""))
     _pdf_cover(b, report, contact)
-    _pdf_position(b, report)
-    _pdf_options(b, report)
+    if report.get("mobile"):
+        _pdf_forecast(b, report)
+        _pdf_funding_gap(b, report)
+    else:
+        _pdf_position(b, report)
+        _pdf_options(b, report)
     _pdf_bank(b, report)
     _pdf_return(b, report)
     _pdf_accountant(b, report)
+    if report.get("mobile"):
+        _pdf_post_funding(b, report)
     _pdf_actions(b, report)
     return b.finish()
 
