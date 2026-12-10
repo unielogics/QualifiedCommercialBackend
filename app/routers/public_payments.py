@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app import request_context
 from app.config import get_settings
 from app.db import get_db
 from app.models.bucket import BucketDocumentSignature, BucketFile, BucketRequestedDocument
@@ -77,6 +78,7 @@ class RoomPrivatePlanAuthorize(RoomPaymentAccess):
     typed_name: str = Field(min_length=2, max_length=180)
     consent: Literal[True]
     schedule_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    authorization_text_sha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class RoomPaymentRepairComplete(RoomPaymentAccess):
@@ -317,6 +319,16 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
         and pay._business_account_attested(funding_source)
     )
 
+    plan_authorization_text = None
+    if plan:
+        plan_authorization_text = ach_authorization.private_schedule_authorization_text(
+            total_amount_cents=plan.total_amount_cents,
+            account_mask=funding_source.account_mask if funding_source else None,
+            account_subtype=funding_source.account_subtype if funding_source else None,
+        )
+        if plan_mandate_current and plan_mandate and plan_mandate.authorization_text_snapshot:
+            plan_authorization_text = plan_mandate.authorization_text_snapshot
+
     remaining_ach = obligation.client_ach_cents if obligation else 0
     governing_ids = {
         line.governing_agreement_document_id
@@ -374,6 +386,7 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
             debit_window_start_at=debit_notice.debit_window_start_at,
             debit_window_end_at=debit_notice.debit_window_end_at,
             account_mask=funding_source.account_mask,
+            account_subtype=funding_source.account_subtype,
             revocation_cutoff_at=debit_notice.revocation_cutoff_at,
             agreement_sha256=obligation.agreement_sha256,
             obligation_sha256=obligation_sha,
@@ -383,6 +396,11 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
             # The typed signer is captured as separate signature evidence.
             payer_name=None,
         )
+        terms_version = ach_authorization.ONE_TIME_CCD_AUTHORIZATION_TEXT_VERSION
+        if mandate_current and mandate and mandate.authorization_text_snapshot:
+            exact_text = mandate.authorization_text_snapshot
+            terms_version = mandate.authorization_text_version
+        terms_hash = hashlib.sha256(exact_text.encode("utf-8")).hexdigest()
         authorization_terms = {
             "authorization_type": "one_time",
             "type": "one_time_business_ccd",
@@ -407,10 +425,10 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
             "revocation_cutoff_at": debit_notice.revocation_cutoff_at,
             "revocation_email": "support@qualifiedcommercial.com",
             "authorization_text": exact_text,
-            "authorization_text_version": ach_authorization.ONE_TIME_CCD_AUTHORIZATION_TEXT_VERSION,
-            "authorization_text_sha256": hashlib.sha256(exact_text.encode("utf-8")).hexdigest(),
-            "terms_version": ach_authorization.ONE_TIME_CCD_AUTHORIZATION_TEXT_VERSION,
-            "terms_sha256": hashlib.sha256(exact_text.encode("utf-8")).hexdigest(),
+            "authorization_text_version": terms_version,
+            "authorization_text_sha256": terms_hash,
+            "terms_version": terms_version,
+            "terms_sha256": terms_hash,
             "agreement_sha256": obligation.agreement_sha256,
             "obligation_sha256": obligation_sha,
         }
@@ -481,6 +499,7 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
             "institution_name": funding_source.institution_name,
             "account_name": funding_source.account_name,
             "account_mask": funding_source.account_mask,
+            "account_subtype": funding_source.account_subtype,
             "ach_class": funding_source.ach_class,
             "business_account_attested": pay._business_account_attested(funding_source),
         } if funding_source else None),
@@ -570,8 +589,10 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
             "production_term_sheet_id": str(plan.production_term_sheet_id) if plan.production_term_sheet_id else None,
             "production_term_sheet_version": plan.production_term_sheet_version,
             "schedule_sha256": plan.schedule_sha256,
-            "authorization_text": ach_authorization.private_schedule_authorization_text(
-                total_amount_cents=plan.total_amount_cents,
+            "authorization_text": plan_authorization_text,
+            "authorization_text_sha256": (
+                hashlib.sha256(plan_authorization_text.encode("utf-8")).hexdigest()
+                if plan_authorization_text else None
             ),
             "next_due_date": plan.next_due_date,
             "mandate": ({
@@ -967,6 +988,13 @@ async def public_payment_exchange(
     return await _state(db, profile, payload.private_plan_id)
 
 
+def _require_new_mandate_account_details(source: PaymentFundingSource) -> None:
+    if not ach_authorization.account_type_label(source.account_subtype) or not (source.account_mask or "").strip():
+        raise HTTPException(
+            409, "Reconnect the business bank account so Plaid can verify its checking or savings type and masked account number."
+        )
+
+
 @router.post("/application-profiles/public/room/{token}/payments/authorize")
 async def public_payment_authorize(
     token: str, payload: RoomPaymentAuthorize, request: Request, db: AsyncSession = Depends(get_db)
@@ -1005,7 +1033,6 @@ async def public_payment_authorize(
         or source.owner_type != "business"
         or str(source.ach_class).upper() != "CCD"
         or not pay._business_account_attested(source)
-        or not (source.account_mask or "").strip()
     ):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -1060,24 +1087,6 @@ async def public_payment_authorize(
     # is actually signing, not to a potentially different CRM contact.
     notice.recipient_name = payload.typed_name.strip()
     notice.recipient_email = signer_email
-    authorization_text = ach_authorization.one_time_fee_authorization_text(
-        amount_cents=obligation.client_ach_cents,
-        scheduled_debit_at=notice.scheduled_debit_at,
-        debit_window_start_at=notice.debit_window_start_at,
-        debit_window_end_at=notice.debit_window_end_at,
-        account_mask=source.account_mask,
-        revocation_cutoff_at=notice.revocation_cutoff_at,
-        agreement_sha256=obligation.agreement_sha256,
-        obligation_sha256=obligation_sha,
-        business_name=business_name,
-        payer_name=None,
-    )
-    authorization_sha = ach_fee_workflow.require_authorization_terms_binding(
-        submitted_sha256=payload.authorization_terms_sha256,
-        submitted_scheduled_debit_at=payload.scheduled_debit_at,
-        exact_text=authorization_text,
-        notice=notice,
-    )
     active = (
         await db.execute(
             select(AchMandate)
@@ -1090,7 +1099,7 @@ async def public_payment_authorize(
             .limit(1)
         )
     ).scalar_one_or_none()
-    if (
+    reusable = bool(
         active
         and active.funding_source_id == source.id
         and active.authorized_amount_cents == obligation.client_ach_cents
@@ -1098,8 +1107,31 @@ async def public_payment_authorize(
         and active.typed_name.casefold() == payload.typed_name.strip().casefold()
         and active.authorization_type == "one_time_business_ccd"
         and active.scheduled_debit_at == notice.scheduled_debit_at
-        and active.authorization_text_sha256 == authorization_sha
-    ):
+        and pay._mandate_is_current(active)
+        and pay._mandate_matches_source(active, source)
+    )
+    authorization_text = ach_authorization.one_time_fee_authorization_text(
+        amount_cents=obligation.client_ach_cents,
+        scheduled_debit_at=notice.scheduled_debit_at,
+        debit_window_start_at=notice.debit_window_start_at,
+        debit_window_end_at=notice.debit_window_end_at,
+        account_mask=source.account_mask,
+        account_subtype=source.account_subtype,
+        revocation_cutoff_at=notice.revocation_cutoff_at,
+        agreement_sha256=obligation.agreement_sha256,
+        obligation_sha256=obligation_sha,
+        business_name=business_name,
+        payer_name=None,
+    )
+    if reusable and active and active.authorization_text_snapshot:
+        authorization_text = active.authorization_text_snapshot
+    authorization_sha = ach_fee_workflow.require_authorization_terms_binding(
+        submitted_sha256=payload.authorization_terms_sha256,
+        submitted_scheduled_debit_at=payload.scheduled_debit_at,
+        exact_text=authorization_text,
+        notice=notice,
+    )
+    if reusable and active and active.authorization_text_sha256 == authorization_sha:
         notice_message = await ach_fee_workflow.ensure_debit_notice_queued(
             db,
             notice=notice,
@@ -1127,6 +1159,7 @@ async def public_payment_authorize(
         )
         await db.commit()
         return await _state(db, profile)
+    _require_new_mandate_account_details(source)
     if notice.status not in {"draft", "delivery_failed"}:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -1155,7 +1188,7 @@ async def public_payment_authorize(
         ),
         revocation_cutoff_at=notice.revocation_cutoff_at,
         signer_session_id=str(_link.id),
-    ), ip_address=(request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else None)),
+    ), ip_address=request_context.client_ip(request),
        user_agent=(request.headers.get("user-agent") or "")[:512] or None)
     mandate.signature_sha256 = ach_authorization.signature_hash(
         typed_name=mandate.typed_name, obligation_sha256=obligation_sha,
@@ -1296,7 +1329,7 @@ async def public_private_plan_authorize(
         or source.ach_class != "CCD"
         or not pay._business_account_attested(source)
     ):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Connect an eligible business checking account")
+        raise HTTPException(status.HTTP_409_CONFLICT, "Connect an eligible business checking or savings account")
     installments = (
         await db.execute(
             select(PaymentInstallment)
@@ -1324,6 +1357,8 @@ async def public_private_plan_authorize(
         and active.authorized_amount_cents == plan.total_amount_cents
         and active.obligation_sha256 == plan.schedule_sha256
         and active.typed_name.casefold() == payload.typed_name.strip().casefold()
+        and pay._mandate_is_current(active)
+        and pay._mandate_matches_source(active, source)
     ):
         proof_message = await ach_fee_workflow.ensure_mandate_proof_queued(
             db,
@@ -1339,10 +1374,16 @@ async def public_private_plan_authorize(
         )
         await db.commit()
         return await _state(db, profile, plan.id)
+    _require_new_mandate_account_details(source)
     business_name, client_name, client_email = await pay._profile_identity(db, profile)
     authorization_text = ach_authorization.private_schedule_authorization_text(
         total_amount_cents=plan.total_amount_cents,
+        account_mask=source.account_mask,
+        account_subtype=source.account_subtype,
     )
+    authorization_sha = hashlib.sha256(authorization_text.encode("utf-8")).hexdigest()
+    if payload.authorization_text_sha256 != authorization_sha:
+        raise HTTPException(409, "Review the current ACH authorization terms before signing.")
     agreement_file_id = None
     if plan.filed_contract_id:
         filed = await db.get(ServicingContract, plan.filed_contract_id)
@@ -1359,7 +1400,7 @@ async def public_private_plan_authorize(
             authorization_text_version=ach_authorization.PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION,
             authorization_type="fixed_business_ccd",
             authorization_text_snapshot=authorization_text,
-            authorization_text_sha256=hashlib.sha256(authorization_text.encode("utf-8")).hexdigest(),
+            authorization_text_sha256=authorization_sha,
             obligation_sha256=plan.schedule_sha256,
             agreement_document_id=agreement_file_id,
             agreement_sha256=plan.agreement_sha256 if agreement_file_id else None,
@@ -1367,10 +1408,7 @@ async def public_private_plan_authorize(
             payer_name=payload.typed_name.strip(),
             payer_email=client_email,
         ),
-        ip_address=(
-            request.headers.get("x-forwarded-for", "").split(",")[0].strip()
-            or (request.client.host if request.client else None)
-        ),
+        ip_address=request_context.client_ip(request),
         user_agent=(request.headers.get("user-agent") or "")[:512] or None,
     )
     mandate.signature_sha256 = ach_authorization.signature_hash(

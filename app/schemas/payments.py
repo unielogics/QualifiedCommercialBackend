@@ -726,6 +726,7 @@ class PaymentPermissions(BaseModel):
     can_refund: bool = False
     can_reconcile_bank_direct: bool = False
     can_manage_private_schedule: bool = False
+    can_stop_private_schedule: bool = False
     can_manage_servicing_authority: bool = False
     can_waive: bool = False
     can_request_review: bool = False

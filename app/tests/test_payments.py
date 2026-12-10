@@ -17,7 +17,7 @@ from app.models.payments import (
 )
 from app.routers import payments as payment_routes
 from app.routers import public_payments
-from app.schemas.payments import FeeAllocationPatch, PrivatePlanCreate
+from app.schemas.payments import FeeAllocationPatch, PlanVersionAction, PrivatePlanCreate
 from app.services import payment_processing
 from app.services.payments import (
     PLAID_LINK_REPAIR_CODES,
@@ -51,6 +51,71 @@ class _AsyncSessionContext:
 
     async def __aexit__(self, *_args: object) -> None:
         return None
+
+
+@pytest.mark.parametrize("action", ("pause", "cancel"))
+@pytest.mark.parametrize("role", (Role.SUPER_ADMIN, Role.LOAN_EXEC))
+async def test_scoped_manager_can_stop_existing_private_schedule_with_all_gates_off(monkeypatch, action, role):
+    settings = SimpleNamespace(
+        payments_enabled=False, private_funding_payments_enabled=False, payment_refunds_enabled=False
+    )
+    monkeypatch.setattr(payment_routes, "get_settings", lambda: settings)
+    monkeypatch.setattr(payment_routes.ach_fee_workflow, "legal_approval_required", lambda: True)
+    monkeypatch.setattr(payment_routes.plaid_transfer, "enabled", lambda: False)
+    user = SimpleNamespace(id=uuid4(), role=role)
+    permissions = payment_routes._permissions(user)
+    assert permissions.can_stop_private_schedule
+    assert not permissions.can_manage_private_schedule
+    assert not permissions.can_send_authorization
+    assert not permissions.can_release_ach
+    assert not permissions.can_refund
+    assert not payment_routes._permissions(SimpleNamespace(role=Role.BROKER)).can_stop_private_schedule
+
+    plan = SimpleNamespace(
+        id=uuid4(), application_profile_id=uuid4(), servicing_facility_id=uuid4(),
+        production_term_sheet_id=uuid4(),
+    )
+    profile = SimpleNamespace(id=plan.application_profile_id)
+    db = SimpleNamespace(get=AsyncMock(return_value=plan), commit=AsyncMock())
+    scope = AsyncMock(return_value=profile)
+    transition = AsyncMock(return_value=plan)
+    result = object()
+    monkeypatch.setattr(payment_routes.profiles, "load_profile", scope)
+    monkeypatch.setattr(payment_routes.pay, f"{action}_private_plan", transition)
+    monkeypatch.setattr(payment_routes, "_summary", AsyncMock(return_value=result))
+    handler = getattr(payment_routes, f"{action}_private_plan")
+    payload = PlanVersionAction(expected_record_version=3, reason="Prevent future debits")
+    assert await handler(plan.id, payload, user, db) is result
+    scope.assert_awaited_once_with(db, plan.application_profile_id, user)
+    transition.assert_awaited_once_with(
+        db, plan_id=plan.id, expected_record_version=3, actor=user, reason=payload.reason,
+    )
+    db.commit.assert_awaited_once()
+    with pytest.raises(HTTPException) as error:
+        await payment_routes.activate_private_plan(plan.id, payload, user, db)
+    assert error.value.status_code == 503
+
+
+@pytest.mark.parametrize("action", ("pause", "cancel"))
+async def test_stop_existing_private_schedule_checks_role_and_file_scope_before_mutation(monkeypatch, action):
+    plan = SimpleNamespace(id=uuid4(), application_profile_id=uuid4())
+    db = SimpleNamespace(get=AsyncMock(return_value=plan), commit=AsyncMock())
+    scope = AsyncMock(side_effect=HTTPException(404, "Application file not found"))
+    transition = AsyncMock()
+    monkeypatch.setattr(payment_routes.profiles, "load_profile", scope)
+    monkeypatch.setattr(payment_routes.pay, f"{action}_private_plan", transition)
+    handler = getattr(payment_routes, f"{action}_private_plan")
+    payload = PlanVersionAction(expected_record_version=1)
+    with pytest.raises(HTTPException) as forbidden:
+        await handler(plan.id, payload, SimpleNamespace(role=Role.BROKER), db)
+    assert forbidden.value.status_code == 403
+    db.get.assert_not_awaited()
+    scope.assert_not_awaited()
+    with pytest.raises(HTTPException) as missing:
+        await handler(plan.id, payload, SimpleNamespace(role=Role.LOAN_EXEC), db)
+    assert missing.value.status_code == 404
+    transition.assert_not_awaited()
+    db.commit.assert_not_awaited()
 
 
 class _Copyable(SimpleNamespace):

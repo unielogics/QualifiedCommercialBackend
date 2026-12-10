@@ -8,13 +8,14 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from app.dealer_os import router as dealer_router
 from app.dealer_os.services import client_room
 from app.routers import application_profiles, buckets, public_payments
 from app.routers import payments as payment_routes
 from app.schemas.payments import FeeObligationCreate
-from app.services import ach_fee_workflow, payments
+from app.services import ach_authorization, ach_fee_workflow, payments
 
 
 def _signed_terms() -> dict[str, object]:
@@ -508,3 +509,79 @@ def test_payment_boundaries_use_shared_authority_and_hide_protected_documents() 
     assert 'd.signature_kind != "success_fee_agreement"' in room_read
     assert "include_payment_agreements=payment_agreements_visible" in application_state
     assert "pay._mandate_is_current(plan_mandate)" in public_state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("subtype", "mask"), [("savings", "6789"), (None, "6789"), ("savings", "")])
+async def test_new_one_time_signature_uses_exact_savings_terms_and_trusted_forwarded_ip(monkeypatch, subtype, mask):
+    import hashlib
+
+    profile = SimpleNamespace(id=uuid4())
+    link = SimpleNamespace(id=uuid4(), recipient_email="payer@example.com")
+    source = SimpleNamespace(
+        id=uuid4(), application_profile_id=profile.id, status="verified", revoked_at=None,
+        owner_type="business", ach_class="CCD", account_mask=mask, account_subtype=subtype,
+        metadata_json={"business_account_attestation": {
+            "attested": True, "attested_at": "recorded", "room_link_id": str(link.id),
+        }},
+    )
+    obligation = SimpleNamespace(
+        id=uuid4(), status="awaiting_authorization", client_ach_cents=12500,
+        agreement_document_id=uuid4(), agreement_sha256="a" * 64,
+    )
+    at = datetime(2026, 12, 15, 13, tzinfo=UTC)
+    notice = SimpleNamespace(
+        amount_cents=12500, status="draft", revoked_at=None, scheduled_debit_at=at,
+        debit_window_start_at=at, debit_window_end_at=at+timedelta(hours=8),
+        notice_business_days=2, revocation_cutoff_at=at-timedelta(days=1),
+    )
+    accepted_terms = ach_authorization.one_time_fee_authorization_text(
+        amount_cents=12500, scheduled_debit_at=at, debit_window_start_at=at,
+        debit_window_end_at=notice.debit_window_end_at, account_mask=mask,
+        account_subtype=subtype, revocation_cutoff_at=notice.revocation_cutoff_at,
+        agreement_sha256="a"*64, obligation_sha256="b"*64, business_name="Example Business",
+    )
+    accepted_hash = hashlib.sha256(accepted_terms.encode()).hexdigest()
+    db = SimpleNamespace(execute=AsyncMock(side_effect=(
+        SimpleNamespace(scalar_one_or_none=lambda: source),
+        SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [])),
+        SimpleNamespace(scalar_one_or_none=lambda: None),
+    )))
+    monkeypatch.setattr(public_payments, "_enabled", lambda: None)
+    monkeypatch.setattr(public_payments, "_room", AsyncMock(return_value=(link, profile)))
+    monkeypatch.setattr(payments, "_lock_profile", AsyncMock())
+    monkeypatch.setattr(payments, "current_obligation", AsyncMock(return_value=obligation))
+    monkeypatch.setattr(payments, "fee_obligation_snapshot_blockers", AsyncMock(return_value=[]))
+    monkeypatch.setattr(payments, "fee_obligation_sha256", AsyncMock(return_value="b"*64))
+    monkeypatch.setattr(payments, "fee_lines_have_current_governing_agreements", AsyncMock(return_value=True))
+    monkeypatch.setattr(payments, "_profile_identity", AsyncMock(return_value=("Example Business", "Owner", "owner@example.com")))
+    monkeypatch.setattr(ach_fee_workflow, "current_debit_notice", AsyncMock(return_value=notice))
+    create_mandate = AsyncMock(side_effect=HTTPException(418, "Synthetic mandate capture"))
+    monkeypatch.setattr(payments, "create_ach_mandate", create_mandate)
+    request = Request({
+        "type": "http",
+        "headers": [(b"x-forwarded-for", b"198.51.100.7, 203.0.113.9")],
+        "client": ("192.0.2.1", 1),
+    })
+    payload = public_payments.RoomPaymentAuthorize(
+        passcode="123456", obligation_id=obligation.id, funding_source_id=source.id,
+        typed_name="Example Officer", authorized_amount_cents=12500,
+        authorization_terms_sha256=accepted_hash, scheduled_debit_at=at, consent=True,
+    )
+
+    if not subtype or not mask:
+        with pytest.raises(HTTPException, match="Reconnect the business bank account"):
+            await public_payments.public_payment_authorize("test", payload, request, db)
+        create_mandate.assert_not_awaited()
+        return
+
+    with pytest.raises(HTTPException, match="Synthetic mandate capture"):
+        await public_payments.public_payment_authorize("test", payload, request, db)
+
+    signed = create_mandate.await_args.kwargs
+    assert signed["ip_address"] == "203.0.113.9"
+    assert signed["payload"].payer_email == "payer@example.com"
+    assert signed["payload"].authorization_text_sha256 == accepted_hash
+    assert signed["payload"].authorization_text_snapshot == accepted_terms
+    assert "business savings account ending 6789" in accepted_terms
+    assert "Nacha Operating Rules" in accepted_terms

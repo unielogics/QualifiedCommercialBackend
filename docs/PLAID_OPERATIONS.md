@@ -71,8 +71,16 @@ test and reconcile its provider events, bank statement and ledger. Keep
 Only an approved authorization with a null rationale code is eligible for automatic
 submission. Any incomplete-risk approval stops for review; a retry cannot bypass
 the durable authorization policy. Existing provider transfers are still reconciled
-even when new payment dispatch is off. Permission revocation stops unclaimed
-intents and terminates mandates while retaining their proof for the required period.
+even when new payment dispatch is off. Staff with file access can pause or cancel
+an existing fixed schedule while creation is disabled. These controls stop
+unclaimed local intents and leave payments already submitted to Plaid for
+reconciliation.
+
+New business CCD signatures require Plaid-verified checking or savings type and a
+masked account number. The signed terms and protected certificate retain those
+details together with the authorization version and amount or fixed schedule.
+Permission revocation stops unclaimed intents and terminates mandates while
+retaining their proof for the required period.
 
 ## Release and monitoring
 
