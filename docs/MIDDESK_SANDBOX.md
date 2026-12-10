@@ -1,8 +1,8 @@
 # Manual Middesk sandbox test
 
-Open a synthetic file in the QC dashboard and select **Underwriting → Extended Research**. Select a sandbox scenario, choose whether to include the EIN check, and run it once. The standard business verification runs as one Middesk package. QC displays the returned findings and the most recent status. Refresh status retrieves the existing report.
+Open a synthetic file in the QC dashboard and select **Underwriting → Extended Research**. Select a sandbox scenario and choose whether to include the EIN check. Open **Review search** to confirm or change the legal business name, physical business address, and EIN for the selected check. Middesk requires the business name and address for standard verification. QC requires an EIN value when the EIN check is selected. **Confirm and run** submits one sandbox verification package. Opening, editing, or canceling the review leaves the existing report intact. Refresh status retrieves the existing report.
 
-The integration uses Middesk's sandbox base URL and test credentials. The server builds requests from fixed sandbox fixtures. QC files act as the place to display those results. No file data is needed as provider input. Sandbox results are informational and do not change file status, terms, loan outcomes, or existing program criteria.
+The integration uses Middesk's sandbox base URL and test credentials. The server accepts only approved synthetic names, complete addresses, and EINs from the review. Edits apply to that search. QC files act as the place to display the results. Sandbox results are informational and do not change file status, terms, loan outcomes, or existing program criteria.
 
 ## Key entry
 
@@ -31,7 +31,7 @@ Restart the QC backend through the normal [deployment procedure](DEPLOY.md) to l
 python -m scripts.middesk_sandbox_webhook register https://api.qualifiedcommercial.com/api/v1/webhooks/middesk/sandbox
 ```
 
-Check the new run on the designated file and confirm that a signed Middesk receipt was processed for its business. Compare with a different file to verify the panel is hidden. The pilot uses the four settings above so production Middesk credentials and production orders are outside its scope.
+Check the new run on the designated file and confirm that a signed Middesk receipt was processed for its business. Compare with a different file to verify that Underwriting explains the pilot file restriction and offers no order action. The pilot uses the four settings above so production Middesk credentials and production orders are outside its scope.
 
 ## Isolated QC runtime
 

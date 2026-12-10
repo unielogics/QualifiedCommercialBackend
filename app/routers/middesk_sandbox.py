@@ -34,7 +34,7 @@ def require_staff(user) -> None:
 async def get_middesk(profile_id: UUID, user: CurrentUser, db: DB):
     require_staff(user)
     if profile_id not in allowed_profile_ids():
-        return MiddeskRead(enabled=False)
+        return MiddeskRead(enabled=False, block_reason="pilot_file_required")
     await profiles.load_profile(db, profile_id, user)
     return await service.read(db, profile_id)
 
