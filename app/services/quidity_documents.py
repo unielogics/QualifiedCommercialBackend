@@ -1051,13 +1051,36 @@ def _matches_receipt(row, receipt):
     )
 
 
-async def refresh_provider(db, profile):
+async def begin_refresh(db, profile):
+    """The router commits this read-attempt marker before the provider request."""
+    from app.services import quidity_delivery
+    from app.services.quidity_submissions import latest
+
+    submission = await latest(db, profile.id)
+    if not submission or not submission.reference_id:
+        return None
+    attempt_id = uuid4()
+    await quidity_delivery.record(
+        db,
+        submission,
+        attempt_id=attempt_id,
+        operation="get_application",
+        event_type="started",
+        outcome="started",
+    )
+    return attempt_id
+
+
+async def refresh_provider(db, profile, *, attempt_id=None):
     """Only a read of the existing reference; no data correction or app recreation."""
+    from app.services import quidity_delivery
     from app.services.quidity_submissions import latest
 
     submission = await latest(db, profile.id)
     if not submission or not submission.reference_id:
         return
+    if attempt_id is None:
+        attempt_id = await begin_refresh(db, profile)
     observed_at = datetime.now(UTC)
     try:
         result = await quidity_client.get_application(
@@ -1087,6 +1110,19 @@ async def refresh_provider(db, profile):
             .execution_options(synchronize_session=False)
         )
         await db.refresh(submission, ["provider_last_checked_at", "provider_refresh_error"])
+        observation = getattr(error, "observation", None)
+        await quidity_delivery.record(
+            db,
+            submission,
+            attempt_id=attempt_id,
+            operation="get_application",
+            event_type="finished",
+            outcome="rejected"
+            if observation and observation.get("response_received")
+            else "not_sent",
+            observation=observation,
+            reason=error.code,
+        )
         return
     data = result["data"]
     await _record_application(db, submission, data, observed_at, result.get("request_id"))
@@ -1115,11 +1151,22 @@ async def refresh_provider(db, profile):
             row.status, row.receipt = "received", matches[0]
             row.received_at = _received_at(matches[0].get("received_at"))
             row.error, row.error_code = None, None
+    await quidity_delivery.record(
+        db,
+        submission,
+        attempt_id=attempt_id,
+        operation="get_application",
+        event_type="finished",
+        outcome="checked",
+        observation=result.get("observation"),
+    )
     await db.flush()
 
 
 async def dispatch(transfer_id):
     """Claim once. An expired sending lease is uncertain, never an upload retry."""
+    from app.services import quidity_delivery
+
     now = datetime.now(UTC)
     async with SessionLocal() as db:
         token = uuid4()
@@ -1140,6 +1187,20 @@ async def dispatch(transfer_id):
         )
         if submission_id is None:
             return
+        transfer = await db.get(QuidityDocumentTransfer, transfer_id)
+        submission = await db.get(QuiditySubmission, submission_id)
+        attempt_number = transfer.attempts
+        await quidity_delivery.record(
+            db,
+            submission,
+            attempt_id=token,
+            operation="upload_document",
+            event_type="started",
+            outcome="started",
+            attempt_number=attempt_number,
+            transfer=transfer,
+            occurred_at=now,
+        )
         await db.commit()
     result, failure, uncertain = None, None, False
     try:
@@ -1192,11 +1253,32 @@ async def dispatch(transfer_id):
             select(QuidityDocumentTransfer)
             .where(
                 QuidityDocumentTransfer.id == transfer_id,
-                QuidityDocumentTransfer.claim_token == token,
             )
             .with_for_update()
         )
         if row is None:
+            return
+        observed = result.get("observation") if result else getattr(failure, "observation", None)
+        submission = await db.get(QuiditySubmission, submission_id)
+        if row.claim_token != token:
+            # Normal success committed the receipt and terminal event inside
+            # _send_current, then cleared its own lease. That is not a stale result.
+            terminal = await quidity_delivery.finished(db, token)
+            if result is not None and terminal is not None and terminal.outcome == "accepted":
+                return
+            await quidity_delivery.record(
+                db,
+                submission,
+                attempt_id=token,
+                operation="upload_document",
+                event_type="finished",
+                outcome="superseded",
+                attempt_number=attempt_number,
+                transfer=row,
+                observation=observed,
+                reason="worker_lease_expired",
+            )
+            await db.commit()
             return
         if result is not None:
             document = result["data"]["document"]
@@ -1222,11 +1304,35 @@ async def dispatch(transfer_id):
                 if retry
                 else None
             )
+        outcome = (
+            "accepted"
+            if result is not None
+            else "uncertain"
+            if uncertain
+            else "retry_scheduled"
+            if row.status == "retry_pending"
+            else "rejected"
+            if observed and observed.get("response_received")
+            else "not_sent"
+        )
+        await quidity_delivery.record(
+            db,
+            submission,
+            attempt_id=token,
+            operation="upload_document",
+            event_type="finished",
+            outcome=outcome,
+            attempt_number=attempt_number,
+            transfer=row,
+            observation=observed,
+            reason=failure.code if failure else None,
+        )
         row.claim_token, row.claimed_at = None, None
         await db.commit()
 
 
 async def _send_current(transfer_id, token, content):
+    from app.services import quidity_delivery
     from app.services.document_version_selection import lock_document_roots
 
     async with SessionLocal() as db:
@@ -1286,27 +1392,49 @@ async def _send_current(transfer_id, token, content):
             document_type=row.document_type,
             statement_month=row.statement_month,
         )
-        # Upload confirmation supersedes GETs that began while bytes were in
-        # flight. A GET instead observes at its request START, before network I/O.
-        await _record_application(
-            db,
-            submission,
-            result["data"]["application"],
-            datetime.now(UTC),
-            result.get("request_id"),
-        )
-        # Persist the validated receipt with the observation. A process stop
-        # after confirmation must not discard an already known provider receipt.
-        document = result["data"]["document"]
-        row.status, row.receipt = "received", document
-        row.received_at = _received_at(document.get("received_at"))
-        row.request_id, row.error, row.error_code = result.get("request_id"), None, None
-        row.claim_token, row.claimed_at, row.next_attempt_at = None, None, None
-        await db.commit()
+        try:
+            # Confirmation supersedes GETs that began while bytes were in flight.
+            await _record_application(
+                db,
+                submission,
+                result["data"]["application"],
+                datetime.now(UTC),
+                result.get("request_id"),
+            )
+            # Receipt, provider observation and terminal event commit together.
+            document = result["data"]["document"]
+            row.status, row.receipt = "received", document
+            row.received_at = _received_at(document.get("received_at"))
+            row.request_id, row.error, row.error_code = result.get("request_id"), None, None
+            await quidity_delivery.record(
+                db,
+                submission,
+                attempt_id=token,
+                operation="upload_document",
+                event_type="finished",
+                outcome="accepted",
+                attempt_number=row.attempts,
+                transfer=row,
+                observation=result.get("observation"),
+            )
+            row.claim_token, row.claimed_at, row.next_attempt_at = None, None, None
+            await db.commit()
+        except Exception:
+            # If persistence fails after HTTP acceptance, the outer finalizer
+            # must retain the observed status without replaying these bytes.
+            await db.rollback()
+            raise quidity_client.QuidityError(
+                "upload_outcome_unknown",
+                request_id=result.get("request_id"),
+                ambiguous=True,
+                observation=result.get("observation"),
+            ) from None
         return result
 
 
 async def drain_pending(limit=10):
+    from app.services import quidity_delivery
+
     now = datetime.now(UTC)
     async with SessionLocal() as db:
         expired = list(
@@ -1320,6 +1448,19 @@ async def drain_pending(limit=10):
             )
         )
         for row in expired:
+            submission = await db.get(QuiditySubmission, row.submission_id)
+            if row.claim_token:
+                await quidity_delivery.record(
+                    db,
+                    submission,
+                    attempt_id=row.claim_token,
+                    operation="upload_document",
+                    event_type="lease_expired",
+                    outcome="uncertain",
+                    attempt_number=row.attempts,
+                    transfer=row,
+                    reason="worker_lease_expired",
+                )
             row.status, row.error_code = "uncertain", "upload_outcome_unknown"
             row.error = "The upload worker stopped before its receipt was confirmed. Refresh to reconcile; it will not be resent automatically."
             row.claim_token, row.claimed_at, row.next_attempt_at = None, None, None

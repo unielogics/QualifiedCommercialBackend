@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 
@@ -25,6 +26,25 @@ DOCUMENT_TYPES = frozenset(
         "tax_return", "financial_statement", "business_license", "lease_agreement",
         "mortgage_statement", "landlord_reference", "payoff_letter", "signed_application", "other",
     }
+)
+OBSERVATION_OPERATIONS = frozenset({"create_application", "get_application", "upload_document"})
+OBSERVATION_STAGES = frozenset({
+    "preflight", "transport", "http_status", "envelope", "application_identity",
+    "application_metadata", "document_metadata", "receipt_match", "confirmed",
+})
+OBSERVATION_REASONS = frozenset({
+    "not_configured", "environment_changed", "invalid_reference", "invalid_document",
+    "connect_error", "connect_timeout", "pool_timeout", "read_timeout", "read_error",
+    "write_timeout", "write_error", "protocol_error", "transport_error",
+    "unexpected_http_status", "provider_rejected", "invalid_json", "invalid_envelope",
+    "success_flag_missing", "data_missing", "reference_mismatch", "environment_mismatch",
+    "external_reference_mismatch", "product_mismatch", "invalid_application_metadata",
+    "invalid_document_metadata", "file_name_mismatch", "document_type_mismatch",
+    "size_mismatch", "statement_month_mismatch",
+})
+MONTH_NAMES = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
 )
 
 
@@ -61,6 +81,16 @@ def safe_identifier(value, maximum=120):
     )
 
 
+def safe_request_id(value):
+    value = safe_identifier(value)
+    if value and (
+        re.search(r"qd_(?:test|live)_|bearer", value, re.I)
+        or re.fullmatch(r"(?:\d{9}|\d{3}-\d{2}-\d{4})", value)
+    ):
+        return None
+    return value
+
+
 @dataclass
 class QuidityError(Exception):
     code: str
@@ -68,6 +98,7 @@ class QuidityError(Exception):
     request_id: str | None = None
     retry_after: int = 60
     ambiguous: bool = False
+    observation: dict | None = None
 
     def __str__(self):
         return self.code
@@ -223,17 +254,141 @@ def _application_metadata(
     }
 
 
-def _response_data(response: httpx.Response, *, upload: bool) -> tuple[dict, str | None]:
-    request_id = safe_identifier(response.headers.get("X-Request-Id"))
+def _observation(operation):
+    return {
+        "operation": operation, "request_started_at": None, "request_finished_at": None,
+        "http_status": None, "request_id": None, "response_received": False,
+        "validation_stage": "preflight", "validation_reason": None, "document_metadata": {},
+    }
+
+
+def _observed_error(error, observation, stage, reason):
+    observation["validation_stage"], observation["validation_reason"] = stage, reason
+    error.observation = observation
+    return error
+
+
+def _bank_statement_display_name(document_type, content_type, statement_month):
+    if document_type == "bank_statement" and content_type == "application/pdf" and statement_month:
+        year, month = statement_month.split("-")
+        return f"Bank Statement {MONTH_NAMES[int(month) - 1]} {year}.pdf"
+    return None
+
+
+def _observed_document(value, requested_file_name=None, known_display_name=None):
+    """Retain diagnostic facts, never an arbitrary provider filename or free text."""
+    if not isinstance(value, dict):
+        return {}
+    safe = {}
+    if isinstance(value.get("document_type"), str) and value["document_type"] in DOCUMENT_TYPES:
+        safe["document_type"] = value["document_type"]
+    size = value.get("size_bytes")
+    if type(size) is int and 0 < size <= MAX_DOCUMENT_BYTES:
+        safe["size_bytes"] = size
+    for field, validate in (("statement_month", _statement_month), ("received_at", _received_at)):
+        try:
+            safe[field] = validate(value.get(field))
+        except (ValueError, TypeError):
+            pass
+    try:
+        name = _file_name(value.get("file_name"))
+    except (ValueError, TypeError):
+        return safe
+    opaque_name = re.fullmatch(
+        r"QC-[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}\.(?:pdf|png|jpe?g|tiff?)", name
+    )
+    statement_name = re.fullmatch(
+        r"Bank Statement (?:" + "|".join(MONTH_NAMES) + r") \d{4}\.pdf", name
+    )
+    if opaque_name or statement_name:
+        safe["file_name"] = name
+    else:
+        safe["file_name_fingerprint"] = hashlib.sha256(name.encode("utf-8", errors="surrogatepass")).hexdigest()
+    if requested_file_name is not None:
+        safe["file_name_matches_requested"] = name == requested_file_name
+        safe["file_name_matches_known_display"] = name == known_display_name
+    return safe
+
+
+async def _request(method, url, *, observation, timeout, upload=False, **kwargs):
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            observation["request_started_at"] = datetime.now(UTC).isoformat()
+            response = await client.request(method, url, **kwargs)
+            observation.update(
+                request_finished_at=datetime.now(UTC).isoformat(), response_received=True,
+                http_status=response.status_code,
+                request_id=safe_request_id(response.headers.get("X-Request-Id")),
+            )
+    except httpx.HTTPError as error:
+        if observation["request_started_at"] and not observation["request_finished_at"]:
+            observation["request_finished_at"] = datetime.now(UTC).isoformat()
+        reason = next((name for kind, name in (
+            (httpx.ConnectTimeout, "connect_timeout"), (httpx.ConnectError, "connect_error"),
+            (httpx.PoolTimeout, "pool_timeout"), (httpx.ReadTimeout, "read_timeout"),
+            (httpx.ReadError, "read_error"), (httpx.WriteTimeout, "write_timeout"),
+            (httpx.WriteError, "write_error"), (httpx.ProtocolError, "protocol_error"),
+        ) if isinstance(error, kind)), "transport_error")
+        unsent = isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+        failure = (
+            QuidityError("upload_outcome_unknown", request_id=observation["request_id"], ambiguous=True)
+            if upload and not unsent else QuidityError("network_error", retryable=True, request_id=observation["request_id"])
+        )
+        raise _observed_error(failure, observation, "transport", reason) from None
+    return response
+
+
+class _ResponseInvalid(ValueError):
+    def __init__(self, stage, reason):
+        self.stage, self.reason = stage, reason
+
+
+def _checked_application(value, reference_id, saved_environment, expected_external_reference):
+    if isinstance(value, dict):
+        for field, expected, reason in (
+            ("reference_id", reference_id, "reference_mismatch"),
+            ("environment", saved_environment, "environment_mismatch"),
+            ("external_reference_id", expected_external_reference, "external_reference_mismatch"),
+            ("product", "two_year_term_loan", "product_mismatch"),
+        ):
+            if value.get(field, "two_year_term_loan" if field == "product" else None) != expected:
+                raise _ResponseInvalid("application_identity", reason)
+    try:
+        return _application_metadata(value, reference_id, saved_environment, expected_external_reference)
+    except (ValueError, TypeError):
+        raise _ResponseInvalid("application_metadata", "invalid_application_metadata") from None
+
+
+def _response_data(
+    response: httpx.Response, *, upload: bool, observation,
+    requested_file_name=None, known_display_name=None,
+) -> tuple[dict, str | None]:
+    request_id = safe_request_id(response.headers.get("X-Request-Id"))
+    json_valid = True
     try:
         body = response.json()
     except ValueError:
         body = None
+        json_valid = False
     if isinstance(body, dict):
-        request_id = safe_identifier(body.get("request_id")) or request_id
-    if response.status_code == (201 if upload else 200) and isinstance(body, dict):
+        request_id = safe_request_id(body.get("request_id")) or request_id
+    observation["request_id"] = request_id
+    data = body.get("data") if isinstance(body, dict) else None
+    if upload and isinstance(data, dict):
+        observation["document_metadata"] = _observed_document(
+            data.get("document"), requested_file_name, known_display_name
+        )
+    allowed_status = response.status_code in ({200, 201} if upload else {200})
+    if allowed_status and isinstance(body, dict):
         if body.get("success") is True and isinstance(body.get("data"), dict):
             return body["data"], request_id
+    stage, reason = "http_status", "unexpected_http_status"
+    if allowed_status:
+        stage = "envelope"
+        reason = (
+            "invalid_json" if not json_valid else "invalid_envelope" if not isinstance(body, dict)
+            else "success_flag_missing" if body.get("success") is not True else "data_missing"
+        )
     error = body.get("error") if isinstance(body, dict) else None
     raw_code = error.get("code") if isinstance(error, dict) else None
     try:
@@ -249,7 +404,10 @@ def _response_data(response: httpx.Response, *, upload: bool) -> tuple[dict, str
         or raw_code == "request_in_progress"
     )
     if ambiguous:
-        raise QuidityError("upload_outcome_unknown", request_id=request_id, ambiguous=True)
+        raise _observed_error(
+            QuidityError("upload_outcome_unknown", request_id=request_id, ambiguous=True),
+            observation, stage, reason,
+        )
     code = {
         404: "application_not_found", 413: "file_too_large",
         422: "document_rejected" if upload else "validation_error", 429: "rate_limited",
@@ -259,34 +417,39 @@ def _response_data(response: httpx.Response, *, upload: bool) -> tuple[dict, str
     retryable = response.status_code in {408, 429} or response.status_code >= 500
     if response.is_success:
         code, retryable = "invalid_response", True
-    raise QuidityError(code, retryable, request_id, retry_after)
+    raise _observed_error(
+        QuidityError(code, retryable, request_id, retry_after), observation, stage, reason,
+    )
 
 
 async def get_application(
     reference_id: str, saved_environment: str, *, expected_external_reference: str
 ) -> dict:
     """Read only the saved application's allowlisted status and document metadata."""
-    base, key = _existing_application_config(
-        reference_id, saved_environment, expected_external_reference
+    observation = _observation("get_application")
+    try:
+        base, key = _existing_application_config(
+            reference_id, saved_environment, expected_external_reference
+        )
+    except QuidityError as error:
+        raise _observed_error(error, observation, "preflight", error.code) from None
+    response = await _request(
+        "GET", base + "/applications/" + reference_id, observation=observation,
+        timeout=httpx.Timeout(25.0, connect=8.0),
+        headers={"X-API-Key": key, "Accept": "application/json"},
     )
+    data, request_id = _response_data(response, upload=False, observation=observation)
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(25.0, connect=8.0), follow_redirects=False
-        ) as client:
-            response = await client.get(
-                base + "/applications/" + reference_id,
-                headers={"X-API-Key": key, "Accept": "application/json"},
-            )
-    except httpx.HTTPError:
-        raise QuidityError("network_error", retryable=True) from None
-    data, request_id = _response_data(response, upload=False)
-    try:
-        safe = _application_metadata(
+        safe = _checked_application(
             data, reference_id, saved_environment, expected_external_reference
         )
-    except (ValueError, TypeError):
-        raise QuidityError("invalid_response", retryable=True, request_id=request_id) from None
-    return {"request_id": request_id, "data": safe}
+    except _ResponseInvalid as error:
+        raise _observed_error(
+            QuidityError("invalid_response", retryable=True, request_id=request_id),
+            observation, error.stage, error.reason,
+        ) from None
+    observation["validation_stage"] = "confirmed"
+    return {"request_id": request_id, "data": safe, "observation": observation}
 
 
 async def upload_document(
@@ -302,9 +465,13 @@ async def upload_document(
     description: str | None = None,
 ) -> dict:
     """Send once; a caller must reconcile every ambiguous outcome before another upload."""
-    base, key = _existing_application_config(
-        reference_id, saved_environment, expected_external_reference
-    )
+    observation = _observation("upload_document")
+    try:
+        base, key = _existing_application_config(
+            reference_id, saved_environment, expected_external_reference
+        )
+    except QuidityError as error:
+        raise _observed_error(error, observation, "preflight", error.code) from None
     try:
         _file_name(file_name)
         if (
@@ -320,105 +487,125 @@ async def upload_document(
         if description is not None:
             _text(description, 200, allow_empty=True)
     except (ValueError, TypeError):
-        raise QuidityError("invalid_document") from None
+        raise _observed_error(
+            QuidityError("invalid_document"), observation, "preflight", "invalid_document"
+        ) from None
     form = {"document_type": document_type}
     if statement_month is not None:
         form["statement_month"] = statement_month
     if description is not None:
         form["description"] = description
+    response = await _request(
+        "POST", base + "/applications/" + reference_id + "/documents",
+        observation=observation, upload=True, timeout=httpx.Timeout(60.0, connect=8.0),
+        data=form, files={"file": (file_name, content, content_type)},
+        headers={"X-API-Key": key, "Accept": "application/json"},
+    )
+    display_name = _bank_statement_display_name(document_type, content_type, statement_month)
+    data, request_id = _response_data(
+        response, upload=True, observation=observation,
+        requested_file_name=file_name, known_display_name=display_name,
+    )
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(60.0, connect=8.0), follow_redirects=False
-        ) as client:
-            response = await client.post(
-                base + "/applications/" + reference_id + "/documents",
-                data=form,
-                files={"file": (file_name, content, content_type)},
-                headers={"X-API-Key": key, "Accept": "application/json"},
-            )
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-        raise QuidityError("network_error", retryable=True) from None
-    except httpx.HTTPError:
-        raise QuidityError("upload_outcome_unknown", ambiguous=True) from None
-    data, request_id = _response_data(response, upload=True)
-    try:
-        document = _document_metadata(data.get("document"), receipt=True)
-        application = _application_metadata(
+        try:
+            document = _document_metadata(data.get("document"), receipt=True)
+        except (ValueError, TypeError):
+            raise _ResponseInvalid("document_metadata", "invalid_document_metadata") from None
+        application = _checked_application(
             data.get("application"), reference_id, saved_environment, expected_external_reference
         )
-        expected_names = {file_name}
-        if document_type == "bank_statement" and content_type == "application/pdf" and statement_month:
-            # Confirmed by an isolated sandbox POST: monthly bank-statement
-            # PDFs receive this display name. This is a direct POST receipt
-            # rule only; duplicate GET display names cannot identify uploads.
-            months = (
-                "January", "February", "March", "April", "May", "June",
-                "July", "August", "September", "October", "November", "December",
-            )
-            year, month = statement_month.split("-")
-            expected_names.add(f"Bank Statement {months[int(month) - 1]} {year}.pdf")
-        if (
-            document["file_name"] not in expected_names
-            or document["document_type"] != document_type
-            or document["size_bytes"] != len(content)
-            or ("statement_month" in document and document["statement_month"] != statement_month)
+        # Direct POST receipts may use the verified deterministic monthly display
+        # name. Duplicate GET labels still cannot reconcile an uncertain upload.
+        for matches, reason in (
+            (document["file_name"] in {file_name, display_name}, "file_name_mismatch"),
+            (document["document_type"] == document_type, "document_type_mismatch"),
+            (document["size_bytes"] == len(content), "size_mismatch"),
+            ("statement_month" not in document or document["statement_month"] == statement_month, "statement_month_mismatch"),
         ):
-            raise ValueError
-    except (ValueError, TypeError):
-        raise QuidityError("upload_outcome_unknown", request_id=request_id, ambiguous=True) from None
-    return {"request_id": request_id, "data": {"document": document, "application": application}}
+            if not matches:
+                raise _ResponseInvalid("receipt_match", reason)
+    except _ResponseInvalid as error:
+        raise _observed_error(
+            QuidityError("upload_outcome_unknown", request_id=request_id, ambiguous=True),
+            observation, error.stage, error.reason,
+        ) from None
+    observation["validation_stage"] = "confirmed"
+    return {
+        "request_id": request_id, "data": {"document": document, "application": application},
+        "observation": observation,
+    }
 
 
 async def create_application(payload: dict, idempotency_key: str, saved_environment: str) -> dict:
+    observation = _observation("create_application")
     try:
         base, key, current = configuration()
     except ValueError:
-        raise QuidityError("not_configured") from None
+        raise _observed_error(
+            QuidityError("not_configured"), observation, "preflight", "not_configured"
+        ) from None
     if current != saved_environment:
-        raise QuidityError("environment_changed")
+        raise _observed_error(
+            QuidityError("environment_changed"), observation, "preflight", "environment_changed"
+        )
     if not key:
-        raise QuidityError("not_configured")
-    try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(25.0, connect=8.0), follow_redirects=False
-        ) as client:
-            response = await client.post(
-                base + "/applications",
-                json=payload,
-                headers={
-                    "X-API-Key": key,
-                    "Idempotency-Key": idempotency_key,
-                    "Accept": "application/json",
-                },
-            )
-    except httpx.HTTPError:
-        raise QuidityError("network_error", retryable=True) from None
-    request_id = safe_identifier(response.headers.get("X-Request-Id"))
+        raise _observed_error(
+            QuidityError("not_configured"), observation, "preflight", "not_configured"
+        )
+    response = await _request(
+        "POST", base + "/applications", observation=observation,
+        timeout=httpx.Timeout(25.0, connect=8.0), json=payload,
+        headers={
+            "X-API-Key": key, "Idempotency-Key": idempotency_key, "Accept": "application/json",
+        },
+    )
+    request_id = safe_request_id(response.headers.get("X-Request-Id"))
     try:
         body = response.json()
-        if not isinstance(body, dict):
-            raise ValueError
     except ValueError:
-        raise QuidityError("invalid_response", retryable=True, request_id=request_id) from None
-    request_id = safe_identifier(body.get("request_id")) or request_id
+        raise _observed_error(
+            QuidityError("invalid_response", retryable=True, request_id=request_id),
+            observation, "envelope", "invalid_json",
+        ) from None
+    if not isinstance(body, dict):
+        raise _observed_error(
+            QuidityError("invalid_response", retryable=True, request_id=request_id),
+            observation, "envelope", "invalid_envelope",
+        )
+    request_id = safe_request_id(body.get("request_id")) or request_id
+    observation["request_id"] = request_id
     if response.is_success and body.get("success") is True:
         data = body.get("data")
         prefix = "QDS-" if saved_environment == "sandbox" else "QD-"
+        if not isinstance(data, dict):
+            raise _observed_error(
+                QuidityError("invalid_response", retryable=True, request_id=request_id),
+                observation, "envelope", "data_missing",
+            )
         if (
-            not isinstance(data, dict)
-            or not safe_identifier(data.get("reference_id"), 64)
+            not safe_identifier(data.get("reference_id"), 64)
             or not data["reference_id"].startswith(prefix)
         ):
-            raise QuidityError("invalid_response", retryable=True, request_id=request_id)
+            raise _observed_error(
+                QuidityError("invalid_response", retryable=True, request_id=request_id),
+                observation, "application_identity", "reference_mismatch",
+            )
         if data.get("environment") != saved_environment:
-            raise QuidityError("invalid_response", retryable=True, request_id=request_id)
+            raise _observed_error(
+                QuidityError("invalid_response", retryable=True, request_id=request_id),
+                observation, "application_identity", "environment_mismatch",
+            )
         if data.get("external_reference_id") not in (None, payload.get("external_reference_id")):
-            raise QuidityError("invalid_response", retryable=True, request_id=request_id)
-        return {"request_id": request_id, "data": data}
+            raise _observed_error(
+                QuidityError("invalid_response", retryable=True, request_id=request_id),
+                observation, "application_identity", "external_reference_mismatch",
+            )
+        observation["validation_stage"] = "confirmed"
+        return {"request_id": request_id, "data": data, "observation": observation}
     raw_code = (
         (body.get("error") or {}).get("code") if isinstance(body.get("error"), dict) else None
     )
-    code = raw_code if raw_code in ERROR_MESSAGES else "provider_rejected"
+    code = raw_code if isinstance(raw_code, str) and raw_code in ERROR_MESSAGES else "provider_rejected"
     retryable = (
         response.status_code in {408, 429}
         or response.status_code >= 500
@@ -428,4 +615,10 @@ async def create_application(payload: dict, idempotency_key: str, saved_environm
         retry_after = min(3600, max(5, int(response.headers.get("Retry-After", "60"))))
     except ValueError:
         retry_after = 60
-    raise QuidityError(code, retryable, request_id, retry_after)
+    stage, reason = (
+        ("envelope", "success_flag_missing") if response.is_success
+        else ("http_status", "provider_rejected")
+    )
+    raise _observed_error(
+        QuidityError(code, retryable, request_id, retry_after), observation, stage, reason,
+    )

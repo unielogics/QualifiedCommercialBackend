@@ -101,11 +101,25 @@ New submissions can bind the files present when authorized, and a pre-saved manu
 
 Quidity's current checklist expects recent business statements, owners' driver's licenses and a voided business check. Its published readiness examples do not establish that three distinct months or all owners' licenses have been validated; month coverage and subtype checks remain explicit locally. Sandbox uploads validate and discard document bytes, retaining metadata without dispatching to underwriting. Sandbox UI must not promise that a human underwriting team received the PDFs.
 
+## Header status and safe delivery observations
+
+Migration `0321_quidity_delivery_events` adds append-only attempt observations. Started events commit before create/upload requests or an explicit status refresh. Finished events retain the actual observed HTTP status and safe request ID, operation, environment, reference, attempt times, fixed validation reason and allowlisted receipt metadata. A response rejected by receipt validation retains its observed 200/201 without being recorded as a confirmed receipt. Successful upload receipt, provider snapshot and terminal event commit together; failures, retry decisions and uncertainty commit with their diagnostic event. Expired upload leases record an unknown outcome with no invented HTTP status. A late superseded response is diagnostic only and cannot overwrite a newer claim or receipt.
+
+There is no historical HTTP backfill. Older transfer attempts and request IDs do not prove an HTTP code. Existing uncertain transfers remain uncertain; aggregate provider document counts cannot establish which individual account statement was received. Raw provider bodies, error text, credentials, SSNs, bytes, source URLs and arbitrary filenames are excluded from events. Monthly bank-statement display names and opaque QC upload names are allowed; other names are represented only by a fingerprint when supplied by the adapter.
+
+`GET /api/v1/application-profiles/{profile_id}/quidity/status` returns a lightweight `status_summary` without decrypting the application, discovering source files or contacting Quidity. The ordinary full-state response includes the same summary. It separates application acknowledgment/time, the stored provider-listed document count and latest listed receipt time, confirmed historical per-upload receipts, pending/unconfirmed/failed transfer counts, provider refresh times/error, last recorded queue time and last new attempt time. These counts describe delivery history, not current document coverage or credit readiness. For example, six provider-listed documents alongside six uncertain transfers means “6 received · matching pending”; it does not make six individual source receipts confirmed.
+
+`GET /api/v1/application-profiles/{profile_id}/quidity/delivery-log?limit=50&cursor=...` returns safe events and an opaque next cursor (maximum 100 per page). Full state includes the latest 20 events. Both endpoints enforce the existing staff role/file-access checks and `Cache-Control: no-store`. Reading the badge/log creates no attempt event. A deliberate `/quidity/refresh` records `get_application`/`checked` for a validated HTTP200 status read, distinct from create/upload acknowledgment. New upload HTTP200 and HTTP201 responses require `success:true` and the same strict application identity and receipt validation; HTTP status alone never proves delivery.
+
+Deploy the migration before serving the new endpoints or worker hooks. Old files have no invented log history and show unknown dates/codes where no observation was recorded.
+
 ## Verification
 
 `app/tests/test_quidity_submissions.py` uses only synthetic fixtures, in-memory test encryption keys, SQLite copies and mocked HTTP. It covers identifier validation/redaction, encrypted snapshots, rollback before dispatch, concurrent leases, stable retries, definitive corrections, expired-worker recovery and provider error classification. No real applicant or credential is written to tests.
 
 `app/tests/test_quidity_documents.py` covers source eligibility, statement month/account recognition, latest-month defaults, editable and empty selections, stale revisions, content deduplication, current-source and lease checks, transfer recovery, and provider receipt reconciliation. `app/tests/test_quidity_client_documents.py` covers the authenticated GET/multipart contract, strict receipt validation, safe metadata, and ambiguous versus safely retryable failures. These tests use synthetic files and mocked storage/provider responses.
+
+`app/tests/test_quidity_delivery.py` covers actual HTTP200/201 observation persistence, rejected receipts, atomic receipt/event writes and rollback, exactly one terminal upload event, stale claims, expired leases, legacy aggregate counts without fabricated history, DB-only badge reads, safe pagination and role/file access.
 
 ## Transport and vendor security confirmation
 

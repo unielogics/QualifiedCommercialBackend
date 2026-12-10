@@ -6,7 +6,7 @@ import logging
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import request_context
@@ -16,7 +16,7 @@ from app.enums import Role
 from app.models.user import User
 from app.schemas.quidity_documents import DocumentSelectionWrite, DocumentSend
 from app.schemas.quidity_submission import ManualSubmission, SafeValidationRoute
-from app.services import application_profiles
+from app.services import application_profiles, quidity_delivery
 from app.services import quidity_documents as documents
 from app.services import quidity_submissions as service
 
@@ -32,6 +32,27 @@ async def read(profile_id: UUID, response: Response, db: Db, user: Underwriter):
     response.headers["Cache-Control"] = "no-store"
     profile = await application_profiles.load_profile(db, profile_id, user)
     return await service.state(db, profile)
+
+
+@router.get("/{profile_id}/quidity/status")
+async def read_status(profile_id: UUID, response: Response, db: Db, user: Underwriter):
+    response.headers["Cache-Control"] = "no-store"
+    profile = await application_profiles.load_profile(db, profile_id, user)
+    return await quidity_delivery.status_summary(db, profile.id)
+
+
+@router.get("/{profile_id}/quidity/delivery-log")
+async def read_delivery_log(
+    profile_id: UUID,
+    response: Response,
+    db: Db,
+    user: Underwriter,
+    limit: int = Query(default=50, ge=1, le=100),
+    cursor: str | None = Query(default=None, max_length=300),
+):
+    response.headers["Cache-Control"] = "no-store"
+    profile = await application_profiles.load_profile(db, profile_id, user)
+    return await quidity_delivery.log_page(db, profile.id, limit=limit, cursor=cursor)
 
 
 @router.put("/{profile_id}/quidity/documents/selection")
@@ -73,7 +94,9 @@ async def send_documents(
 async def refresh_status(profile_id: UUID, response: Response, db: Db, user: Underwriter):
     response.headers["Cache-Control"] = "no-store"
     profile = await application_profiles.load_profile(db, profile_id, user)
-    await documents.refresh_provider(db, profile)
+    attempt_id = await documents.begin_refresh(db, profile)
+    await db.commit()
+    await documents.refresh_provider(db, profile, attempt_id=attempt_id)
     await db.commit()
     return await service.state(db, profile)
 
