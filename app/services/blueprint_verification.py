@@ -13,7 +13,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, text
 
 from app import request_context
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.models.activity import Activity
 from app.services.resource_assessments import _secret
 
@@ -22,14 +22,17 @@ RESEND = timedelta(minutes=1)
 ATTEMPTS = 5
 
 
-def configuration():
-    settings = get_settings()
+def configuration(settings: Settings | None = None):
     from app.dealer_os.services import plaid_client
 
-    enabled = (settings.blueprint_mobile_enabled and settings.blueprint_turnstile_site_key
-               and settings.blueprint_turnstile_secret_key and settings.blueprint_plaid_redirect_uri
-               and plaid_client.assets_enabled())
-    return {"enabled": bool(enabled), "site_key": settings.blueprint_turnstile_site_key if enabled else None}
+    settings = settings if settings is not None else get_settings()
+    try:
+        enabled = bool(settings.blueprint_mobile_enabled and settings.blueprint_turnstile_site_key
+                       and settings.blueprint_turnstile_secret_key and settings.blueprint_plaid_redirect_uri
+                       and plaid_client.enabled() and plaid_client.assets_enabled())
+    except plaid_client.PlaidUnavailable:
+        enabled = False
+    return {"enabled": enabled, "site_key": settings.blueprint_turnstile_site_key if enabled else None}
 
 
 async def require_bot_check(token, action, request, key=None):

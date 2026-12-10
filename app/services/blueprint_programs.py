@@ -466,7 +466,7 @@ async def configuration_health(db) -> dict:
 
     from app.config import get_settings
     from app.models.app_settings import AppSettings
-    from app.services import funding_programs
+    from app.services import blueprint_verification, funding_programs
 
     settings = get_settings()
     programs = await funding_programs.admin_catalog(db)
@@ -514,6 +514,27 @@ async def configuration_health(db) -> dict:
           "Bank evidence products are configured." if plaid_ready else "Bank connection is unavailable; statement upload remains available.", "/settings?section=client_access", optional=True)
     if plaid_ready and plaid_environment != "production":
         checks[-1].update(status="warn", detail="Plaid is configured in sandbox. Production access is required for live client bank evidence.")
+    mobile_active = blueprint_verification.configuration(settings)["enabled"]
+    if mobile_active:
+        launch_detail = "The public page is serving the mobile Playbook."
+    elif settings.blueprint_mobile_enabled:
+        launch_detail = "The launch switch is on, but visitors still see the previous flow. Check bot protection and Plaid."
+    else:
+        launch_detail = "The launch switch is off. The public page is serving the previous flow."
+    check("mobile_playbook", "Public mobile Playbook", mobile_active, launch_detail,
+          "/settings?section=funding_programs", optional=not settings.blueprint_mobile_enabled)
+
+    site_key_set = bool(settings.blueprint_turnstile_site_key)
+    secret_key_set = bool(settings.blueprint_turnstile_secret_key)
+    bot_configured = site_key_set and secret_key_set
+    check("mobile_bot_check", "Playbook bot protection", bot_configured,
+          "Both Turnstile keys are configured." if bot_configured else "Configure both Cloudflare Turnstile keys.",
+          "/settings?section=connections#public-playbook", optional=site_key_set or secret_key_set)
+    redirect_set = bool(settings.blueprint_plaid_redirect_uri)
+    check("mobile_plaid_redirect", "Playbook Plaid return URL", redirect_set,
+          "The return URL is configured. Plaid registration must be verified separately." if redirect_set
+          else "Register the Funding Playbook return URL in Plaid and configure it in production.",
+          "/settings?section=connections#public-playbook")
     overall = "fail" if any(row["status"] == "fail" for row in checks) else "warn" if any(row["status"] == "warn" for row in checks) else "ok"
     return {"overall": overall, "checks": checks, "checked_at": datetime.now(UTC).isoformat(),
             "scope": "configuration", "ready_program_count": ready_count,

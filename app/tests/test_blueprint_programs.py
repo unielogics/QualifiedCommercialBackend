@@ -187,20 +187,38 @@ def test_pdf_branding_uses_verified_company_defaults_and_warns_when_phone_is_cle
 
 
 @pytest.mark.asyncio
-async def test_plaid_product_defaults_do_not_claim_an_unconfigured_provider_is_ready(monkeypatch):
+@pytest.mark.parametrize(
+    ("switch", "site", "secret", "redirect", "products", "expected"),
+    [
+        (False, "", "", "", ["assets"], ("warn", "fail", "fail")),
+        (True, "test-site-key", "", "https://example.com/funding-playbook", ["assets"], ("fail", "warn", "ok")),
+        (True, "test-site-key", "test-secret-key", "https://example.com/funding-playbook", ["statements"], ("fail", "ok", "ok")),
+        (True, "test-site-key", "test-secret-key", "https://example.com/funding-playbook", ["assets"], ("ok", "ok", "ok")),
+    ],
+)
+async def test_configuration_reports_mobile_launch_without_disclosing_provider_values(
+    monkeypatch, switch, site, secret, redirect, products, expected
+):
     from app.services.blueprint_programs import configuration_health
 
     monkeypatch.setattr("app.services.funding_programs.admin_catalog", AsyncMock(return_value=[]))
     monkeypatch.setattr("app.config.get_settings", lambda: SimpleNamespace(
         s3_bucket="private-test-bucket", resource_token_secret="test-resource-secret", clerk_secret_key="test-encryption",
         provider_secrets_encryption_key="", ses_from_address="support@example.com", gmail_service_account_path="", gmail_delegated_user="",
-        sms_provider="aws", sms_origination_number="+12125550123", sms_production=True, bedrock_enabled=True))
-    monkeypatch.setattr("app.dealer_os.services.plaid_client.enabled", lambda: False)
-    monkeypatch.setattr("app.dealer_os.services.plaid_client.products", lambda: ["assets"])
+        sms_provider="aws", sms_origination_number="+12125550123", sms_production=True, bedrock_enabled=True,
+        blueprint_mobile_enabled=switch, blueprint_turnstile_site_key=site,
+        blueprint_turnstile_secret_key=secret, blueprint_plaid_redirect_uri=redirect))
+    monkeypatch.setattr("app.dealer_os.services.plaid_client.enabled", lambda: bool(switch))
+    monkeypatch.setattr("app.dealer_os.services.plaid_client.products", lambda: products)
     monkeypatch.setattr("app.dealer_os.services.plaid_client.environment", lambda: "production")
     db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)))
     result = await configuration_health(db)
-    assert next(row for row in result["checks"] if row["key"] == "banking")["status"] == "warn"
+    checks = {row["key"]: row["status"] for row in result["checks"]}
+    assert checks["banking"] == ("ok" if switch else "warn")
+    assert tuple(checks[key] for key in ("mobile_playbook", "mobile_bot_check", "mobile_plaid_redirect")) == expected
+    for private_value in (site, secret, redirect):
+        if private_value:
+            assert private_value not in str(result)
 
 
 def bank_facts():
