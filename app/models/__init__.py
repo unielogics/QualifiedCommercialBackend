@@ -17,6 +17,7 @@ from app.models.resource_assessment import ResourceAssessment  # noqa: F401
 from app.models.secure_ssn import SecureSsn, SecureSsnAccess  # noqa: F401
 from app.models.quidity_submission import (  # noqa: F401
     QuidityDocumentManifest,
+    QuidityDocumentSendBatch,
     QuidityDocumentTransfer,
     QuiditySubmission,
 )

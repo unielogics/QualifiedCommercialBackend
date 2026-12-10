@@ -60,7 +60,7 @@ async def send_documents(
     response.headers["Cache-Control"] = "no-store"
     profile = await application_profiles.load_profile(db, profile_id, user)
     await documents.queue_selected(
-        db, profile, expected_revision=payload.expected_revision
+        db, profile, expected_revision=payload.expected_revision, actor_id=user.id
     )
     await db.commit()
     # The durable worker drains committed uploads without tying a browser

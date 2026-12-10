@@ -22,6 +22,7 @@ from app.models.application_profile import ApplicationProfile
 from app.models.bucket import BucketFile, BucketFileAnalysis, BucketRequestedDocument
 from app.models.quidity_submission import (
     QuidityDocumentManifest,
+    QuidityDocumentSendBatch,
     QuidityDocumentTransfer,
     QuiditySubmission,
 )
@@ -456,8 +457,10 @@ async def _transfers(db, submission):
     return (
         list(
             await db.scalars(
-                select(QuidityDocumentTransfer).where(
-                    QuidityDocumentTransfer.submission_id == submission.id
+                select(QuidityDocumentTransfer)
+                .where(QuidityDocumentTransfer.submission_id == submission.id)
+                .order_by(
+                    QuidityDocumentTransfer.created_at.desc(), QuidityDocumentTransfer.id.desc()
                 )
             )
         )
@@ -502,15 +505,111 @@ async def target_matches(db, profile, submission):
 def transfer_summary(row):
     return {
         "id": str(row.id),
+        "file_id": str(row.file_id),
         "status": row.status,
         "attempts": row.attempts,
         "error": row.error,
         "request_id": row.request_id,
         "received_at": row.received_at.isoformat() if row.received_at else None,
+        "first_queued_at": _iso_time(row.created_at),
+        "receipt_confirmed": _receipt_confirmed(row),
         "document_type": row.document_type,
         "statement_month": row.statement_month,
         "account_key": row.account_key,
         "account_last_four": row.account_last_four,
+    }
+
+
+def _iso_time(value):
+    if value is None:
+        return None
+    return (
+        value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+    ).isoformat()
+
+
+def _receipt_confirmed(row):
+    receipt = row.receipt or {}
+    return bool(
+        row.status == "received"
+        and row.received_at
+        and receipt.get("document_type") == row.document_type
+        and receipt.get("size_bytes") == row.size_bytes
+        and receipt.get("file_name")
+        and receipt.get("received_at")
+    )
+
+
+def _matches_captured_source(item, row):
+    return bool(
+        row
+        and all(
+            item.get(key) == value
+            for key, value in {
+                "file_id": str(row.file_id),
+                "content_version": row.source_stamp,
+                "document_type": row.document_type,
+                "statement_month": row.statement_month,
+                "account_key": row.account_key,
+                "account_last_four": row.account_last_four,
+                "size_bytes": row.size_bytes,
+            }.items()
+        )
+    )
+
+
+async def submission_history(db, submission, transfers):
+    rows = (
+        list(
+            await db.scalars(
+                select(QuidityDocumentSendBatch)
+                .where(QuidityDocumentSendBatch.submission_id == submission.id)
+                .order_by(
+                    QuidityDocumentSendBatch.queued_at.desc(), QuidityDocumentSendBatch.id.desc()
+                )
+            )
+        )
+        if submission
+        else []
+    )
+    current = {str(row.id): row for row in transfers}
+    grouped = set()
+    batches = []
+    for batch in rows:
+        items = []
+        for captured in batch.items:
+            identifier = captured["transfer_id"]
+            grouped.add(identifier)
+            transfer = current.get(identifier)
+            matches = _matches_captured_source(captured, transfer)
+            items.append(
+                {
+                    **captured,
+                    "matches_captured_source": matches,
+                    "receipt_confirmed": matches and _receipt_confirmed(transfer),
+                    "transfer": transfer_summary(transfer) if transfer else None,
+                }
+            )
+        batches.append(
+            {
+                "id": str(batch.id),
+                "authorized_at": _iso_time(batch.authorized_at),
+                "queued_at": _iso_time(batch.queued_at),
+                "actor_id": str(batch.actor_id) if batch.actor_id else None,
+                "source": batch.source,
+                "selection_revision": batch.selection_revision,
+                "items": items,
+            }
+        )
+    confirmed = [_iso_time(row.received_at) for row in transfers if _receipt_confirmed(row)]
+    return {
+        "batches": batches,
+        "last_queued_at": _iso_time(rows[0].queued_at) if rows else None,
+        "last_received_at": max(confirmed) if confirmed else None,
+        "transfers": [transfer_summary(row) for row in transfers],
+        "ungrouped_transfers": [
+            transfer_summary(row) for row in transfers if str(row.id) not in grouped
+        ],
     }
 
 
@@ -564,12 +663,15 @@ async def state(db, profile, submission=None):
     for item in items:
         row = by_hash.get(item["_hash"])
         locked = bool(row and row.status in LOCKED)
+        matches = _matches_captured_source({**item, "size_bytes": item["_file"].size_bytes}, row)
         visible.append(
             {
                 **{key: value for key, value in item.items() if not key.startswith("_")},
                 "issue_messages": [ISSUES[code] for code in item["issues"]],
                 "selected": item["item_id"] in selected or locked,
                 "locked": locked,
+                "matches_captured_source": matches,
+                "receipt_confirmed": matches and _receipt_confirmed(row),
                 "transfer": transfer_summary(row) if row else None,
             }
         )
@@ -593,6 +695,7 @@ async def state(db, profile, submission=None):
         else False
     )
     return {
+        **await submission_history(db, submission, transfers),
         "revision": manifest.revision,
         "mode": (manifest.selection or {}).get("mode", "automatic"),
         "selection_issue": "A previously selected source is no longer current. Review and save the selection again."
@@ -673,7 +776,15 @@ async def save_selection(db, profile, payload):
     await db.flush()
 
 
-async def queue_selected(db, profile, *, expected_revision=None):
+async def queue_selected(
+    db,
+    profile,
+    *,
+    expected_revision=None,
+    actor_id=None,
+    source="staff_documents",
+    authorized_at=None,
+):
     from app.services.quidity_submissions import latest
 
     manifest, items, _files, _analyses = await inventory(db, profile, lock=True)
@@ -706,6 +817,7 @@ async def queue_selected(db, profile, *, expected_revision=None):
             "A previously selected document is no longer current. Review and save the selection again.",
         )
     queued = []
+    captured = []
     for item in items:
         choice = selected.get(item["item_id"])
         if not choice:
@@ -758,6 +870,32 @@ async def queue_selected(db, profile, *, expected_revision=None):
             None,
         )
         queued.append(row.id)
+        captured.append(
+            {
+                "transfer_id": str(row.id),
+                "file_id": str(file.id),
+                "file_name": item["file_name"],
+                "content_version": item["content_version"],
+                "document_type": row.document_type,
+                "statement_month": row.statement_month,
+                "account_key": row.account_key,
+                "account_last_four": row.account_last_four,
+                "size_bytes": row.size_bytes,
+            }
+        )
+    if captured:
+        queued_at = datetime.now(UTC)
+        db.add(
+            QuidityDocumentSendBatch(
+                submission_id=submission.id,
+                actor_id=actor_id,
+                source=source,
+                selection_revision=manifest.revision,
+                authorized_at=authorized_at or queued_at,
+                queued_at=queued_at,
+                items=captured,
+            )
+        )
     await db.flush()
     return queued
 
@@ -817,7 +955,20 @@ async def process_initial(submission_id):
             "initial_pending": False,
         }
         manifest.revision += 1
-        queued = await queue_selected(db, profile)
+        from uuid import UUID
+
+        consent = submission.consent or {}
+        actor_id = UUID(consent["actor_id"]) if consent.get("actor_id") else None
+        authorized_at = (
+            _received_at(consent["authorized_at"]) if consent.get("authorized_at") else None
+        )
+        queued = await queue_selected(
+            db,
+            profile,
+            actor_id=actor_id,
+            source="initial_application",
+            authorized_at=authorized_at,
+        )
         await db.commit()
         return queued
 
