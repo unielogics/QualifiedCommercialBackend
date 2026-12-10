@@ -41,7 +41,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.routers.quidity_reviews import naics_codes
 from app.schemas.quidity_review import ReviewRequest
-from app.schemas.quidity_submission import QuidityCapture, SafeValidationRoute
+from app.schemas.quidity_submission import Purpose, QuidityCapture, SafeValidationRoute
 from app.services import (
     application_profiles,
     funding_programs,
@@ -72,6 +72,7 @@ class LoanReviewRequest(ReviewRequest):
     years_in_business: float | None = Field(default=None, ge=0, le=200)
     quidity_application: QuidityCapture | None = None
     quidity_consent: Literal[True] | None = None
+    use_of_funds: list[Purpose] | None = Field(default=None, min_length=1, max_length=7)
 
     @model_validator(mode="after")
     def validate_selection(self):
@@ -106,6 +107,13 @@ class LoanReviewRequest(ReviewRequest):
                 raise ValueError(
                     "Use the same annual revenue for this review and the Quidity application."
                 )
+            if self.use_of_funds is not None:
+                if len(set(self.use_of_funds)) != len(self.use_of_funds):
+                    raise ValueError("Select each use of funds once.")
+                if self.quidity_application.loan.purpose not in self.use_of_funds:
+                    raise ValueError("Choose a primary use of funds from your selections.")
+        elif self.use_of_funds is not None:
+            raise ValueError("Use of funds selections require a Fast Working Capital Loan application.")
         elif self.quidity_application is not None or self.quidity_consent is not None:
             raise ValueError(
                 "Automatic Quidity submission is available only for the Fast Working Capital Loan."
@@ -156,8 +164,13 @@ async def _receipt_with_submission(db, intake, fingerprint):
 def _request_values(payload):
     values = payload.model_dump(
         mode="json",
-        exclude={"idempotency_key", "program_keys", "quidity_application", "quidity_consent"},
+        exclude={
+            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "use_of_funds",
+        },
     )
+    # Older receipts were hashed before this optional selection field existed.
+    if payload.use_of_funds is not None:
+        values["use_of_funds"] = payload.use_of_funds
     if payload.quidity_application is not None:
         # The hash includes the real normalized identifiers; masked SecretStr
         # dumps would incorrectly treat changed SSNs/EINs as the same request.
@@ -417,6 +430,8 @@ async def receive(
     )
     facts["sic_code"] = sic
     facts["naics_code"] = payload.naics_code
+    if payload.use_of_funds is not None and payload.quidity_application is not None:
+        facts["primary_use_of_funds"] = payload.quidity_application.loan.purpose
     consent = {
         "email": True,
         "sms": True,
