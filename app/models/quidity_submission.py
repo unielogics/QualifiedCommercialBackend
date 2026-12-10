@@ -131,3 +131,54 @@ class QuidityDocumentSendBatch(Base):
     authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     queued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     items: Mapped[list] = mapped_column(JSON)
+
+
+class QuidityDeliveryEvent(Base):
+    """Append-only safe observations; HTTP codes are recorded only when observed."""
+
+    __tablename__ = "quidity_delivery_events"
+    __table_args__ = (
+        UniqueConstraint("attempt_id", "event_type", name="uq_quidity_delivery_attempt_event"),
+        CheckConstraint(
+            "event_type IN ('started','finished','lease_expired')",
+            name="ck_quidity_delivery_event_type",
+        ),
+        CheckConstraint(
+            "operation IN ('create_application','get_application','upload_document')",
+            name="ck_quidity_delivery_operation",
+        ),
+        CheckConstraint(
+            "http_status IS NULL OR http_status BETWEEN 100 AND 599",
+            name="ck_quidity_delivery_http_status",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    profile_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("application_profiles.id"), index=True
+    )
+    submission_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("quidity_submissions.id"), index=True
+    )
+    transfer_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("quidity_document_transfers.id")
+    )
+    attempt_id: Mapped[UUID] = mapped_column(Uuid, index=True)
+    attempt_number: Mapped[int | None] = mapped_column(Integer)
+    operation: Mapped[str] = mapped_column(String(32))
+    event_type: Mapped[str] = mapped_column(String(16))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    environment: Mapped[str] = mapped_column(String(16))
+    reference_id: Mapped[str | None] = mapped_column(String(64))
+    request_id: Mapped[str | None] = mapped_column(String(120))
+    http_status: Mapped[int | None] = mapped_column(Integer)
+    outcome: Mapped[str] = mapped_column(String(24))
+    reason: Mapped[str | None] = mapped_column(String(48))
+    request_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    response_received: Mapped[bool] = mapped_column(default=False)
+    validation_stage: Mapped[str | None] = mapped_column(String(32))
+    document_type: Mapped[str | None] = mapped_column(String(40))
+    statement_month: Mapped[str | None] = mapped_column(String(7))
+    account_last_four: Mapped[str | None] = mapped_column(String(4))
+    document_metadata: Mapped[dict] = mapped_column(JSON, default=dict)

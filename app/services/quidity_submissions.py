@@ -321,6 +321,8 @@ def safe_readiness(data):
 
 async def dispatch(submission_id):
     """Durable lease plus a stable provider key survives a lost response/worker."""
+    from app.services import quidity_delivery
+
     now = datetime.now(UTC)
     async with SessionLocal() as db:
         row = await db.scalar(
@@ -339,9 +341,31 @@ async def dispatch(submission_id):
         )
         if row is None:
             return
+        if row.status == "sending" and row.claim_token:
+            await quidity_delivery.record(
+                db,
+                row,
+                attempt_id=row.claim_token,
+                operation="create_application",
+                event_type="lease_expired",
+                outcome="uncertain",
+                attempt_number=row.attempts,
+                reason="worker_lease_expired",
+            )
         token = uuid4()
         row.status, row.claimed_at, row.claim_token = "sending", now, token
         row.attempts += 1
+        attempt_number = row.attempts
+        await quidity_delivery.record(
+            db,
+            row,
+            attempt_id=token,
+            operation="create_application",
+            event_type="started",
+            outcome="started",
+            attempt_number=row.attempts,
+            occurred_at=now,
+        )
         identifier, profile_id = row.id, row.profile_id
         encrypted, key, environment = row.encrypted_payload, row.idempotency_key, row.environment
         await db.commit()
@@ -361,11 +385,25 @@ async def dispatch(submission_id):
             select(QuiditySubmission)
             .where(
                 QuiditySubmission.id == identifier,
-                QuiditySubmission.claim_token == token,
             )
             .with_for_update()
         )
         if row is None:
+            return
+        observed = result.get("observation") if result else getattr(failure, "observation", None)
+        if row.claim_token != token:
+            await quidity_delivery.record(
+                db,
+                row,
+                attempt_id=token,
+                operation="create_application",
+                event_type="finished",
+                outcome="superseded",
+                observation=observed,
+                attempt_number=attempt_number,
+                reason="worker_lease_expired",
+            )
+            await db.commit()
             return
         if failure is None and result is None:
             row.status, row.readiness, row.next_attempt_at = "pending_completion", completion, None
@@ -391,6 +429,34 @@ async def dispatch(submission_id):
                 if will_retry
                 else None
             )
+        outcome = (
+            "not_sent"
+            if failure is None and result is None
+            else "accepted"
+            if failure is None
+            else "not_sent"
+            if failure.code == "encryption_unavailable"
+            else "retry_scheduled"
+            if row.status == "retry_pending"
+            else "rejected"
+        )
+        await quidity_delivery.record(
+            db,
+            row,
+            attempt_id=token,
+            operation="create_application",
+            event_type="finished",
+            outcome=outcome,
+            attempt_number=attempt_number,
+            observation=observed,
+            reason="pending_completion"
+            if failure is None and result is None
+            else "snapshot_unavailable"
+            if failure and failure.code == "encryption_unavailable"
+            else failure.code
+            if failure
+            else None,
+        )
         row.claim_token, row.claimed_at = None, None
         profile = await db.get(ApplicationProfile, profile_id)
         if profile:
@@ -558,8 +624,10 @@ def _history_value(data, path):
 
 
 def _history_known(value):
-    return isinstance(value, (str, int, float, Decimal)) and not isinstance(value, bool) and (
-        bool(value.strip()) if isinstance(value, str) else math.isfinite(value)
+    return (
+        isinstance(value, (str, int, float, Decimal))
+        and not isinstance(value, bool)
+        and (bool(value.strip()) if isinstance(value, str) else math.isfinite(value))
     )
 
 
@@ -591,26 +659,38 @@ def _submitted_values(body):
     business = body["business"]
     return {
         "business": {
-            **{key: business[key] for key in (
-                "legal_name", "entity_type", "address", "phone", "phone_type", "email"
-            )},
+            **{
+                key: business[key]
+                for key in ("legal_name", "entity_type", "address", "phone", "phone_type", "email")
+            },
             **{key: business.get(key) for key in ("dba_name", "start_month", "start_year")},
             "tax_id_masked": _history_mask(business["tax_id"], ein=True),
             "tax_id_provided": bool(business["tax_id"]),
         },
         "contact": {key: body["contact"][key] for key in ("first_name", "last_name", "phone")},
-        "loan": {key: body["loan"].get(key) for key in (
-            "amount_requested", "annual_revenue", "purpose", "average_daily_balance", "comments"
-        )},
-        "owners": [{
-            **{key: owner[key] for key in (
-                "first_name", "last_name", "ownership_percentage", "email", "phone"
-            )},
-            "ssn_masked": _history_mask(owner.get("ssn")),
-            "ssn_provided": bool(owner.get("ssn")),
-            "date_of_birth_provided": bool(owner.get("date_of_birth")),
-            "home_address_provided": bool(owner.get("home_address")),
-        } for owner in body["owners"]],
+        "loan": {
+            key: body["loan"].get(key)
+            for key in (
+                "amount_requested",
+                "annual_revenue",
+                "purpose",
+                "average_daily_balance",
+                "comments",
+            )
+        },
+        "owners": [
+            {
+                **{
+                    key: owner[key]
+                    for key in ("first_name", "last_name", "ownership_percentage", "email", "phone")
+                },
+                "ssn_masked": _history_mask(owner.get("ssn")),
+                "ssn_provided": bool(owner.get("ssn")),
+                "date_of_birth_provided": bool(owner.get("date_of_birth")),
+                "home_address_provided": bool(owner.get("home_address")),
+            }
+            for owner in body["owners"]
+        ],
     }
 
 
@@ -629,22 +709,42 @@ def _submitted_comparison(body, current, conflicts, *, ein_cleared=False):
             return
         compared.append(path)
         values[path] = (
-            _history_mask(now, ein=True) if path == "business.tax_id"
-            else float(now) if isinstance(now, Decimal) else now
+            _history_mask(now, ein=True)
+            if path == "business.tax_id"
+            else float(now)
+            if isinstance(now, Decimal)
+            else now
         )
         if _history_normal(sent, path) != _history_normal(now, path):
             different.append(path)
 
     paths = [
-        *["business." + key for key in (
-            "legal_name", "dba_name", "tax_id", "entity_type", "start_month", "start_year",
-            "phone", "phone_type", "email",
-        )],
+        *[
+            "business." + key
+            for key in (
+                "legal_name",
+                "dba_name",
+                "tax_id",
+                "entity_type",
+                "start_month",
+                "start_year",
+                "phone",
+                "phone_type",
+                "email",
+            )
+        ],
         *["business.address." + key for key in ("line1", "line2", "city", "state", "zip")],
         *["contact." + key for key in ("first_name", "last_name", "phone")],
-        *["loan." + key for key in (
-            "amount_requested", "annual_revenue", "purpose", "average_daily_balance", "comments"
-        )],
+        *[
+            "loan." + key
+            for key in (
+                "amount_requested",
+                "annual_revenue",
+                "purpose",
+                "average_daily_balance",
+                "comments",
+            )
+        ],
     ]
     for path in paths:
         value = _history_value(current, path)
@@ -657,16 +757,24 @@ def _submitted_comparison(body, current, conflicts, *, ein_cleared=False):
         compare(path, _history_value(body, path), value, known=known)
 
     def name(owner):
-        return tuple(" ".join(str(owner.get(key) or "").split()).casefold()
-                     for key in ("first_name", "last_name"))
+        return tuple(
+            " ".join(str(owner.get(key) or "").split()).casefold()
+            for key in ("first_name", "last_name")
+        )
 
     current_owners = current.get("owners") or []
     names = [name(owner) for owner in current_owners]
     sent_names = [name(owner) for owner in body["owners"]]
-    roster_known = isinstance(current.get("owners"), list) and all(all(value) for value in names) and len(set(names)) == len(names)
+    roster_known = (
+        isinstance(current.get("owners"), list)
+        and all(all(value) for value in names)
+        and len(set(names)) == len(names)
+    )
     if roster_known and len(set(sent_names)) == len(sent_names) and "owners" not in conflicts:
         compared.append("owners")
-        values["owners"] = ", ".join(" ".join((owner["first_name"], owner["last_name"])) for owner in current_owners)
+        values["owners"] = ", ".join(
+            " ".join((owner["first_name"], owner["last_name"])) for owner in current_owners
+        )
         if sorted(names) != sorted(sent_names):
             different.append("owners")
     else:
@@ -677,14 +785,21 @@ def _submitted_comparison(body, current, conflicts, *, ein_cleared=False):
         matched = matches[0] if len(matches) == 1 and sent_names.count(name(owner)) == 1 else None
         for key in ("first_name", "last_name", "ownership_percentage", "email", "phone"):
             path = f"owners.{index}.{key}"
-            compare(path, owner.get(key), current_owners[matched].get(key) if matched is not None else None,
-                    source_path=f"owners.{matched}.{key}" if matched is not None else path)
+            compare(
+                path,
+                owner.get(key),
+                current_owners[matched].get(key) if matched is not None else None,
+                source_path=f"owners.{matched}.{key}" if matched is not None else path,
+            )
         for key in ("ssn", "date_of_birth", "home_address"):
             # History proves inclusion; it does not disclose or compare protected identity.
             unavailable.append(f"owners.{index}.{key}")
     return {
-        "different_fields": different, "compared_fields": compared, "current_values": values,
-        "comparison_unavailable_fields": unavailable, "review_fields": review,
+        "different_fields": different,
+        "compared_fields": compared,
+        "current_values": values,
+        "comparison_unavailable_fields": unavailable,
+        "review_fields": review,
     }
 
 
@@ -700,25 +815,40 @@ def _redact_history_identifiers(value, body):
             if len(digits) == 9:
                 value = re.sub(
                     rf"(?<!\d){digits[:3]}[ .-]?{digits[3:5]}[ .-]?{digits[5:]}(?!\d)",
-                    "***-**-" + digits[-4:], value,
+                    "***-**-" + digits[-4:],
+                    value,
                 )
     return value
 
 
 async def submitted_application_read(db, profile, row, *, conflicts=()):
     """Only the accepted vendor projection, never the encrypted internal capture."""
-    if row is None or row.profile_id != profile.id or row.status != "submitted" or not row.reference_id:
+    if (
+        row is None
+        or row.profile_id != profile.id
+        or row.status != "submitted"
+        or not row.reference_id
+    ):
         return None
     base = {
-        "available": False, "reference_id": row.reference_id,
-        "environment": row.environment, "submitted_at": row.submitted_at,
+        "available": False,
+        "reference_id": row.reference_id,
+        "environment": row.environment,
+        "submitted_at": row.submitted_at,
     }
     try:
-        encrypted = await db.scalar(select(QuiditySubmission.encrypted_payload).where(
-            QuiditySubmission.id == row.id, QuiditySubmission.profile_id == profile.id,
-        ))
+        encrypted = await db.scalar(
+            select(QuiditySubmission.encrypted_payload).where(
+                QuiditySubmission.id == row.id,
+                QuiditySubmission.profile_id == profile.id,
+            )
+        )
         saved = await decrypt(profile.id, row.id, encrypted)
-        if not isinstance(saved, dict) or not isinstance(saved.get("owners"), list) or not all(isinstance(owner, dict) for owner in saved["owners"]):
+        if (
+            not isinstance(saved, dict)
+            or not isinstance(saved.get("owners"), list)
+            or not all(isinstance(owner, dict) for owner in saved["owners"])
+        ):
             raise ValueError
         projected, _readiness = vendor_projection(saved)
         if projected is None:
@@ -730,7 +860,11 @@ async def submitted_application_read(db, profile, row, *, conflicts=()):
     canonical = await draft_for_profile(db, profile)
     ein_cleared = canonical.get("_ein_explicitly_cleared") is True
     current = await quidity_prefill.derive(db, profile, canonical, canonical_only=True)
-    fields = {item.get("field") for item in [*conflicts, *current.conflicts] if isinstance(item, dict) and isinstance(item.get("field"), str)}
+    fields = {
+        item.get("field")
+        for item in [*conflicts, *current.conflicts]
+        if isinstance(item, dict) and isinstance(item.get("field"), str)
+    }
     comparison = _submitted_comparison(projected, current.draft, fields, ein_cleared=ein_cleared)
     result = SubmittedApplicationRead(
         **{**base, "available": True}, values=_submitted_values(projected), **comparison
@@ -771,19 +905,23 @@ async def state(db, profile):
         missing = [".".join(str(x) for x in e["loc"]) or "owners" for e in exc.errors()]
         actual = validation
     _, readiness = vendor_projection(actual)
-    from app.services import quidity_documents
+    from app.services import quidity_delivery, quidity_documents
 
     return {
         "configured": quidity_client.configured() and secure_ssns.configured(),
         "environment": row.environment if row else quidity_client.environment(),
         "submission": summary(row),
-        "submitted_application": await submitted_application_read(db, profile, row, conflicts=result.conflicts),
+        "submitted_application": await submitted_application_read(
+            db, profile, row, conflicts=result.conflicts
+        ),
         "draft": draft,
         "missing_fields": missing,
         "vendor_missing_fields": readiness["vendor_missing_fields"],
         "sources": result.sources,
         "conflicts": result.conflicts,
         "documents": await quidity_documents.state(db, profile, row),
+        "status_summary": await quidity_delivery.status_summary(db, profile.id),
+        "delivery_log": await quidity_delivery.log_page(db, profile.id),
     }
 
 

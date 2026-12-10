@@ -1,6 +1,8 @@
 """Public OpenAPI HTTP contracts; all transport responses and file bytes are synthetic."""
 
+import json
 from copy import deepcopy
+from datetime import datetime
 from email import policy
 from email.parser import BytesParser
 from types import SimpleNamespace
@@ -181,6 +183,10 @@ async def test_request_identity_guards_prevent_any_send(transport, changes):
             await operation(**changes)
         assert error.value.ambiguous is False
         assert error.value.retryable is False
+        observation = error.value.observation
+        assert observation["validation_stage"] == "preflight"
+        assert observation["request_started_at"] is observation["request_finished_at"] is None
+        assert observation["http_status"] is None and observation["response_received"] is False
     assert requests == []
 
 
@@ -357,6 +363,13 @@ async def test_upload_transport_outcome_never_blindly_replays(transport, caplog,
     assert len(requests) == 1
     assert PRIVATE not in str(error.value) + repr(error.value) + caplog.text
     assert error.value.__suppress_context__ is True
+    observation = error.value.observation
+    assert observation["validation_stage"] == "transport"
+    assert observation["validation_reason"] in client.OBSERVATION_REASONS
+    assert observation["http_status"] is None and observation["response_received"] is False
+    assert observation["request_id"] is None and observation["document_metadata"] == {}
+    assert datetime.fromisoformat(observation["request_started_at"]).tzinfo is not None
+    assert datetime.fromisoformat(observation["request_finished_at"]) >= datetime.fromisoformat(observation["request_started_at"])
 
 
 @pytest.mark.parametrize("status,raw_code,code,retryable", [
@@ -393,31 +406,37 @@ async def test_uncertain_upload_response_never_becomes_retryable(transport, stat
     assert len(requests) == 1
 
 
+@pytest.mark.parametrize("status", [200, 201])
 @pytest.mark.parametrize("field,value", [
     ("file_name", "qc-transfer-other.pdf"), ("document_type", "drivers_license"),
     ("size_bytes", len(CONTENT) + 1), ("size_bytes", True),
     ("statement_month", "2026-10"), ("received_at", PRIVATE),
 ])
-async def test_mismatched_upload_receipt_remains_ambiguous(transport, field, value):
+async def test_mismatched_upload_receipt_remains_ambiguous(transport, field, value, status):
     receipt = document(**{field: value})
-    transport(lambda request: success({"document": receipt, "application": application()}, 201))
+    transport(lambda request: success({"document": receipt, "application": application()}, status))
     with pytest.raises(client.QuidityError) as error:
         await upload(statement_month="2026-11")
     assert error.value.code == "upload_outcome_unknown"
     assert error.value.ambiguous is True and error.value.retryable is False
+    assert error.value.observation["http_status"] == status
+    assert error.value.observation["response_received"] is True
 
 
+@pytest.mark.parametrize("status", [200, 201])
 @pytest.mark.parametrize("field,value", [
     ("reference_id", "QDS-OTHER01"), ("environment", "live"),
     ("external_reference_id", EXTERNAL + ":other"), ("external_reference_id", None),
 ])
-async def test_upload_receipt_must_identify_the_saved_application(transport, field, value):
+async def test_upload_receipt_must_identify_the_saved_application(transport, field, value, status):
     payload = application()
     payload[field] = value
-    transport(lambda request: success({"document": document(), "application": payload}, 201))
+    transport(lambda request: success({"document": document(), "application": payload}, status))
     with pytest.raises(client.QuidityError) as error:
         await upload()
     assert error.value.ambiguous is True and error.value.retryable is False
+    assert error.value.observation["http_status"] == status
+    assert error.value.observation["validation_stage"] == "application_identity"
 
 
 async def test_read_timeout_is_safe_to_retry_and_malicious_request_id_is_discarded(transport):
@@ -449,3 +468,208 @@ async def test_create_keeps_existing_idempotency_and_response_behavior(transport
     result = await client.create_application(payload, "synthetic-idempotency", "sandbox")
     assert requests[0].headers["Idempotency-Key"] == "synthetic-idempotency"
     assert result["data"] == provider
+
+
+def confirmed_observation(result, operation, status):
+    observation = result["observation"]
+    assert observation["operation"] == operation
+    assert observation["http_status"] == status and observation["response_received"] is True
+    assert observation["request_id"] == result["request_id"] == "req_synthetic"
+    assert observation["validation_stage"] == "confirmed"
+    assert observation["validation_reason"] is None
+    start = datetime.fromisoformat(observation["request_started_at"])
+    finish = datetime.fromisoformat(observation["request_finished_at"])
+    assert start.tzinfo is not None and finish >= start
+    return observation
+
+
+@pytest.mark.parametrize("status", [200, 201])
+async def test_upload_accepts_only_fully_valid_200_or_201_and_records_actual_status(transport, status):
+    receipt = document(file_name="Bank Statement September 2026.pdf")
+    transport(lambda request: success({"document": receipt, "application": application()}, status))
+    result = await upload(statement_month="2026-09")
+    observation = confirmed_observation(result, "upload_document", status)
+    assert observation["document_metadata"] == {
+        "document_type": "bank_statement", "size_bytes": len(CONTENT), "received_at": NOW,
+        "file_name": receipt["file_name"], "file_name_matches_requested": False,
+        "file_name_matches_known_display": True,
+    }
+    assert "statement_month" not in observation["document_metadata"]
+    assert PRIVATE not in repr(observation) and "category" not in observation["document_metadata"]
+
+
+@pytest.mark.parametrize("status", [202, 204, 206, 207])
+async def test_other_2xx_never_confirms_even_a_valid_upload_receipt(transport, status):
+    transport(lambda request: success({"document": document(), "application": application()}, status))
+    with pytest.raises(client.QuidityError) as failure:
+        await upload()
+    error = failure.value
+    assert error.ambiguous and not error.retryable
+    assert error.observation["http_status"] == status and error.observation["response_received"]
+    assert error.observation["validation_stage"] == "http_status"
+    assert error.observation["validation_reason"] == "unexpected_http_status"
+
+
+@pytest.mark.parametrize("body,reason", [
+    (None, "invalid_envelope"), ([], "invalid_envelope"),
+    ({"success": False, "data": {}}, "success_flag_missing"),
+    ({"success": True}, "data_missing"),
+])
+@pytest.mark.parametrize("status", [200, 201])
+async def test_status_alone_or_invalid_success_envelope_is_never_a_receipt(transport, body, reason, status):
+    transport(lambda request: httpx.Response(status, content=json.dumps(body), headers={"X-Request-Id": "req_header"}))
+    with pytest.raises(client.QuidityError) as failure:
+        await upload()
+    error = failure.value
+    assert error.ambiguous and not error.retryable
+    assert error.observation["http_status"] == status and error.observation["response_received"]
+    assert error.observation["request_id"] == "req_header"
+    assert error.observation["validation_stage"] == "envelope"
+    assert error.observation["validation_reason"] == reason
+
+
+async def test_rejected_filename_preserves_safe_metadata_without_inventing_receipt(transport):
+    receipt = document(file_name="Bank Statement August 2026.pdf", statement_month="2026-09")
+    transport(lambda request: success({"document": receipt, "application": application()}, 200))
+    with pytest.raises(client.QuidityError) as failure:
+        await upload(statement_month="2026-09")
+    error = failure.value
+    assert error.ambiguous and not error.retryable
+    observation = error.observation
+    assert observation["http_status"] == 200 and observation["response_received"]
+    assert observation["validation_stage"] == "receipt_match"
+    assert observation["validation_reason"] == "file_name_mismatch"
+    assert observation["document_metadata"] == {
+        "document_type": "bank_statement", "size_bytes": len(CONTENT), "received_at": NOW,
+        "statement_month": "2026-09", "file_name": receipt["file_name"],
+        "file_name_matches_requested": False, "file_name_matches_known_display": False,
+    }
+
+
+async def test_arbitrary_filename_and_provider_secrets_never_enter_error_observation(transport, caplog):
+    receipt = document(file_name=PRIVATE + "-123-45-6789.pdf", category=PRIVATE, statement_month="2026-09")
+    transport(lambda request: httpx.Response(201, json={
+        "success": True, "request_id": "req_safe", "data": {
+            "document": receipt, "application": application(), "private": PRIVATE,
+        }, "private": PRIVATE,
+    }, headers={"X-Provider-Private": PRIVATE, "X-Request-Id": "req_header"}))
+    with pytest.raises(client.QuidityError) as failure:
+        await upload(statement_month="2026-09")
+    error = failure.value
+    observation = error.observation
+    assert observation["http_status"] == 201 and observation["request_id"] == "req_safe"
+    assert observation["validation_reason"] == "file_name_mismatch"
+    metadata = observation["document_metadata"]
+    assert "file_name" not in metadata and len(metadata["file_name_fingerprint"]) == 64
+    assert metadata["size_bytes"] == len(CONTENT) and metadata["statement_month"] == "2026-09"
+    assert PRIVATE not in repr(error) + caplog.text and "123-45-6789" not in repr(error)
+    assert "qd_test_" not in repr(error) and "category" not in metadata
+
+
+@pytest.mark.parametrize("changes", [
+    {"size_bytes": True}, {"received_at": PRIVATE}, {"document_type": [PRIVATE]},
+    {"file_name": "bad\n" + PRIVATE},
+])
+async def test_invalid_metadata_still_keeps_status_without_unsafe_diagnostic_values(transport, changes):
+    transport(lambda request: success({"document": document(**changes), "application": application()}, 201))
+    with pytest.raises(client.QuidityError) as failure:
+        await upload()
+    error = failure.value
+    assert error.observation["http_status"] == 201 and error.observation["response_received"]
+    assert error.observation["validation_stage"] == "document_metadata"
+    assert error.observation["validation_reason"] == "invalid_document_metadata"
+    assert PRIVATE not in repr(error)
+
+
+async def test_get_observation_is_read_only_and_get_stays_200_only(transport):
+    requests = transport(lambda request: success(application(), 200))
+    result = await read()
+    assert confirmed_observation(result, "get_application", 200)["document_metadata"] == {}
+    assert requests[0].method == "GET"
+    transport(lambda request: success(application(), 201))
+    with pytest.raises(client.QuidityError) as failure:
+        await read()
+    assert failure.value.observation["http_status"] == 201
+    assert failure.value.observation["validation_stage"] == "http_status"
+
+
+@pytest.mark.parametrize("status", [200, 201, 202])
+async def test_create_observation_preserves_legacy_acceptance_and_idempotency(transport, status):
+    provider = application()
+    provider.pop("external_reference_id")
+    requests = transport(lambda request: success(provider, status))
+    result = await client.create_application({"external_reference_id": EXTERNAL}, "synthetic-key", "sandbox")
+    assert result["data"] == provider
+    assert confirmed_observation(result, "create_application", status)["document_metadata"] == {}
+    assert requests[0].headers["Idempotency-Key"] == "synthetic-key"
+
+
+async def test_create_preflight_and_transport_failures_do_not_fabricate_http_status(transport):
+    requests = transport(lambda request: pytest.fail("Preflight must not send"))
+    with pytest.raises(client.QuidityError) as failure:
+        await client.create_application({}, "synthetic-key", "live")
+    observation = failure.value.observation
+    assert not requests and observation["request_started_at"] is None
+    assert observation["http_status"] is None and observation["response_received"] is False
+    assert observation["validation_reason"] == "environment_changed"
+
+    def fail(request):
+        raise httpx.ReadTimeout(PRIVATE, request=request)
+
+    transport(fail)
+    with pytest.raises(client.QuidityError) as failure:
+        await client.create_application({}, "synthetic-key", "sandbox")
+    error = failure.value
+    assert error.retryable and not error.ambiguous  # create has stable idempotency
+    assert error.observation["validation_reason"] == "read_timeout"
+    assert error.observation["http_status"] is None and error.observation["response_received"] is False
+    assert PRIVATE not in repr(error)
+
+
+@pytest.mark.parametrize("status", [409, 429, 500])
+async def test_create_rejection_observation_records_status_not_provider_body(transport, status):
+    transport(lambda request: httpx.Response(status, json={
+        "success": False, "request_id": "req_safe", "error": {"code": PRIVATE, "message": PRIVATE},
+    }))
+    with pytest.raises(client.QuidityError) as failure:
+        await client.create_application({}, "synthetic-key", "sandbox")
+    error = failure.value
+    assert error.observation["operation"] == "create_application"
+    assert error.observation["http_status"] == status and error.observation["response_received"]
+    assert error.observation["validation_stage"] == "http_status"
+    assert PRIVATE not in repr(error)
+
+
+@pytest.mark.parametrize("operation", ["create_application", "get_application", "upload_document"])
+@pytest.mark.parametrize("identifier,safe", [
+    ("qd_test_synthetic_never_log", False), ("qd_live_synthetic_never_log", False),
+    ("req_qd_test_synthetic_never_log", False), ("Bearer_synthetic_never_log", False),
+    ("123456789", False), ("123-45-6789", False),
+    ("req_synthetic-trace:123", True), ("317c9ec4-4af7-41c8-933d-56ad39ad03b4", True),
+])
+async def test_request_ids_never_echo_credentials_or_ssn_but_preserve_trace_ids(transport, operation, identifier, safe):
+    payload = {"document": document(), "application": application()} if operation == "upload_document" else application()
+    transport(lambda request: httpx.Response(201 if operation == "upload_document" else 200, json={
+        "success": True, "request_id": identifier, "data": payload,
+    }, headers={"X-Request-Id": identifier}))
+    if operation == "create_application":
+        result = await client.create_application({"external_reference_id": EXTERNAL}, "synthetic-key", "sandbox")
+    else:
+        result = await (upload() if operation == "upload_document" else read())
+    expected = identifier if safe else None
+    assert result["request_id"] == result["observation"]["request_id"] == expected
+    if not safe:
+        assert identifier not in repr(result["observation"])
+
+
+async def test_safe_header_trace_survives_unsafe_body_request_id_on_failed_receipt(transport):
+    transport(lambda request: httpx.Response(200, json={
+        "success": True, "request_id": "qd_test_synthetic_never_log", "data": {
+            "document": document(size_bytes=len(CONTENT) + 1), "application": application(),
+        },
+    }, headers={"X-Request-Id": "req_header_safe"}))
+    with pytest.raises(client.QuidityError) as failure:
+        await upload()
+    error = failure.value
+    assert error.request_id == error.observation["request_id"] == "req_header_safe"
+    assert "qd_test_synthetic_never_log" not in repr(error)
