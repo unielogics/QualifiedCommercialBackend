@@ -231,6 +231,41 @@ async def test_public_company_details_and_ein_are_normal_file_data_and_all_owner
     assert (await service.state(db, profile))["draft"]["business"]["tax_id"] == ""
 
 
+@pytest.mark.asyncio
+async def test_duplicate_public_owner_emails_return_safe_validation_before_file_creation(
+    db, monkeypatch
+):
+    from sqlalchemy import func
+
+    from app.models.client import Client
+    from app.models.public_underwriting_intake import PublicUnderwritingIntake
+    from app.models.quidity_submission import QuiditySubmission
+
+    payload = public_form()
+    payload["quidity_application"] = two_owners()
+    payload["quidity_application"]["owners"][1]["email"] = "TEST@example.com"
+    # The private/manual vendor capture contract remains unchanged.
+    assert len(QuidityCapture.model_validate(payload["quidity_application"]).owners) == 2
+    send = AsyncMock()
+    monkeypatch.setattr(quidity_client, "create_application", send)
+    async with AsyncClient(
+        transport=ASGITransport(public_app(db, monkeypatch)), base_url="http://test"
+    ) as browser:
+        response = await browser.post("/public/small-business-loans/reviews", json=payload)
+    assert response.status_code == 422 and "own personal email address" in response.text
+    assert "123-45-6789" not in response.text and '"input"' not in response.text
+    for model in (
+        Client,
+        Bucket,
+        PublicUnderwritingIntake,
+        ApplicationProfile,
+        ApplicationOwner,
+        QuiditySubmission,
+    ):
+        assert await db.scalar(select(func.count()).select_from(model)) == 0
+    send.assert_not_awaited()
+
+
 def test_document_identity_requires_own_business_ein_named_owner_and_independent_last_four():
     draft = application()
     draft["business"]["entity_type"] = ""

@@ -86,6 +86,9 @@ class LoanReviewRequest(ReviewRequest):
                 raise ValueError(
                     "Saved identity references are available only on an authenticated existing file."
                 )
+            owner_emails = [str(owner.email).casefold() for owner in self.quidity_application.owners]
+            if len(set(owner_emails)) != len(owner_emails):
+                raise ValueError("Each owner needs their own personal email address for the internal application record.")
             if self.quidity_application.loan.amount_requested != self.requested_amount:
                 raise ValueError("The Quidity amount must match the requested loan amount.")
             if (
