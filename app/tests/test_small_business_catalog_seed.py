@@ -99,12 +99,18 @@ async def test_ultraflex_renames_only_current_catalog_label(template_database, t
 
         after = {item.program_key: item for item in await funding_programs.admin_catalog(db)}
         public = {item.program_key: item for item in await public_funding_programs.public_catalog(db)}
-        assert after[key] == before[key].model_copy(update={"name": "UltraFlex Term Loan"})
+        # Readiness is calculated for each response and carries its own observation time.
+        exclude = {"blueprint_readiness": {"checked_at"}}
+        assert after[key].model_dump(exclude=exclude) == {
+            **before[key].model_dump(exclude=exclude), "name": "UltraFlex Term Loan",
+        }
         assert public[key].name == "UltraFlex Term Loan"
         assert public[key].public_slug == "small-business-fast-working-capital"
         assert public[key].commercial_terms.minimum_term_months == 24
         assert public[key].commercial_terms.maximum_term_months == 24
-        assert {k: v for k, v in after.items() if k != key} == {k: v for k, v in before.items() if k != key}
+        assert {k: v.model_dump(exclude=exclude) for k, v in after.items() if k != key} == {
+            k: v.model_dump(exclude=exclude) for k, v in before.items() if k != key
+        }
 
 
 def test_current_file_shows_ultraflex_without_mutating_requested_program_snapshot():

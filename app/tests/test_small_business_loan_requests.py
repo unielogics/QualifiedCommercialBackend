@@ -357,10 +357,10 @@ async def test_multiple_programs_share_one_file_with_independent_versions_and_ra
         lead = dealer_ai_intake._lead_row(
             await dealer_ai_intake._load_admin_dealer_lead(db, intake.id)
         )
-        assert lead.requested_program_names == [item["name"] for item in snapshots]
+        assert lead.requested_program_names == ["UltraFlex Term Loan", "Jumbo Term Loan", "EZ Term Loan"]
         assert (
             lead.requested_program_keys == keys
-            and lead.requested_program_name == snapshots[0]["name"]
+            and lead.requested_program_name == "UltraFlex Term Loan"
         )
         assert (await db.scalar(select(Activity))).payload["program_keys"] == keys
         assert (await db.scalar(select(Bucket))).ai_context["requested_program_keys"] == keys
