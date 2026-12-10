@@ -135,6 +135,7 @@ def _permissions(user: CurrentUser) -> PaymentPermissions:
             and workflow_ready
             and settings.private_funding_payments_enabled
         ),
+        can_stop_private_schedule=manager,
         can_manage_servicing_authority=(
             user.role == Role.SUPER_ADMIN
             and workflow_ready
@@ -1109,7 +1110,7 @@ async def pause_private_plan(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> PaymentSummary:
-    _write_gate(private=True)
+    # Stopping local intents remains available when new ACH is disabled.
     pay.require_manager(user)
     plan = await db.get(PrivateFundingPaymentPlan, plan_id)
     if not plan:
@@ -1134,7 +1135,6 @@ async def cancel_private_plan(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> PaymentSummary:
-    _write_gate(private=True)
     pay.require_manager(user)
     plan = await db.get(PrivateFundingPaymentPlan, plan_id)
     if not plan:

@@ -47,12 +47,17 @@ def test_reviewed_agreement_certificate_identifies_source_and_preserves_the_ccd_
         return SimpleNamespace(write_pdf=lambda: string.encode())
 
     monkeypatch.setitem(sys.modules, "weasyprint", SimpleNamespace(HTML=capture_html))
+    signed_text = ach_authorization.private_schedule_authorization_text(
+        total_amount_cents=100, account_mask="1111", account_subtype="checking",
+    )
     mandate = SimpleNamespace(
         id=uuid4(),
         payer_name="Test Owner",
         payer_email="test@example.com",
         typed_name="Test Owner",
         authorization_text_version=ach_authorization.PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION,
+        authorization_text_snapshot=signed_text,
+        funding_source_snapshot={"account_name": "Original account", "account_mask": "1111", "account_subtype": "checking"},
         signed_at=datetime.now(UTC),
         ip_address=None,
         user_agent=None,
@@ -96,10 +101,20 @@ def test_reviewed_agreement_certificate_identifies_source_and_preserves_the_ccd_
         and filed_source["executed_on"] in text
     )
     assert "Production Term Sheet ID" not in text and "Accepted term sheet version" in text
-    assert ach_authorization.private_schedule_authorization_text(total_amount_cents=100) in text
+    assert signed_text in text
+    assert "Business checking (demand deposit)" in text
+    assert "Original account ending 1111" in text
+    assert "support@qualifiedcommercial.com" in text
+    assert "Nacha Operating Rules" in text
     args.update(production_term_sheet_id=uuid4(), production_term_sheet_version=1)
+    mandate.authorization_text_version = "ach-private-schedule-2026-10-05-v1"
+    mandate.authorization_text_snapshot = "Previously accepted CCD terms."
+    mandate.funding_source_snapshot = {}
     old = ach_authorization.render_private_schedule_certificate_pdf(**args).decode()
     assert "Production Term Sheet ID" in old and "Filed agreement ID" not in old
+    assert "Previously accepted CCD terms." in old
+    assert "Nacha Operating Rules" not in old
+    assert "Business checking (demand deposit)" not in old
 
 
 async def file_and_loan(db):

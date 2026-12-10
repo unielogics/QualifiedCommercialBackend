@@ -48,6 +48,8 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
             status="verified",
             owner_type="business",
             ach_class="CCD",
+            account_mask="2468",
+            account_subtype="checking",
             metadata_json={
                 "business_account_attestation": {
                     "attested": True,
@@ -77,7 +79,17 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
         ):
             monkeypatch.setattr(room.ach_fee_workflow, method, AsyncMock())
 
-        request = Request({"type": "http", "headers": [], "client": ("192.0.2.1", 1)})
+        request = Request({
+            "type": "http",
+            "headers": [(b"x-forwarded-for", b"198.51.100.7, 203.0.113.9")],
+            "client": ("192.0.2.1", 1),
+        })
+        terms = ach_authorization.private_schedule_authorization_text(
+            total_amount_cents=plan.total_amount_cents,
+            account_mask=source.account_mask,
+            account_subtype=source.account_subtype,
+        )
+        terms_hash = sha256(terms.encode()).hexdigest()
         payload = room.RoomPrivatePlanAuthorize(
             passcode="123456",
             private_plan_id=plan.id,
@@ -85,7 +97,16 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
             typed_name="Sample Payer",
             consent=True,
             schedule_sha256=plan.schedule_sha256,
+            authorization_text_sha256=terms_hash,
         )
+        source.account_subtype = None
+        with pytest.raises(HTTPException, match="Reconnect the business bank account"):
+            await room.public_private_plan_authorize("test", plan.id, payload, request, db)
+        source.account_subtype = "checking"
+        with pytest.raises(HTTPException, match="Review the current ACH authorization"):
+            await room.public_private_plan_authorize(
+                "test", plan.id, payload.model_copy(update={"authorization_text_sha256": "a" * 64}), request, db,
+            )
         assert await room.public_private_plan_authorize("test", plan.id, payload, request, db) == {
             "ok": True
         }
@@ -93,10 +114,12 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
             "ok": True
         }
         mandate = (await db.scalars(select(AchMandate))).one()
-        terms = ach_authorization.private_schedule_authorization_text(
-            total_amount_cents=plan.total_amount_cents
-        )
+        assert mandate.ip_address == "203.0.113.9"
+        assert "business checking (demand deposit) account ending 2468" in terms
+        assert "Nacha Operating Rules" in terms
+        assert "authorized to act for the payer business" in terms
         assert (
+
             mandate.private_plan_id == plan.id and mandate.obligation_sha256 == plan.schedule_sha256
         )
         assert (

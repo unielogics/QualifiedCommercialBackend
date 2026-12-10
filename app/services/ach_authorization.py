@@ -15,8 +15,39 @@ from decimal import Decimal
 from app.models.payments import AchMandate, PaymentDebitNotice, PaymentFundingSource
 
 AUTHORIZATION_TEXT_VERSION = "ach-fee-2026-10-05-v1"
-ONE_TIME_CCD_AUTHORIZATION_TEXT_VERSION = "ach-one-time-ccd-2026-10-06-v1"
-PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION = "ach-private-schedule-2026-10-05-v1"
+ONE_TIME_CCD_AUTHORIZATION_TEXT_VERSION = "ach-one-time-ccd-2026-12-10-v2"
+PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION = "ach-private-schedule-2026-12-10-v2"
+
+_NACHA_TERMS = "The business agrees to be bound by the applicable provisions of the Nacha Operating Rules for these ACH transactions."
+_SUPPORT_EMAIL = "support@qualifiedcommercial.com"
+
+
+def account_type_label(account_subtype: str | None) -> str | None:
+    return {
+        "checking": "Business checking (demand deposit)",
+        "savings": "Business savings",
+    }.get(str(account_subtype or "").strip().lower())
+
+
+def _masked_account(account_mask: str | None) -> str:
+    return str(account_mask or "").strip()[-4:]
+
+
+def _verified_account_rows(mandate: AchMandate, funding_source: PaymentFundingSource) -> list[tuple[str, str]]:
+    snapshot = getattr(mandate, "funding_source_snapshot", None)
+    if isinstance(snapshot, dict) and snapshot:
+        name = snapshot.get("account_name")
+        mask = snapshot.get("account_mask")
+        account_type = account_type_label(snapshot.get("account_subtype"))
+    else:
+        # Historical records may lack a source snapshot. Do not infer a
+        # previously signed subtype from the customer's current account.
+        name = funding_source.account_name
+        mask = funding_source.account_mask
+        account_type = None
+    account = ("Account", f"{name or 'Bank account'} ending {_masked_account(mask) or '----'}")
+    return [account, ("Account type", account_type)] if account_type else [account]
+
 
 
 def authorization_text(*, ach_class: str, maximum_amount_cents: int) -> str:
@@ -48,6 +79,7 @@ def one_time_fee_authorization_text(
     obligation_sha256: str,
     business_name: str | None = None,
     payer_name: str | None = None,
+    account_subtype: str | None = None,
 ) -> str:
     """Exact CCD consent: one amount, one account, and one dated window."""
 
@@ -58,13 +90,15 @@ def one_time_fee_authorization_text(
     window_start = debit_window_start_at.astimezone(eastern)
     window_end = debit_window_end_at.astimezone(eastern)
     cutoff = revocation_cutoff_at.astimezone(eastern)
+    account_type = account_type_label(account_subtype)
+    debit_account = f"{account_type.lower()} account" if account_type else "business account"
     return (
         f"I, {payer_name or 'the authorized signer'}, certify that I am authorized to act for "
         f"{business_name or 'the payer business'}, that the connected account is its business "
         "bank account, and authorize Qualified Commercial LLC, as originator, to originate "
         "exactly one CCD ACH debit of "
-        f"${amount_cents / 100:,.2f} from the business account ending "
-        f"{account_mask or '----'} on {scheduled.strftime('%B %d, %Y')}. The debit may be "
+        f"${amount_cents / 100:,.2f} from the {debit_account} ending "
+        f"{_masked_account(account_mask) or '----'} on {scheduled.strftime('%B %d, %Y')}. The debit may be "
         f"submitted only during the business-day Eastern Time window from "
         f"{window_start.isoformat()} through {window_end.isoformat()}. This is not a recurring, "
         "variable, installment, or consumer authorization, and it cannot be used for any other "
@@ -77,22 +111,36 @@ def one_time_fee_authorization_text(
         "was connected through Plaid; Qualified Commercial does not receive or store my online-"
         "banking credentials. Qualified Commercial must separately send advance notice and an "
         "authorized staff member must separately release the debit after the notice period. I "
-        "consent to electronic records and signatures and may download or request another copy."
+        "consent to electronic records and signatures and may download or request another copy. "
+        f"{_NACHA_TERMS}"
     )
 
 
-def private_schedule_authorization_text(*, total_amount_cents: int) -> str:
+def private_schedule_authorization_text(
+    *,
+    total_amount_cents: int,
+    account_mask: str | None = None,
+    account_subtype: str | None = None,
+) -> str:
     amount = f"${total_amount_cents / 100:,.2f}"
+    account_type = account_type_label(account_subtype)
+    debit_account = f"{account_type.lower()} account" if account_type else "business bank account"
+    mask = _masked_account(account_mask)
+    if mask:
+        debit_account += f" ending {mask}"
     return (
-        "I authorize Qualified Commercial LLC to originate the fixed business-to-business "
+        "I certify that I am authorized to act for the payer business and that the connected "
+        "account is its business bank account. I authorize Qualified Commercial LLC to originate "
+        "the fixed business-to-business "
         f"CCD debits listed in this schedule, totaling no more than {amount}, from the connected "
-        "business bank account. This authorization applies only to the exact schedule version "
+        f"{debit_account}. This authorization applies only to the exact schedule version "
         "identified on this certificate and becomes usable only after actual funding is confirmed, "
         "the executed private-funding agreement is verified, any required servicing authority is "
         "active, and authorized staff activates the schedule. There are no percentage-of-revenue "
-        "debits, automatic late fees, or automatic retries. I may revoke future unclaimed payments, "
-        "but revocation cannot recall a transfer already submitted. I consent to electronic records "
-        "and signatures and may request a copy of this authorization."
+        "debits, automatic late fees, or automatic retries. I may revoke future unclaimed payments "
+        f"in the secure application room or by emailing {_SUPPORT_EMAIL}. Revocation cannot recall a "
+        "transfer already submitted. I consent to electronic records and signatures and may download "
+        f"or request another copy of this authorization. {_NACHA_TERMS}"
     )
 
 
@@ -138,7 +186,8 @@ def render_certificate_pdf(
         ("IP address", mandate.ip_address or ""),
         ("User agent", mandate.user_agent or ""),
         ("ACH classification", mandate.ach_class.upper()),
-        ("Account", f"{funding_source.account_name or 'Bank account'} ending {funding_source.account_mask or '----'}"),
+        *_verified_account_rows(mandate, funding_source),
+        ("Originator support", _SUPPORT_EMAIL),
         ("Maximum authorized amount", f"${mandate.authorized_amount_cents / 100:,.2f}"),
         ("Accepted financing amount", f"${accepted_amount:,.2f}" if accepted_amount is not None else "Not recorded"),
         ("Origination rate", f"{origination_points.normalize()}%" if origination_points is not None else "0%"),
@@ -318,7 +367,8 @@ def render_private_schedule_certificate_pdf(
         ("IP address", mandate.ip_address or ""),
         ("User agent", mandate.user_agent or ""),
         ("ACH classification", "CCD"),
-        ("Account", f"{funding_source.account_name or 'Bank account'} ending {funding_source.account_mask or '----'}"),
+        *_verified_account_rows(mandate, funding_source),
+        ("Originator support", _SUPPORT_EMAIL),
         ("Cadence", cadence.replace("_", " ").title()),
         ("Maximum schedule total", f"${mandate.authorized_amount_cents / 100:,.2f}"),
     ]
@@ -332,9 +382,10 @@ def render_private_schedule_certificate_pdf(
         "</tr>"
         for sequence, due_date, amount_cents in installments
     )
-    terms = html.escape(private_schedule_authorization_text(
-        total_amount_cents=mandate.authorized_amount_cents,
-    ))
+    terms = html.escape(
+        getattr(mandate, "authorization_text_snapshot", None)
+        or "The original signed text is unavailable in this historical record."
+    )
     body = f"""
     <html><head><style>
       @page {{ size: letter; margin: 0.65in; }}
