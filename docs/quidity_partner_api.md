@@ -27,6 +27,10 @@ Run `alembic upgrade head` to add `0316_quidity_submissions` after `0315_middesk
 
 Coordinated release order: deploy migration/backend with the public flag false; configure sandbox credentials and file encryption; deploy the updated public form and enable the public flag together; verify the dual receipt in sandbox; switch to production only with production credentials and an explicitly chosen production rollout. Deploying the old short form against a true flag will reject it because the required owner/application data are absent. The guarded manual action is independent of the public rollout flag and checks provider/encryption configuration.
 
+## Use of funds
+
+The public Fast Working Capital Loan form sends the applicant's selections as the optional top-level `use_of_funds` array. It uses Quidity's existing purpose values. The applicant's primary selection must be in the array and is the single `quidity_application.loan.purpose` sent to Quidity. The full array and primary selection are retained in the internal loan application facts. Older requests can still send the single purpose without the array.
+
 ## Business details from EIN
 
 The Fast Working Capital Loan form can use [Middesk Smart Populate](https://docs.middesk.com/accelerate-onboarding/smart-populate) for an applicant-initiated lookup. The applicant confirms or edits the business details before application submission. The server sends the EIN alone and returns only supported business fields. A formation date is informational and the applicant supplies their actual business start date. Manual entry is available if the lookup is unavailable or returns no match.

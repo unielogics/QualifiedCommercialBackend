@@ -23,6 +23,7 @@ from app.routers import small_business_loans as loans
 from app.routers.operator_files import _program_tags_for_intake
 from app.services import application_programs, intake_source
 from app.tests._sqlite_schema import sqlite_session, sqlite_template
+from app.tests.test_quidity_submissions import application
 from app.tests.test_small_business_catalog_seed import migrate
 
 
@@ -51,6 +52,16 @@ def form(**fields):
             "sms_consent": True,
             "idempotency_key": uuid4(),
             **fields,
+        }
+    )
+
+
+def fast_capital_capture():
+    return application(
+        loan={
+            "amount_requested": 250000,
+            "annual_revenue": 500000,
+            "purpose": "purchase_inventory",
         }
     )
 
@@ -227,6 +238,69 @@ def test_intake_contract_rejects_unknown_programs_and_invalid_classifications():
             loans._industry(form(**values))
 
 
+def test_use_of_funds_requires_a_quidity_application_and_valid_choices(monkeypatch):
+    monkeypatch.setattr(loans, "get_settings", lambda: SimpleNamespace(quidity_public_enabled=False))
+    for program_key in ("small_business_fast_working_capital", "small_business_ez_term"):
+        with pytest.raises(ValidationError, match="require a Fast Working Capital Loan application"):
+            form(program_key=program_key, use_of_funds=["purchase_inventory"])
+
+    capture = fast_capital_capture()
+    for choices, error in (
+        ([], "at least 1 item"),
+        (["purchase_inventory"] * 2, "Select each use of funds once"),
+        (["cash_crunch"], "Choose a primary use of funds"),
+        (["purchase_inventory", "unknown_purpose"], "use_of_funds.1"),
+    ):
+        with pytest.raises(ValidationError, match=error):
+            form(quidity_application=capture, quidity_consent=True, use_of_funds=choices)
+
+
+@pytest.mark.asyncio
+async def test_use_of_funds_persists_all_choices_and_only_primary_goes_to_quidity(
+    database, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(loans, "get_settings", lambda: SimpleNamespace(quidity_public_enabled=True))
+    encrypt = AsyncMock(return_value=b"synthetic-cipher-test")
+    dispatch = AsyncMock()
+    monkeypatch.setattr(loans.quidity_submissions, "encrypt", encrypt)
+    monkeypatch.setattr(loans.quidity_submissions, "dispatch", dispatch)
+    monkeypatch.setattr(loans.quidity_submissions.quidity_client, "environment", lambda: "sandbox")
+
+    async with sqlite_session(database, tmp_path) as db:
+        await db.run_sync(migrate)
+        loans._STARTS.clear()
+        selected = ["marketing_campaign", "purchase_inventory", "cash_crunch"]
+        request_body = form(
+            quidity_application=fast_capital_capture(),
+            quidity_consent=True,
+            use_of_funds=selected,
+        )
+        receipt = await loans.receive(request_body, request(), Response(), db)
+        intake = await db.get(PublicUnderwritingIntake, receipt.reference)
+        user = SimpleNamespace(role=Role.SUPER_ADMIN, id=uuid4())
+        monkeypatch.setattr(loans.application_profiles, "load_profile", AsyncMock())
+        staff_view = await loans.read_request(intake.id, Response(), db, user)
+        facts = staff_view["small_business_loan_facts"]
+        assert facts["use_of_funds"] == selected
+        assert facts["primary_use_of_funds"] == "purchase_inventory"
+
+        vendor, readiness = loans.quidity_submissions.vendor_projection(encrypt.await_args.args[2])
+        assert readiness["ready"]
+        assert vendor["loan"]["purpose"] == "purchase_inventory"
+        assert "use_of_funds" not in vendor and "use_of_funds" not in vendor["loan"]
+        assert "primary_use_of_funds" not in vendor
+
+        assert await loans.receive(request_body, request(), Response(), db) == receipt
+        with pytest.raises(HTTPException, match="changed"):
+            await loans.receive(
+                request_body.model_copy(update={"use_of_funds": ["marketing_campaign", "purchase_inventory"]}),
+                request(),
+                Response(),
+                db,
+            )
+        dispatch.assert_awaited_once()
+
+
 @pytest.mark.asyncio
 async def test_multiple_programs_share_one_file_with_independent_versions_and_ranges(
     database, tmp_path
@@ -330,7 +404,12 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
         legacy.pop("requested_funding_programs")
         legacy["small_business_request_hash"] = hashlib.sha256(
             json.dumps(
-                payload.model_dump(mode="json", exclude={"program_keys", "idempotency_key", "quidity_application", "quidity_consent"}),
+                payload.model_dump(
+                    mode="json",
+                    exclude={
+                        "program_keys", "idempotency_key", "quidity_application", "quidity_consent", "use_of_funds",
+                    },
+                ),
                 sort_keys=True,
                 separators=(",", ":"),
             ).encode()
