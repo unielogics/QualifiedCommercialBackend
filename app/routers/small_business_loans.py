@@ -359,7 +359,11 @@ async def business_prefill(request: Request, response: Response):
         return middesk_prefill.PrefillResult(status="unavailable")
     ein = await _read_prefill_ein(request)
     _allow_prefill(request_context.client_ip(request), settings.middesk_prefill_daily_limit)
-    return await middesk_prefill.lookup(ein, key)
+    result = await middesk_prefill.lookup(ein, key)
+    industry = result.suggestions.industry if result.suggestions else None
+    if industry and industry.naics and industry.naics not in naics_codes():
+        industry.naics = None
+    return result
 
 
 @router.post("/reviews", status_code=201, response_model=LoanReviewReceipt)

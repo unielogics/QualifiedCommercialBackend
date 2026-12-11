@@ -84,12 +84,26 @@ def test_public_prefill_uses_one_normalized_ein_and_keeps_other_paths_unavailabl
             "entity_type": None,
             "address": None,
             "formation_date": None,
+            "industry": None,
         },
     }
     lookup.assert_awaited_once_with(EIN, KEY)
     wrong_path = PATH.replace("fast-working-capital-loan", "jumbo-term-loan")
     assert client.post(wrong_path, json={"ein": EIN}).status_code == 404
     assert lookup.await_count == 1
+
+
+@pytest.mark.parametrize(("code", "expected"), [("541330", "541330"), ("999999", None)])
+def test_public_prefill_exposes_only_naics_codes_accepted_on_submission(route, code, expected):
+    client, lookup = route
+    lookup.return_value.suggestions.industry = middesk_prefill.IndustrySuggestion(
+        description="Engineering Services", naics=code
+    )
+    response = client.post(PATH, json={"ein": EIN})
+    assert response.status_code == 200
+    assert response.json()["suggestions"]["industry"] == {
+        "description": "Engineering Services", "naics": expected
+    }
 
 
 @pytest.mark.parametrize(
@@ -210,6 +224,12 @@ async def test_provider_contract_and_business_only_projection():
                 ],
                 "formation": {"entity_type": "LLC", "formation_date": "2020-03-12"},
                 "tin": {"tin_type": "EIN", "tin": EIN, "last_four": "0382"},
+                "industry_classifications": [{
+                    "name": " Engineering Services ",
+                    "classification_system": "NAICS",
+                    "naics_codes": ["541330"],
+                    "sector": "Raw sector metadata",
+                }],
                 "people": [{"name": "Never disclose", "email": "private@example.invalid"}],
                 "annual_revenue": 1000000,
             },
@@ -232,11 +252,52 @@ async def test_provider_contract_and_business_only_projection():
                 "line1": "123 Sample St", "line2": "Suite A", "city": "Brooklyn", "state": "NY", "zip": "11201"
             },
             "formation_date": date(2020, 3, 12),
+            "industry": {"description": "Engineering Services", "naics": "541330"},
         },
     }
     encoded = result.model_dump_json()
-    for private in (EIN, "private@example.invalid", "People", "Never disclose", "annual_revenue"):
+    for private in (
+        EIN, "private@example.invalid", "People", "Never disclose", "annual_revenue",
+        "industry_classifications", "Raw sector metadata",
+    ):
         assert private not in encoded
+
+
+@pytest.mark.parametrize(
+    ("classifications", "expected"),
+    [
+        (None, None),
+        ({"name": "Engineering Services"}, None),
+        ([{"name": "Engineering Services", "classification_system": "SIC", "naics_codes": ["541330"]}], None),
+        ([{"name": "Unsafe\x00Name", "classification_system": "NAICS", "naics_codes": ["541330"]}], None),
+        ([
+            {"name": "Engineering Services", "classification_system": "naics", "naics_codes": ["5413"]},
+            {"name": "ENGINEERING SERVICES", "classification_system": "NAICS", "naics_codes": ["541330"]},
+        ], {"description": "Engineering Services", "naics": "541330"}),
+        ([{"name": "Engineering Services", "classification_system": "NAICS", "naics_codes": ["5413", 541330]}],
+         {"description": "Engineering Services", "naics": None}),
+        ([{"name": "Engineering Services", "classification_system": "NAICS", "naics_codes": ["541330", "541611"]}],
+         {"description": "Engineering Services", "naics": None}),
+        ([
+            {"name": "Engineering Services", "classification_system": "NAICS", "naics_codes": ["541330"]},
+            {"name": "Long" * 46, "classification_system": "NAICS", "naics_codes": ["541611"]},
+        ], {"description": "Engineering Services", "naics": "541330"}),
+        ([
+            {"name": "Engineering Services", "classification_system": "NAICS", "naics_codes": ["541330"]},
+            {"name": "Management Consulting", "classification_system": "NAICS", "naics_codes": ["541611"]},
+        ], None),
+    ],
+)
+def test_industry_suggestions_use_an_unambiguous_description_and_exact_code(classifications, expected):
+    projection = middesk_prefill._project(
+        {
+            "names": [{"type": "legal", "name": "Synthetic LLC"}],
+            "industry_classifications": classifications,
+        },
+        EIN,
+    )
+    assert projection is not None
+    assert projection.model_dump()["industry"] == expected
 
 
 @pytest.mark.parametrize(
