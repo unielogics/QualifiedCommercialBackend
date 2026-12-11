@@ -22,7 +22,7 @@ def settings(**overrides):
         **{
             "quidity_public_enabled": True,
             "middesk_prefill_enabled": True,
-            "middesk_prefill_api_key": KEY,
+            "middesk_production_key": KEY,
             **overrides,
         },
     )
@@ -50,11 +50,12 @@ def route(monkeypatch):
     [
         {"quidity_public_enabled": False},
         {"middesk_prefill_enabled": False},
-        {"middesk_prefill_api_key": ""},
-        {"middesk_prefill_api_key": "mk_test_synthetic_fixture"},
+        {"middesk_production_key": None},
+        {"middesk_production_key": "", "middesk_prefill_api_key": KEY},
+        {"middesk_production_key": "mk_test_synthetic_fixture", "middesk_prefill_api_key": KEY},
     ],
 )
-def test_public_prefill_requires_opt_in_and_separate_production_key(route, monkeypatch, overrides):
+def test_public_prefill_requires_opt_in_and_a_production_key(route, monkeypatch, overrides):
     client, lookup = route
     monkeypatch.setattr(small_business_loans, "get_settings", lambda: settings(**overrides))
 
@@ -66,6 +67,38 @@ def test_public_prefill_requires_opt_in_and_separate_production_key(route, monke
     assert result.json() == {"status": "unavailable", "suggestions": None}
     assert result.headers["cache-control"] == "no-store"
     lookup.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("production_key", "expected"),
+    [
+        (KEY, KEY),
+        (f" \t{KEY}\r\n", KEY),
+        (" \t\r\n", None),
+        (None, "mk_live_legacy_test_fixture"),
+    ],
+)
+def test_prefill_uses_legacy_key_only_when_canonical_key_is_absent(production_key, expected):
+    config = settings(
+        middesk_production_key=production_key,
+        middesk_prefill_api_key="mk_live_legacy_test_fixture",
+    )
+    assert middesk_prefill.configured_key(config) == expected
+
+
+@pytest.mark.parametrize("source", ["env", "dotenv"])
+@pytest.mark.parametrize("value", [KEY, ""])
+def test_production_key_loaded_from_settings_source(monkeypatch, tmp_path, source, value):
+    monkeypatch.delenv("MIDDESK_PRODUCTION_KEY", raising=False)
+    monkeypatch.setenv("MIDDESK_PREFILL_API_KEY", "mk_live_legacy_test_fixture")
+    env_file = None
+    if source == "env":
+        monkeypatch.setenv("MIDDESK_PRODUCTION_KEY", value)
+    else:
+        env_file = tmp_path / ".env"
+        env_file.write_text(f"MIDDESK_PRODUCTION_KEY={value}\n", encoding="utf-8")
+    config = Settings(_env_file=env_file, middesk_prefill_enabled=True, quidity_public_enabled=True)
+    assert middesk_prefill.configured_key(config) == (value or None)
 
 
 def test_public_prefill_uses_one_normalized_ein_and_keeps_other_paths_unavailable(route):
