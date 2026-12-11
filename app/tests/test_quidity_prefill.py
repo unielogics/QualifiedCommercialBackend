@@ -30,8 +30,8 @@ application, public_app, public_form = helpers.application, helpers.public_app, 
 database, db = helpers.database, helpers.db
 
 
-def two_owners():
-    data = application()
+def two_owners(*, capture=None):
+    data = copy.deepcopy(capture) if capture is not None else application()
     data["owners"][0]["ownership_percentage"] = 60
     other = {
         **copy.deepcopy(data["owners"][0]),
@@ -107,7 +107,7 @@ async def test_new_public_capture_is_canonical_and_reopens_encrypted_identity_wi
     send = AsyncMock()
     monkeypatch.setattr(quidity_client, "create_application", send)
     payload = public_form()
-    payload["quidity_application"] = two_owners()
+    payload["quidity_application"] = two_owners(capture=payload["quidity_application"])
     app = public_app(db, monkeypatch)
     async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as browser:
         response = await browser.post("/public/small-business-loans/reviews", json=payload)
@@ -172,7 +172,7 @@ async def test_public_company_details_and_ein_are_normal_file_data_and_all_owner
     await db.run_sync(migrate)
     await db.commit()
     payload = public_form()
-    capture = two_owners()
+    capture = two_owners(capture=payload["quidity_application"])
     capture["owners"][0]["ownership_percentage"] = 50
     secondary = copy.deepcopy(capture["owners"][1])
     capture["owners"] = [
@@ -242,7 +242,7 @@ async def test_duplicate_public_owner_emails_return_safe_validation_before_file_
     from app.models.quidity_submission import QuiditySubmission
 
     payload = public_form()
-    payload["quidity_application"] = two_owners()
+    payload["quidity_application"] = two_owners(capture=payload["quidity_application"])
     payload["quidity_application"]["owners"][1]["email"] = "TEST@example.com"
     # The private/manual vendor capture contract remains unchanged.
     assert len(QuidityCapture.model_validate(payload["quidity_application"]).owners) == 2
