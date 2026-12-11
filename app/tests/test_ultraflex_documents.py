@@ -8,9 +8,17 @@ from uuid import UUID, uuid4
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+from app.models.application_profile import ApplicationProfile
 from app.models.bucket import BucketFile, BucketRequestedDocument, BucketUploadLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.routers import buckets, dealer_ai_intake, small_business_loans
+from app.routers import (
+    application_profiles,
+    buckets,
+    dealer_ai_intake,
+    small_business_loans,
+    ultraflex_documents,
+)
+from app.services import partner_room
 from app.tests import test_quidity_submissions as helpers
 from app.tests.test_small_business_catalog_seed import migrate
 
@@ -45,7 +53,8 @@ async def test_receipt_reissues_only_the_same_short_lived_write_token(db, monkey
         replay = await _create_review(browser, payload)
         assert first["document_upload_token"] == replay["document_upload_token"]
         intake = await db.get(PublicUnderwritingIntake, UUID(first["reference"]))
-        link = await db.get(BucketUploadLink, intake.bucket_upload_link_id)
+        assert intake.bucket_upload_link_id is None
+        link = await ultraflex_documents._reserved_link(db, intake)
         assert link.token != first["document_upload_token"]
         assert not buckets._is_active(link.status, link.expires_at)
         requested = await db.scalars(
@@ -95,9 +104,12 @@ async def test_scoped_uploads_bind_bytes_and_retry_without_duplicates(db, monkey
     monkeypatch.setattr(dealer_ai_intake, "_reconcile_completed_bucket_file", AsyncMock())
     monkeypatch.setattr(dealer_ai_intake, "_record_file_uploaded_notification", AsyncMock())
     monkeypatch.setattr(dealer_ai_intake.file_events, "emit", AsyncMock())
+    monkeypatch.setattr(partner_room.client_room, "_store_passcode", Mock())
+    app.include_router(application_profiles.router)
 
     async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as browser:
-        review = await _create_review(browser, _form())
+        form = _form()
+        review = await _create_review(browser, form)
         resource = f"{_REVIEWS}/{review['reference']}/documents"
         headers = {_TOKEN_HEADER: review["document_upload_token"]}
         statement = {
@@ -137,6 +149,30 @@ async def test_scoped_uploads_bind_bytes_and_retry_without_duplicates(db, monkey
         }
         license_start = await browser.post(f"{resource}/upload-init", json=license_photo, headers=headers)
         assert license_start.status_code == 200, license_start.text
+        intake = await db.get(PublicUnderwritingIntake, UUID(review["reference"]))
+        profile = await db.scalar(select(ApplicationProfile).where(ApplicationProfile.intake_id == intake.id))
+        invite = SimpleNamespace(id=uuid4(), recipient_email="verified-bank-recipient@example.test")
+        monkeypatch.setattr(application_profiles, "_public_bank_invitation", AsyncMock(return_value=(invite, profile)))
+        bank_uploads = "/application-profiles/public/bank-verification/bank.synthetic/files"
+        bank_init = await browser.post(f"{bank_uploads}/upload-init", json={
+            "file_name": "bank.pdf", "content_type": "application/pdf", "size_bytes": 6000,
+        })
+        assert bank_init.status_code == 409
+
+        room = await partner_room.reissue(db, profile, actor=SimpleNamespace(id=uuid4()), idempotency_key=uuid4())
+        await db.commit()
+        active_room = await db.get(BucketUploadLink, intake.bucket_upload_link_id)
+        reserved = await ultraflex_documents._reserved_link(db, intake)
+        assert room["room_url"].endswith(active_room.token) and active_room.id != reserved.id
+        assert buckets._is_active(active_room.status, active_room.expires_at)
+        replay = await _create_review(browser, form)
+        assert replay["document_upload_token"] == review["document_upload_token"]
+
+        unrelated_license = await browser.post(
+            f"{bank_uploads}/complete", json={"file_id": license_start.json()["file_id"]}
+        )
+        assert unrelated_license.status_code == 404
+        validate_received.assert_not_awaited()
         unknown = await browser.post(f"{resource}/complete", json={"file_id": str(uuid4())}, headers=headers)
         assert unknown.status_code == 404
         for started in (first, license_start):
@@ -151,6 +187,7 @@ async def test_scoped_uploads_bind_bytes_and_retry_without_duplicates(db, monkey
     rows = list(await db.scalars(select(BucketFile)))
     assert len(rows) == 2 and len({row.bucket_id for row in rows}) == 1
     assert len({row.requested_document_id for row in rows}) == 2
+    assert {row.upload_link_id for row in rows} == {reserved.id}
     assert {row.status for row in rows} == {"uploaded"}
     assert validate_received.await_count == 2
     existing_application.assert_awaited_once()

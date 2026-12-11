@@ -8,13 +8,12 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePath
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import contains_eager
 
 from app.db import get_db
 from app.models.bucket import Bucket, BucketFile, BucketRequestedDocument, BucketUploadLink
@@ -22,6 +21,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.schemas.quidity_submission import SafeValidationRoute
 
 _UPLOAD_ONLY = "ultraflex_upload_only"
+_UPLOAD_LINK_KEY = "ultraflex_document_upload_link_id"
 _SOURCE = "UltraFlex application documents"
 _LINK_DURATION = timedelta(hours=24)
 _MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -89,7 +89,8 @@ class UploadReceipt(BaseModel):
 
 def provision(db: AsyncSession, intake: PublicUnderwritingIntake) -> None:
     """Set up the reserved link and document requests in the intake transaction."""
-    intake.bucket_upload_link = BucketUploadLink(
+    link = BucketUploadLink(
+        id=uuid4(),
         bucket_id=intake.bucket_id,
         token=secrets.token_urlsafe(32),
         recipient_name=intake.full_name,
@@ -100,6 +101,8 @@ def provision(db: AsyncSession, intake: PublicUnderwritingIntake) -> None:
         can_use_ai_chat=False,
         can_view_ai_tasks=False,
     )
+    db.add(link)
+    intake.intake_state = {**(intake.intake_state or {}), _UPLOAD_LINK_KEY: str(link.id)}
     for requirement_key, name, category in _DOCUMENTS.values():
         db.add(
             BucketRequestedDocument(
@@ -124,40 +127,50 @@ def _token(reference: UUID, link: BucketUploadLink | None) -> str | None:
     return hmac.digest(link.token.encode(), f"ultraflex:document-upload:{reference}".encode(), "sha256").hex()
 
 
-async def receipt_token(db: AsyncSession, intake: PublicUnderwritingIntake) -> str | None:
-    if not intake.bucket_upload_link_id or intake.archived_at is not None:
+async def _reserved_link(
+    db: AsyncSession, intake: PublicUnderwritingIntake, *, lock: bool = False
+) -> BucketUploadLink | None:
+    stored_id = (intake.intake_state or {}).get(_UPLOAD_LINK_KEY)
+    if not isinstance(stored_id, str) or intake.archived_at is not None:
         return None
-    link = await db.get(BucketUploadLink, intake.bucket_upload_link_id)
-    return _token(intake.id, link) if link and link.bucket_id == intake.bucket_id else None
+    try:
+        link_id = UUID(stored_id)
+    except ValueError:
+        return None
+    statement = (
+        select(BucketUploadLink)
+        .join(Bucket, Bucket.id == BucketUploadLink.bucket_id)
+        .where(
+            BucketUploadLink.id == link_id,
+            BucketUploadLink.bucket_id == intake.bucket_id,
+            BucketUploadLink.status == _UPLOAD_ONLY,
+            Bucket.archived_at.is_(None),
+        )
+    )
+    return await db.scalar(statement.with_for_update(of=BucketUploadLink) if lock else statement)
+
+
+async def receipt_token(db: AsyncSession, intake: PublicUnderwritingIntake) -> str | None:
+    return _token(intake.id, await _reserved_link(db, intake))
 
 
 def _unavailable() -> HTTPException:
     return HTTPException(404, "Document uploads are unavailable for this application.", headers=_NO_STORE)
 
 
-async def _load_intake(
+async def _upload_scope(
     db: AsyncSession, reference: UUID, provided_token: str | None
-) -> PublicUnderwritingIntake:
+) -> tuple[PublicUnderwritingIntake, BucketUploadLink]:
     if provided_token is None or not re.fullmatch(r"[0-9a-f]{64}", provided_token):
         raise _unavailable()
-    intake = await db.scalar(
-        select(PublicUnderwritingIntake)
-        .join(PublicUnderwritingIntake.bucket_upload_link)
-        .join(Bucket, Bucket.id == PublicUnderwritingIntake.bucket_id)
-        .where(
-            PublicUnderwritingIntake.id == reference,
-            PublicUnderwritingIntake.archived_at.is_(None),
-            Bucket.archived_at.is_(None),
-            BucketUploadLink.status == _UPLOAD_ONLY,
-            BucketUploadLink.bucket_id == PublicUnderwritingIntake.bucket_id,
-        )
-        .options(contains_eager(PublicUnderwritingIntake.bucket_upload_link))
-        .with_for_update(of=BucketUploadLink)
-    )
-    expected = _token(reference, intake.bucket_upload_link) if intake else None
-    if expected is None or not hmac.compare_digest(expected, provided_token):
+    intake = await db.get(PublicUnderwritingIntake, reference)
+    if intake is None:
         raise _unavailable()
-    return intake
+    link = await _reserved_link(db, intake, lock=True)
+    expected = _token(reference, link)
+    if link is None or expected is None or not hmac.compare_digest(expected, provided_token):
+        raise _unavailable()
+    return intake, link
 
 
 @router.post("/upload-init", response_model=UploadStart)
@@ -172,7 +185,7 @@ async def start_upload(
     from app.routers.dealer_ai_intake import DealerFileUploadInit, _start_upload
 
     response.headers.update(_NO_STORE)
-    intake = await _load_intake(db, reference, upload_token)
+    intake, link = await _upload_scope(db, reference, upload_token)
     requirement_key = _DOCUMENTS[payload.kind][0]
     requested_id = await db.scalar(
         select(BucketRequestedDocument.id).where(
@@ -192,7 +205,7 @@ async def start_upload(
     )
     if existing is not None:
         if (
-            existing.upload_link_id != intake.bucket_upload_link_id
+            existing.upload_link_id != link.id
             or existing.requested_document_id != requested_id
             or existing.file_name != payload.file_name
             or existing.content_type != payload.content_type
@@ -206,7 +219,7 @@ async def start_upload(
     else:
         file_count = await db.scalar(
             select(func.count()).select_from(BucketFile).where(
-                BucketFile.upload_link_id == intake.bucket_upload_link_id,
+                BucketFile.upload_link_id == link.id,
                 BucketFile.status.in_(("uploading", "uploaded")),
                 BucketFile.deleted_at.is_(None),
             )
@@ -229,6 +242,7 @@ async def start_upload(
         source_kind="public_form",
         source_detail=_SOURCE,
         bind_size=True,
+        upload_link=link,
     )
     return UploadStart(
         file_id=started.file_id,
@@ -250,14 +264,14 @@ async def complete_upload(
     from app.routers.dealer_ai_intake import DealerUploadComplete, _complete_upload
 
     response.headers.update(_NO_STORE)
-    intake = await _load_intake(db, reference, upload_token)
+    intake, link = await _upload_scope(db, reference, upload_token)
     file = await db.scalar(
         select(BucketFile)
         .join(BucketRequestedDocument, BucketRequestedDocument.id == BucketFile.requested_document_id)
         .where(
             BucketFile.id == payload.file_id,
             BucketFile.bucket_id == intake.bucket_id,
-            BucketFile.upload_link_id == intake.bucket_upload_link_id,
+            BucketFile.upload_link_id == link.id,
             BucketFile.source_kind == "public_form",
             BucketFile.source_detail == _SOURCE,
             BucketFile.deleted_at.is_(None),
@@ -275,5 +289,6 @@ async def complete_upload(
             request,
             actor_name=intake.full_name,
             actor_email=intake.email,
+            upload_link=link,
         )
     return UploadReceipt(file_id=payload.file_id)
