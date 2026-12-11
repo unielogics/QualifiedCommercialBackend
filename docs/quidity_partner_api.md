@@ -16,12 +16,14 @@ Schema: `app/schemas/quidity_submission.py`. `QuidityCapture` stores the interna
 
 Set deployment secrets, never frontend variables or checked-in files:
 
-- `QUIDITY_PARTNER_API_KEY`: sandbox `qd_test_…` or production `qd_live_…`.
+- `QUIDITY_FLEX_API_KEY`: this two-year Flex product's sandbox `qd_test_…` or production `qd_live_…` credential. `QUIDITY_PARTNER_API_KEY` remains a legacy fallback only when the Flex setting is absent. An explicitly blank or mismatched Flex key takes precedence and fails closed; it never falls back to a different key. Remove the Flex setting entirely to use the legacy fallback.
 - `QUIDITY_PARTNER_BASE_URL`: defaults to `https://portal.quidity.fund/api/partner/sandbox/v1`; production is `https://portal.quidity.fund/api/partner/v1`.
 - `QUIDITY_PUBLIC_ENABLED`: defaults to `false` to preserve the legacy short public form during rollout. While false, legacy requests create an internal review only and new nested Quidity requests receive an explicit 503 unavailable response. When true, requests selecting Fast Working Capital must include the full nested application and separate authorization.
 - Existing `S3_BUCKET`, `BUCKETS_KMS_KEY_ID` and AWS access to the private file-key objects must be configured. There is no weak development encryption fallback for application snapshots.
 
 Only the documented HTTPS host/path combinations are accepted; key prefix must match environment. Rotating credentials within one environment preserves delivery idempotency. Changing environments never redirects an existing saved request; restore its environment to retry. A file with a sandbox submission is deliberately not silently recreated in production.
+
+The legacy key name is deprecated compatibility for this Flex integration only; future products must use their own credentials and must not fall back to it. Canonical Flex configuration wins over a legacy value from any settings source. Normal constructor/environment/dotenv priority is retained within each field. Other providers still ignore empty environment values under the existing settings behavior. This name change does not alter the vendor product `two_year_term_loan`, base URL or public flag, and performs no AWS-secret migration or live activation.
 
 Run `alembic upgrade head` to add `0316_quidity_submissions` after `0315_middesk_sandbox` before enabling the integration. The table retains encrypted snapshots and file-linked delivery metadata. Full owners' identifiers must not be copied into intake JSON, Activity payloads or request logs. The safe route class removes rejected input from 422 responses.
 

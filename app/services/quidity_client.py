@@ -51,7 +51,9 @@ MONTH_NAMES = (
 def configuration() -> tuple[str, str, str]:
     settings = get_settings()
     base = settings.quidity_partner_base_url.rstrip("/")
-    key = settings.quidity_partner_api_key
+    key = settings.quidity_flex_api_key
+    if key is None:
+        key = settings.quidity_partner_api_key
     if base not in {SANDBOX_URL, LIVE_URL}:
         raise ValueError("Use Quidity's documented HTTPS sandbox or production URL.")
     environment = "sandbox" if base == SANDBOX_URL else "live"

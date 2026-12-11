@@ -88,7 +88,7 @@ async def db(database, tmp_path, monkeypatch):
             client,
             "get_settings",
             lambda: SimpleNamespace(
-                quidity_partner_api_key="qd_test_synthetic",
+                quidity_flex_api_key="qd_test_synthetic",
                 quidity_partner_base_url=client.SANDBOX_URL,
             ),
         )
@@ -302,7 +302,7 @@ async def test_transport_classifies_safe_errors_and_never_follows_redirects(monk
         client,
         "get_settings",
         lambda: SimpleNamespace(
-            quidity_partner_api_key="qd_test_synthetic", quidity_partner_base_url=client.SANDBOX_URL
+            quidity_flex_api_key="qd_test_synthetic", quidity_partner_base_url=client.SANDBOX_URL
         ),
     )
     actual = httpx.AsyncClient
@@ -337,7 +337,7 @@ async def test_transport_classifies_safe_errors_and_never_follows_redirects(monk
         client,
         "get_settings",
         lambda: SimpleNamespace(
-            quidity_partner_api_key="qd_live_synthetic", quidity_partner_base_url=client.SANDBOX_URL
+            quidity_flex_api_key="qd_live_synthetic", quidity_partner_base_url=client.SANDBOX_URL
         ),
     )
     assert not client.configured()
