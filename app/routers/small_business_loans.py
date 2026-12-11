@@ -48,6 +48,7 @@ from app.services import (
     funding_programs,
     funding_requests,
     middesk_prefill,
+    quidity_client,
     quidity_submissions,
 )
 from app.services.business_ein import normalize_ein
@@ -73,6 +74,7 @@ class LoanReviewRequest(ReviewRequest):
     years_in_business: float | None = Field(default=None, ge=0, le=200)
     quidity_application: QuidityCapture | None = None
     quidity_consent: Literal[True] | None = None
+    quidity_environment: Literal["sandbox", "live"] | None = None
     use_of_funds: list[Purpose] | None = Field(default=None, min_length=1, max_length=7)
 
     @model_validator(mode="after")
@@ -168,7 +170,7 @@ def _request_values(payload):
     values = payload.model_dump(
         mode="json",
         exclude={
-            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "use_of_funds",
+            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds",
         },
     )
     # Older receipts were hashed before this optional selection field existed.
@@ -374,6 +376,20 @@ async def receive(
         raise HTTPException(
             503, "The Quidity application form is temporarily unavailable. Please contact our team."
         )
+    if payload.quidity_application is not None:
+        environment = quidity_client.environment()
+        if (
+            environment == "live" and payload.quidity_environment != "live"
+            or environment == "sandbox" and payload.quidity_environment == "live"
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "quidity_environment_mismatch",
+                    "message": "The Quidity submission environment changed. Reload this form and review the submission notice before submitting again.",
+                },
+                headers={"Cache-Control": "no-store"},
+            )
     keys = payload.program_keys or [payload.program_key]
     values = _request_values(payload)
     # A single selection must match receipts issued before multi-select existed.
@@ -429,6 +445,7 @@ async def receive(
             "business_name",
             "quidity_application",
             "quidity_consent",
+            "quidity_environment",
         },
     )
     facts["sic_code"] = sic

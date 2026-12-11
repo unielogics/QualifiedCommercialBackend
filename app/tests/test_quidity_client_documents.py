@@ -69,7 +69,7 @@ def transport(monkeypatch):
         client,
         "get_settings",
         lambda: SimpleNamespace(
-            quidity_partner_api_key="qd_test_synthetic_http_only",
+            quidity_flex_api_key="qd_test_synthetic_http_only",
             quidity_partner_base_url=client.SANDBOX_URL,
         ),
     )
@@ -117,7 +117,7 @@ async def test_get_uses_only_documented_environment_and_allowlisted_metadata(tra
     base = client.SANDBOX_URL if environment == "sandbox" else client.LIVE_URL
     key = "qd_test_synthetic_http_only" if environment == "sandbox" else "qd_live_synthetic_http_only"
     monkeypatch.setattr(
-        client, "get_settings", lambda: SimpleNamespace(quidity_partner_base_url=base, quidity_partner_api_key=key)
+        client, "get_settings", lambda: SimpleNamespace(quidity_partner_base_url=base, quidity_flex_api_key=key)
     )
     payload = application(environment)
     requests = transport(lambda request: success(payload))
@@ -198,7 +198,7 @@ async def test_request_identity_guards_prevent_any_send(transport, changes):
 async def test_bad_configuration_never_sends_credentials(transport, monkeypatch, base, key):
     requests = transport(lambda request: pytest.fail("Configuration failure must not send"))
     monkeypatch.setattr(
-        client, "get_settings", lambda: SimpleNamespace(quidity_partner_base_url=base, quidity_partner_api_key=key)
+        client, "get_settings", lambda: SimpleNamespace(quidity_partner_base_url=base, quidity_flex_api_key=key)
     )
     with pytest.raises(client.QuidityError) as error:
         await upload()

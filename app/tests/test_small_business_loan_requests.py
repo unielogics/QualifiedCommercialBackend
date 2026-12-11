@@ -408,7 +408,7 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
                 payload.model_dump(
                     mode="json",
                     exclude={
-                        "program_keys", "idempotency_key", "quidity_application", "quidity_consent", "use_of_funds",
+                        "program_keys", "idempotency_key", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds",
                     },
                 ),
                 sort_keys=True,

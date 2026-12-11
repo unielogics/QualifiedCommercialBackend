@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from functools import lru_cache
 from typing import Literal
 
@@ -9,10 +10,34 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _preserve_flex_key_blank(source):
+    """This credential's explicit blank disables fallback; other blanks stay ignored."""
+    unfiltered = copy(source)
+    unfiltered.env_ignore_empty = False
+    values = unfiltered._load_env_vars()
+    name = source.env_prefix + "quidity_flex_api_key"
+    if not source.case_sensitive:
+        name = name.lower()
+    if values.get(name) == "":
+        source.env_vars = {**source.env_vars, name: ""}
+    return source
+
+
 class Settings(BaseSettings):
     # env_ignore_empty: skip shell vars set to empty string so .env wins.
     # Without this, an exported but-blank provider key shadows .env.
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
+
+    @classmethod
+    def settings_customise_sources(
+        cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+    ):
+        return (
+            init_settings,
+            _preserve_flex_key_blank(env_settings),
+            _preserve_flex_key_blank(dotenv_settings),
+            file_secret_settings,
+        )
 
     # Database
     database_url: str = Field(default="postgresql+asyncpg://qc:qc@localhost:5432/qc")
@@ -157,6 +182,8 @@ class Settings(BaseSettings):
     # Quidity credentials are deployment-managed and never sent to a frontend.
     # Sandbox is the default. Sensitive snapshots use the existing private
     # file-key/SSE-KMS storage (s3_bucket + buckets_kms_key_id), never a dev key.
+    quidity_flex_api_key: str | None = None
+    # Deprecated Flex compatibility only; never a fallback for another product.
     quidity_partner_api_key: str = ""
     quidity_partner_base_url: str = "https://portal.quidity.fund/api/partner/sandbox/v1"
     quidity_public_enabled: bool = False
