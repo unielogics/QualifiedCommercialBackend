@@ -8059,6 +8059,7 @@ async def _start_upload(
     source_kind: str = "client_room",
     actor: User | None = None,
     source_detail: str = "",
+    bind_size: bool = False,
 ) -> BucketFileUploadInitResponse:
     """Start an upload into an intake's bucket.
 
@@ -8070,6 +8071,7 @@ async def _start_upload(
     actor is the authenticated user rather than a display string the browser
     supplied.
     """
+    size_constraint = {"size_bytes": payload.size_bytes} if bind_size else {}
     req = None
     if payload.requested_document_id:
         req = await db.get(BucketRequestedDocument, payload.requested_document_id)
@@ -8103,7 +8105,7 @@ async def _start_upload(
         existing_conditions.append(BucketFile.requested_document_id.is_(None))
     existing = (await db.execute(select(BucketFile).where(*existing_conditions).order_by(BucketFile.created_at.desc()))).scalars().first()
     if existing:
-        upload_url, headers = _upload_url(existing.s3_key, payload.content_type)
+        upload_url, headers = _upload_url(existing.s3_key, payload.content_type, **size_constraint)
         return BucketFileUploadInitResponse(file_id=existing.id, upload_url=upload_url, s3_key=existing.s3_key, required_headers=headers)
     if req is not None and not req.allow_multiple_files and not payload.replaces_file_id:
         existing_for_doc = (
@@ -8146,7 +8148,7 @@ async def _start_upload(
     if retried is not None:
         if retried.status == "uploaded":
             return BucketFileUploadInitResponse(file_id=retried.id, upload_url="", s3_key=retried.s3_key, required_headers={}, already_uploaded=True)
-        upload_url, headers = _upload_url(retried.s3_key, retried.content_type)
+        upload_url, headers = _upload_url(retried.s3_key, retried.content_type, **size_constraint)
         return BucketFileUploadInitResponse(file_id=retried.id, upload_url=upload_url, s3_key=retried.s3_key, required_headers=headers)
     db.add(file)
     await _log(
@@ -8163,7 +8165,7 @@ async def _start_upload(
         detail=f"{payload.file_name} · {provenance.DOCUMENT_SOURCES.get(source_kind, source_kind)}",
     )
     await db.commit()
-    upload_url, headers = _upload_url(s3_key, payload.content_type)
+    upload_url, headers = _upload_url(s3_key, payload.content_type, **size_constraint)
     return BucketFileUploadInitResponse(file_id=file.id, upload_url=upload_url, s3_key=s3_key, required_headers=headers)
 
 

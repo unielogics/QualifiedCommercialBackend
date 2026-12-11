@@ -40,6 +40,7 @@ from app.models.funding_program import (
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
+from app.routers import ultraflex_documents
 from app.routers.quidity_reviews import naics_codes
 from app.schemas.quidity_review import ReviewRequest
 from app.schemas.quidity_submission import Purpose, QuidityCapture, SafeValidationRoute
@@ -62,6 +63,8 @@ LoanProgram = Literal[
     "small_business_jumbo_term",
 ]
 QUIDITY_PROGRAM = ULTRAFLEX_PROGRAM_KEY
+ULTRAFLEX_PUBLIC_MIN_AMOUNT = Decimal("50000")
+ULTRAFLEX_PUBLIC_MAX_AMOUNT = Decimal("250000")
 
 
 class LoanReviewRequest(ReviewRequest):
@@ -132,6 +135,7 @@ class LoanReviewReceipt(BaseModel):
     screen: Literal["review"] = "review"
     reasons: list[str]
     quidity_submission: dict | None = None
+    document_upload_token: str | None = None
 
 
 router = APIRouter(
@@ -139,6 +143,7 @@ router = APIRouter(
     tags=["small-business-loans"],
     route_class=SafeValidationRoute,
 )
+router.include_router(ultraflex_documents.router)
 admin = APIRouter(prefix="/admin/small-business-loans", tags=["small-business-loans"])
 _STARTS: dict[str, float] = {}
 
@@ -156,6 +161,7 @@ def _receipt(intake: PublicUnderwritingIntake, fingerprint: str) -> LoanReviewRe
 
 async def _receipt_with_submission(db, intake, fingerprint):
     result = _receipt(intake, fingerprint)
+    result.document_upload_token = await ultraflex_documents.receipt_token(db, intake)
     if (intake.intake_state or {}).get("quidity_submission_id"):
         profile_id = await db.scalar(
             select(ApplicationProfile.id).where(ApplicationProfile.intake_id == intake.id)
@@ -260,6 +266,8 @@ def _industry(payload: LoanReviewRequest) -> tuple[str | None, str | None]:
         raise HTTPException(422, "Choose a valid six-digit 2022 NAICS code.")
     if payload.industry_id == "other":
         if not any((payload.sic_code, payload.naics_code, payload.industry_description)):
+            if payload.quidity_application is not None:
+                return None, None
             raise HTTPException(
                 422, "Describe the main business activity or enter an industry code."
             )
@@ -414,6 +422,14 @@ async def receive(
     if previous is not None:
         return await _receipt_with_submission(db, previous, fingerprint)
 
+    if payload.quidity_application is not None and not (
+        ULTRAFLEX_PUBLIC_MIN_AMOUNT <= payload.requested_amount <= ULTRAFLEX_PUBLIC_MAX_AMOUNT
+    ):
+        raise HTTPException(
+            422,
+            f"Request ${ULTRAFLEX_PUBLIC_MIN_AMOUNT:,.0f} to ${ULTRAFLEX_PUBLIC_MAX_AMOUNT:,.0f} "
+            f"for the {ULTRAFLEX_PROGRAM_NAME}.",
+        )
     sic, industry = _industry(payload)
     snapshots = await _published_offers(db, keys, payload.requested_amount)
     snapshot = snapshots[0]
@@ -518,6 +534,8 @@ async def receive(
             },
         )
         db.add(intake)
+        if payload.quidity_application is not None:
+            ultraflex_documents.provision(db, intake)
         await db.flush()
         profile = await application_profiles.provision_profile_for_intake(db, intake)
         profile.funding_category = payload.program_key

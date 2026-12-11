@@ -1,5 +1,6 @@
 import asyncio
 import json
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -360,7 +361,9 @@ def public_form(program="small_business_fast_working_capital"):
         "idempotency_key": str(uuid4()),
     }
     if program == "small_business_fast_working_capital":
-        data.update(quidity_application=application(), quidity_consent=True)
+        capture = application()
+        capture["loan"]["amount_requested"] = 50000
+        data.update(requested_amount=50000, quidity_application=capture, quidity_consent=True)
     return data
 
 
@@ -375,6 +378,41 @@ def public_app(db, monkeypatch, enabled=True):
     app.include_router(loans.router)
     app.dependency_overrides[loans.get_db] = lambda: db
     return app
+
+
+@pytest.mark.asyncio
+async def test_public_capture_uses_advertised_range_and_does_not_require_industry(db, monkeypatch):
+    from app.tests.test_small_business_catalog_seed import migrate
+
+    await db.run_sync(migrate)
+    await db.commit()
+    app = public_app(db, monkeypatch)
+    send = AsyncMock(return_value=accepted())
+    monkeypatch.setattr(client, "create_application", send)
+    url = "/public/small-business-loans/reviews"
+    data = public_form()
+    del data["industry_description"], data["naics_code"]
+    other_program = public_form("small_business_ez_term")
+    del other_program["industry_description"], other_program["naics_code"]
+
+    async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as browser:
+        for amount in (49999, 250001):
+            data["requested_amount"] = data["quidity_application"]["loan"]["amount_requested"] = amount
+            assert (await browser.post(url, json=data)).status_code == 422
+        assert (await browser.post(url, json=other_program)).status_code == 422
+        send.assert_not_awaited()
+        assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 0
+
+    for client_net, amount in enumerate((50000, 250000), start=1):
+        data["idempotency_key"] = str(uuid4())
+        data["email"] = f"applicant-{amount}@example.com"
+        data["requested_amount"] = data["quidity_application"]["loan"]["amount_requested"] = amount
+        transport = ASGITransport(app, client=(f"192.0.2.{client_net}", 50000))
+        async with AsyncClient(transport=transport, base_url="http://test") as browser:
+            result = await browser.post(url, json=data)
+            assert result.status_code == 201, result.text
+
+    assert send.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -407,8 +445,11 @@ async def test_public_submission_commits_file_and_ciphertext_before_provider_and
     send = AsyncMock(side_effect=provider)
     monkeypatch.setattr(client, "create_application", send)
     data = public_form()
+    data["requested_amount"] = data["quidity_application"]["loan"]["amount_requested"] = 25000
     async with AsyncClient(transport=ASGITransport(app), base_url="http://test") as browser:
-        response = await browser.post("/public/small-business-loans/reviews", json=data)
+        with monkeypatch.context() as previous_terms:
+            previous_terms.setattr(loans, "ULTRAFLEX_PUBLIC_MIN_AMOUNT", 25000)
+            response = await browser.post("/public/small-business-loans/reviews", json=data)
         assert response.status_code == 201, response.text
         receipt = response.json()
         assert receipt["quidity_submission"]["status"] == "submitted"
@@ -417,8 +458,7 @@ async def test_public_submission_commits_file_and_ciphertext_before_provider_and
         replay = await browser.post("/public/small-business-loans/reviews", json=data)
         assert replay.status_code == 201 and replay.json() == receipt
         assert send.await_count == 1
-        changed = public_form()
-        changed["idempotency_key"] = data["idempotency_key"]
+        changed = deepcopy(data)
         changed["quidity_application"]["owners"][0]["ssn"] = "987654321"
         conflict = await browser.post("/public/small-business-loans/reviews", json=changed)
         assert conflict.status_code == 409 and send.await_count == 1

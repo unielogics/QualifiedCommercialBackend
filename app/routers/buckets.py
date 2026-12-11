@@ -590,7 +590,9 @@ def _sanitize_upload_content_type(content_type: str | None) -> str:
     return ct
 
 
-def _upload_url(s3_key: str, content_type: str) -> tuple[str, dict[str, str]]:
+def _upload_url(
+    s3_key: str, content_type: str, *, size_bytes: int | None = None
+) -> tuple[str, dict[str, str]]:
     bucket, _, kms_key_id = _bucket_storage_config()
     content_type = _sanitize_upload_content_type(content_type)
     headers = {
@@ -598,17 +600,17 @@ def _upload_url(s3_key: str, content_type: str) -> tuple[str, dict[str, str]]:
         "x-amz-server-side-encryption": "aws:kms",
         "x-amz-server-side-encryption-aws-kms-key-id": kms_key_id,
     }
-    url = _s3_client().generate_presigned_url(
-        "put_object",
-        Params={
-            "Bucket": bucket,
-            "Key": s3_key,
-            "ContentType": content_type,
-            "ServerSideEncryption": "aws:kms",
-            "SSEKMSKeyId": kms_key_id,
-        },
-        ExpiresIn=900,
-    )
+    params = {
+        "Bucket": bucket,
+        "Key": s3_key,
+        "ContentType": content_type,
+        "ServerSideEncryption": "aws:kms",
+        "SSEKMSKeyId": kms_key_id,
+    }
+    if size_bytes is not None:
+        # Browsers supply Content-Length automatically for the File body.
+        params["ContentLength"] = size_bytes
+    url = _s3_client().generate_presigned_url("put_object", Params=params, ExpiresIn=900)
     return url, headers
 
 
