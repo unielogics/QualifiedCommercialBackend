@@ -62,7 +62,10 @@ class PrefillResult(BaseModel):
 def configured_key(settings: Settings) -> str | None:
     if not (settings.quidity_public_enabled and settings.middesk_prefill_enabled):
         return None
-    key = settings.middesk_prefill_api_key.get_secret_value()
+    credential = settings.middesk_production_key
+    if credential is None:
+        credential = settings.middesk_prefill_api_key
+    key = credential.get_secret_value().strip()
     return key if re.fullmatch(r"mk_live_[A-Za-z0-9_-]{8,}", key) else None
 
 

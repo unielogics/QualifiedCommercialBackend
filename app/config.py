@@ -10,16 +10,17 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-def _preserve_flex_key_blank(source):
-    """This credential's explicit blank disables fallback; other blanks stay ignored."""
+def _preserve_provider_key_blanks(source):
+    """Explicit blanks for current provider keys disable legacy credential fallback."""
     unfiltered = copy(source)
     unfiltered.env_ignore_empty = False
     values = unfiltered._load_env_vars()
-    name = source.env_prefix + "quidity_flex_api_key"
-    if not source.case_sensitive:
-        name = name.lower()
-    if values.get(name) == "":
-        source.env_vars = {**source.env_vars, name: ""}
+    for field in ("quidity_flex_api_key", "middesk_production_key"):
+        name = source.env_prefix + field
+        if not source.case_sensitive:
+            name = name.lower()
+        if values.get(name) == "":
+            source.env_vars = {**source.env_vars, name: ""}
     return source
 
 
@@ -34,8 +35,8 @@ class Settings(BaseSettings):
     ):
         return (
             init_settings,
-            _preserve_flex_key_blank(env_settings),
-            _preserve_flex_key_blank(dotenv_settings),
+            _preserve_provider_key_blanks(env_settings),
+            _preserve_provider_key_blanks(dotenv_settings),
             file_secret_settings,
         )
 
@@ -49,7 +50,10 @@ class Settings(BaseSettings):
     middesk_sandbox_api_key: SecretStr = SecretStr("")
     middesk_sandbox_webhook_secret: SecretStr = SecretStr("")
 
-    # Public Fast Working Capital Loan business prefill with its own live credential.
+    # Production Middesk APIs use this credential. None permits legacy Prefill configuration.
+    middesk_production_key: SecretStr | None = None
+
+    # Public UltraFlex business prefill.
     middesk_prefill_enabled: bool = False
     middesk_prefill_api_key: SecretStr = SecretStr("")
     middesk_prefill_daily_limit: int = Field(default=250, ge=1, le=10_000)
