@@ -40,12 +40,18 @@ class PrefillAvailability(BaseModel):
     enabled: bool
 
 
+class IndustrySuggestion(BaseModel):
+    description: str
+    naics: str | None = None
+
+
 class BusinessSuggestions(BaseModel):
     legal_name: str
     dba_name: str | None = None
     entity_type: EntityType | None = None
     address: Address | None = None
     formation_date: date | None = None
+    industry: IndustrySuggestion | None = None
 
 
 class PrefillResult(BaseModel):
@@ -134,6 +140,35 @@ def _formation_date(value: object) -> date | None:
     return formed if 1800 <= formed.year and formed <= date.today() else None
 
 
+def _industry(classifications: object) -> IndustrySuggestion | None:
+    if not isinstance(classifications, list):
+        return None
+
+    descriptions: dict[str, str] = {}
+    codes: set[str] = set()
+    for item in classifications:
+        if not isinstance(item, dict) or _token(item.get("classification_system")) != "naics":
+            continue
+        description = _text(item.get("name"), 180, min_length=2)
+        if description is None:
+            continue
+        descriptions.setdefault(description.casefold(), description)
+        raw_codes = item.get("naics_codes")
+        if isinstance(raw_codes, list):
+            codes.update(
+                code for raw_code in raw_codes
+                if (code := _text(raw_code, 6, min_length=6)) is not None
+                and re.fullmatch(r"[0-9]{6}", code)
+            )
+
+    if len(descriptions) != 1:
+        return None
+    return IndustrySuggestion(
+        description=next(iter(descriptions.values())),
+        naics=next(iter(codes)) if len(codes) == 1 else None,
+    )
+
+
 def _conflicting_tin(payload: dict, ein: str) -> bool:
     tin = payload.get("tin")
     if not isinstance(tin, dict):
@@ -168,6 +203,7 @@ def _project(payload: dict, ein: str) -> BusinessSuggestions | None:
         entity_type=ENTITY_TYPES.get(_token(formation.get("entity_type"))),
         address=_business_address(payload.get("addresses")),
         formation_date=_formation_date(formation.get("formation_date")),
+        industry=_industry(payload.get("industry_classifications")),
     )
 
 
