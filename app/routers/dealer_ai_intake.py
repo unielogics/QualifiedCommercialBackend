@@ -8059,6 +8059,8 @@ async def _start_upload(
     source_kind: str = "client_room",
     actor: User | None = None,
     source_detail: str = "",
+    bind_size: bool = False,
+    upload_link: BucketUploadLink | None = None,
 ) -> BucketFileUploadInitResponse:
     """Start an upload into an intake's bucket.
 
@@ -8070,6 +8072,10 @@ async def _start_upload(
     actor is the authenticated user rather than a display string the browser
     supplied.
     """
+    size_constraint = {"size_bytes": payload.size_bytes} if bind_size else {}
+    if upload_link is not None and upload_link.bucket_id != intake.bucket_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Upload link not found")
+    upload_link_id = upload_link.id if upload_link is not None else intake.bucket_upload_link_id
     req = None
     if payload.requested_document_id:
         req = await db.get(BucketRequestedDocument, payload.requested_document_id)
@@ -8089,7 +8095,7 @@ async def _start_upload(
             raise _stale_requested_document_error(str(exc)) from exc
     existing_conditions = [
         BucketFile.bucket_id == intake.bucket_id,
-        BucketFile.upload_link_id == intake.bucket_upload_link_id,
+        BucketFile.upload_link_id == upload_link_id,
         BucketFile.file_name == payload.file_name,
         BucketFile.size_bytes == payload.size_bytes,
         BucketFile.status == "uploading",
@@ -8103,7 +8109,7 @@ async def _start_upload(
         existing_conditions.append(BucketFile.requested_document_id.is_(None))
     existing = (await db.execute(select(BucketFile).where(*existing_conditions).order_by(BucketFile.created_at.desc()))).scalars().first()
     if existing:
-        upload_url, headers = _upload_url(existing.s3_key, payload.content_type)
+        upload_url, headers = _upload_url(existing.s3_key, payload.content_type, **size_constraint)
         return BucketFileUploadInitResponse(file_id=existing.id, upload_url=upload_url, s3_key=existing.s3_key, required_headers=headers)
     if req is not None and not req.allow_multiple_files and not payload.replaces_file_id:
         existing_for_doc = (
@@ -8126,7 +8132,7 @@ async def _start_upload(
         id=file_id,
         bucket_id=intake.bucket_id,
         requested_document_id=payload.requested_document_id,
-        upload_link_id=intake.bucket_upload_link_id,
+        upload_link_id=upload_link_id,
         file_name=payload.file_name,
         s3_key=s3_key,
         content_type=_sanitize_upload_content_type(payload.content_type),
@@ -8146,7 +8152,7 @@ async def _start_upload(
     if retried is not None:
         if retried.status == "uploaded":
             return BucketFileUploadInitResponse(file_id=retried.id, upload_url="", s3_key=retried.s3_key, required_headers={}, already_uploaded=True)
-        upload_url, headers = _upload_url(retried.s3_key, retried.content_type)
+        upload_url, headers = _upload_url(retried.s3_key, retried.content_type, **size_constraint)
         return BucketFileUploadInitResponse(file_id=retried.id, upload_url=upload_url, s3_key=retried.s3_key, required_headers=headers)
     db.add(file)
     await _log(
@@ -8163,7 +8169,7 @@ async def _start_upload(
         detail=f"{payload.file_name} · {provenance.DOCUMENT_SOURCES.get(source_kind, source_kind)}",
     )
     await db.commit()
-    upload_url, headers = _upload_url(s3_key, payload.content_type)
+    upload_url, headers = _upload_url(s3_key, payload.content_type, **size_constraint)
     return BucketFileUploadInitResponse(file_id=file.id, upload_url=upload_url, s3_key=s3_key, required_headers=headers)
 
 
@@ -8509,9 +8515,13 @@ async def _complete_upload(
     *,
     actor_name: str,
     actor_email: str,
+    upload_link: BucketUploadLink | None = None,
 ) -> BucketFile:
+    if upload_link is not None and upload_link.bucket_id != intake.bucket_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Upload link not found")
+    upload_link_id = upload_link.id if upload_link is not None else intake.bucket_upload_link_id
     file = await db.get(BucketFile, payload.file_id)
-    if file is None or file.bucket_id != intake.bucket_id or file.upload_link_id != intake.bucket_upload_link_id or file.deleted_at is not None:
+    if file is None or file.bucket_id != intake.bucket_id or file.upload_link_id != upload_link_id or file.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
     if file.status != "uploaded":
         req = None
@@ -8545,8 +8555,9 @@ async def _complete_upload(
         await mark_received(db, file)
         if req is not None:
             req.status = "uploaded"
-        if intake.bucket_upload_link is not None:
-            intake.bucket_upload_link.completed_at = _now()
+        completed_link = upload_link if upload_link is not None else intake.bucket_upload_link
+        if completed_link is not None:
+            completed_link.completed_at = _now()
     if payload.note:
         db.add(
             BucketNote(
