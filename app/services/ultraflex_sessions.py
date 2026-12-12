@@ -1,0 +1,509 @@
+"""One staged UltraFlex draft and one authenticated client room."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import re
+import secrets
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from fastapi import HTTPException, Request
+from sqlalchemy import and_, func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.dealer_os.services import client_room
+from app.models.activity import Activity
+from app.models.bucket import Bucket, BucketUploadLink
+from app.models.client import Client
+from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.models.ultraflex_draft import UltraFlexDraft
+from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
+from app.schemas.ultraflex_draft import SaveDraft, StartDraft
+from app.services import application_profiles, business_profile
+from app.services import ultraflex_verification as verification
+from app.services.ultraflex_tax_id import read_tax_id, save_tax_id
+
+PREFIX = "/public/small-business-loans/draft"
+COOKIE = "__Secure-qc-ultraflex"
+SESSION_TTL = timedelta(hours=12)
+INITIAL_TTL = timedelta(hours=1)
+DRAFT_TTL = timedelta(days=14)
+CASE_STATE_KEY = "ultraflex_application"
+PROGRESS_KEY = "ultraflex_draft_progress"
+
+
+def require_enabled():
+    if not get_settings().ultraflex_staged_enabled:
+        raise HTTPException(404, "The staged application is unavailable.")
+
+
+def require_origin(request):
+    origin = request.headers.get("origin")
+    if origin is None:
+        return
+    public_url = urlsplit(get_settings().resource_marketing_url)
+    allowed = {f"{public_url.scheme}://{public_url.netloc}"}
+    if public_url.hostname == "qualifiedcommercial.com":
+        allowed.add("https://www.qualifiedcommercial.com")
+    if origin not in allowed:
+        raise HTTPException(403, "Open the application on the Qualified Commercial website.")
+
+
+def session_error():
+    return HTTPException(401, {"code": "ultraflex_session_required", "message": "Start or resume your application."})
+
+
+def _session_hash(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _expired(timestamp, now):
+    return timestamp.replace(tzinfo=timestamp.tzinfo or UTC) <= now
+
+
+def _rotate_session(draft, response, *, protected):
+    token = secrets.token_hex(32)
+    ttl = SESSION_TTL if protected else INITIAL_TTL
+    draft.session_hash = _session_hash(token)
+    draft.session_expires_at = datetime.now(UTC) + ttl
+    response.set_cookie(COOKIE, token, max_age=int(ttl.total_seconds()), secure=True, httponly=True,
+                        samesite="lax", path=f"/api/v1{PREFIX}")
+
+
+def _pin_configured(draft):
+    return bool(draft.intake_id and draft.profile_id and draft.bucket_id and draft.room_link_id)
+
+
+async def application_room(db: AsyncSession, draft: UltraFlexDraft, *, lock=False):
+    stmt = (
+        select(BucketUploadLink)
+        .join(Bucket, Bucket.id == BucketUploadLink.bucket_id)
+        .join(PublicUnderwritingIntake, PublicUnderwritingIntake.bucket_id == Bucket.id)
+        .where(
+            BucketUploadLink.id == draft.room_link_id,
+            Bucket.id == draft.bucket_id,
+            Bucket.archived_at.is_(None),
+            PublicUnderwritingIntake.id == draft.intake_id,
+            PublicUnderwritingIntake.bucket_upload_link_id == BucketUploadLink.id,
+            PublicUnderwritingIntake.archived_at.is_(None),
+        )
+    )
+    link = await db.scalar(stmt.with_for_update(of=BucketUploadLink) if lock else stmt)
+    client_room.require_passcode_setup(link)
+    return link
+
+
+async def authorize(db: AsyncSession, request: Request, *, lock=False) -> UltraFlexDraft:
+    require_enabled()
+    require_origin(request)
+    token = request.cookies.get(COOKIE, "")
+    if not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise session_error()
+    stmt = select(UltraFlexDraft).where(UltraFlexDraft.session_hash == _session_hash(token))
+    draft = await db.scalar(stmt.with_for_update() if lock else stmt)
+    now = datetime.now(UTC)
+    if not draft or _expired(draft.session_expires_at, now) or (not draft.intake_id and _expired(draft.expires_at, now)):
+        raise session_error()
+    if draft.room_link_id or draft.pin_configured_at:
+        await application_room(db, draft)
+    else:
+        await _active_intake(db, draft)
+    return draft
+
+
+def require_banking_access(draft):
+    if not (draft.email_verified_at and draft.sms_verified_at):
+        raise HTTPException(403, {"code": "ultraflex_contact_verification_required",
+                                  "message": "Verify both your email and mobile number to continue."})
+    if not _pin_configured(draft):
+        raise HTTPException(409, {"code": "ultraflex_pin_required",
+                                  "message": "Choose your six-digit PIN to continue."})
+
+
+def public_state(draft):
+    pin_ready = _pin_configured(draft)
+    contacts_ready = bool(draft.email_verified_at and draft.sms_verified_at)
+    if draft.submitted_at:
+        stage = "submitted"
+    elif pin_ready and (draft.bank_qualified_at or draft.owners):
+        stage = "application"
+    elif pin_ready:
+        stage = "banking"
+    elif contacts_ready:
+        stage = "pin"
+    else:
+        stage = "verification"
+    business = dict(draft.business or {})
+    business_confirmed = business.pop("confirmed", False)
+    return {
+        "revision": draft.revision, "stage": stage, "locale": draft.locale,
+        "contact": {"email": draft.email, "phone": draft.phone, "full_name": draft.full_name},
+        "verification": {"email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at)},
+        "pin_configured": pin_ready, "banking_ready": contacts_ready and pin_ready,
+        "business": business, "business_confirmed": business_confirmed,
+        "loan": draft.loan or {}, "owners": draft.owners or [],
+    }
+
+
+async def protected_state(db, draft):
+    state = public_state(draft)
+    if not state["banking_ready"] or draft.pin_configured_at is None:
+        return state
+    try:
+        tax_id = await read_tax_id(db, draft)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        state["tax_id_unavailable"] = True
+    else:
+        if tax_id is not None:
+            state["tax_id"] = tax_id
+    return state
+
+
+async def _active_intake(db, draft, *, lock=False):
+    stmt = (
+        select(PublicUnderwritingIntake)
+        .join(Bucket, Bucket.id == PublicUnderwritingIntake.bucket_id)
+        .where(PublicUnderwritingIntake.id == draft.intake_id, Bucket.id == draft.bucket_id,
+               PublicUnderwritingIntake.archived_at.is_(None), Bucket.archived_at.is_(None))
+    )
+    intake = await db.scalar(stmt.with_for_update(of=PublicUnderwritingIntake) if lock else stmt)
+    if intake is None:
+        raise HTTPException(404, "This application is unavailable.")
+    return intake
+
+
+async def sync_progress(db, draft, *, intake=None):
+    """Save the minimal progress projection visible to staff on the canonical intake."""
+    intake = intake or await _active_intake(db, draft, lock=True)
+    now = datetime.now(UTC)
+    draft.expires_at = now + DRAFT_TTL
+    state = public_state(draft)
+    stored = intake.intake_state or {}
+    stage = state["stage"]
+    if not draft.submitted_at and (stored.get(CASE_STATE_KEY) or {}).get("enhanced_program"):
+        stage = "enhanced"
+    elif stage == "verification" and not state["business_confirmed"]:
+        stage = "started"
+    intake.intake_state = {**stored, PROGRESS_KEY: {
+        "stage": stage, "last_saved_at": now.isoformat(), "abandonment_after": draft.expires_at.isoformat(),
+        **state["verification"], "pin_configured": state["pin_configured"],
+        "annual_revenue": state["loan"].get("annual_revenue"),
+        "use_of_funds": state["loan"].get("use_of_funds") or [],
+    }}
+
+
+async def _claim_contact_pair(db, email, phone, *, exclude=None):
+    if db.get_bind().dialect.name == "postgresql":
+        digest = verification.digest("protected-contact", email, phone)
+        key = int.from_bytes(bytes.fromhex(digest[:16]), "big", signed=True)
+        await db.execute(select(func.pg_advisory_xact_lock(key)))
+    query = (
+        select(UltraFlexDraft.id)
+        .join(PublicUnderwritingIntake, PublicUnderwritingIntake.id == UltraFlexDraft.intake_id)
+        .join(Bucket, Bucket.id == UltraFlexDraft.bucket_id)
+        .where(UltraFlexDraft.email == email, UltraFlexDraft.phone == phone,
+               UltraFlexDraft.submitted_at.is_(None), PublicUnderwritingIntake.archived_at.is_(None),
+               Bucket.archived_at.is_(None))
+    )
+    if exclude is not None:
+        query = query.where(UltraFlexDraft.id != exclude)
+    if await db.scalar(query.limit(1)):
+        raise HTTPException(409, {"code": "ultraflex_resume_required", "message": "Resume your saved application to continue."})
+
+
+async def start(db, request, response, payload: StartDraft):
+    require_enabled()
+    require_origin(request)
+    if request.cookies.get(COOKIE):
+        try:
+            current = await authorize(db, request, lock=True)
+        except HTTPException as exc:
+            if exc.status_code != 401:
+                raise
+        else:
+            if (current.email, current.phone) != (payload.contact.email, payload.contact.phone):
+                raise HTTPException(409, "An application is already open in this browser.")
+            return current
+
+    await verification.reserve_rate(db, request, "draft_started")
+    await _claim_contact_pair(db, payload.contact.email, payload.contact.phone)
+    draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
+                          full_name=payload.contact.full_name, locale=payload.locale,
+                          expires_at=datetime.now(UTC) + DRAFT_TTL)
+    _rotate_session(draft, response, protected=False)
+    db.add(draft)
+    await db.flush()
+    await _provision_case(db, draft)
+    return draft
+
+
+async def _save_contact(db, draft, contact):
+    changes = {"email": draft.email != contact.email, "sms": draft.phone != contact.phone}
+    if ((changes["email"] and draft.email_verified_at) or (changes["sms"] and draft.sms_verified_at)):
+        raise HTTPException(409, "Verified contact details are locked to this application.")
+    if any(changes.values()):
+        await _claim_contact_pair(db, contact.email, contact.phone, exclude=draft.id)
+    for channel, changed in changes.items():
+        if changed:
+            verification.consume(draft, channel)
+    draft.email, draft.phone = contact.email, contact.phone
+    if contact.full_name:
+        draft.full_name = contact.full_name
+
+
+def _owners(draft, incoming):
+    existing = {owner["id"] for owner in draft.owners}
+    owners = []
+    for owner in incoming:
+        identity = str(owner.id) if owner.id is not None else str(uuid4())
+        if owner.id is not None and identity not in existing:
+            raise HTTPException(422, "That owner does not belong to this application.")
+        owners.append({**owner.model_dump(mode="json", exclude_none=True), "id": identity})
+    return owners
+
+
+def _sync_business(intake, bucket, business):
+    name = business.get("legal_name") or "UltraFlex application"
+    intake.business_name = bucket.name = name
+    address = business.get("address") or {}
+    description = " ".join((business.get("industry_description") or "").split())
+    declared = business_profile.state_entry(SimpleNamespace(
+        business_street=", ".join(address[key] for key in ("line1", "line2") if address.get(key)),
+        business_city=address.get("city"), business_state=address.get("state"), business_zip=address.get("zip"),
+        business_phone=business.get("phone"), business_website=business.get("website"),
+        business_description=description if len(description) >= business_profile.MIN_DESCRIPTION else None,
+    ))
+    state = dict(intake.intake_state or {})
+    state.pop("business_profile", None)
+    intake.intake_state = {**state, **declared}
+
+
+async def save(db, draft, payload: SaveDraft):
+    if draft.submitted_at:
+        raise HTTPException(409, "This application has been submitted.")
+    if draft.revision != payload.revision:
+        raise HTTPException(409, {"code": "ultraflex_revision_conflict", "revision": draft.revision,
+                                  "message": "Reload your saved application before continuing."})
+    intake = await _active_intake(db, draft, lock=True)
+    if ((intake.intake_state or {}).get(CASE_STATE_KEY) or {}).get("enhanced_program"):
+        raise HTTPException(409, "Continue your application in its secure file room.")
+    if payload.contact is not None:
+        await _save_contact(db, draft, payload.contact)
+        intake.email, intake.phone, intake.full_name = draft.email, draft.phone, draft.full_name
+        client = await db.get(Client, intake.client_id, with_for_update=True)
+        if client is not None:
+            client.email, client.phone, client.name = draft.email, draft.phone, draft.full_name
+    identity_changed = "tax_id" in payload.model_fields_set
+    if identity_changed:
+        await save_tax_id(draft, payload.tax_id)
+    if payload.business is not None:
+        business = payload.business.model_dump(mode="json", exclude_none=True)
+        previous_business = dict(draft.business or {})
+        was_confirmed = previous_business.pop("confirmed", False)
+        identity_changed = identity_changed or any(previous_business.get(key) != business.get(key)
+                                                   for key in ("legal_name", "entity_type"))
+        if payload.business_confirmed or (was_confirmed and (_pin_configured(draft) or business == previous_business)):
+            business["confirmed"] = True
+        bucket = await db.get(Bucket, draft.bucket_id, with_for_update=True)
+        if bucket is None or bucket.archived_at:
+            raise HTTPException(409, "This application is unavailable.")
+        _sync_business(intake, bucket, business)
+        draft.business = business
+    if identity_changed:
+        draft.bank_qualified_at = None
+        state = intake.intake_state or {}
+        if isinstance(state.get(CASE_STATE_KEY), dict):
+            intake.intake_state = {**state, CASE_STATE_KEY: {key: value for key, value in state[CASE_STATE_KEY].items()
+                                                              if key not in {"bank_outcome", "evidence", "operating_account_key"}}}
+    if payload.loan is not None:
+        draft.loan = payload.loan.model_dump(mode="json", exclude_none=True)
+        intake.requested_loan_amount = payload.loan.amount_requested
+    if payload.owners is not None:
+        require_banking_access(draft)
+        draft.owners = _owners(draft, payload.owners)
+    draft.revision += 1
+    await sync_progress(db, draft, intake=intake)
+    return draft
+
+
+async def _provision_case(db, draft):
+    name = draft.full_name
+    business = draft.business.get("legal_name") or "UltraFlex application"
+    client = Client(name=name, email=draft.email, phone=draft.phone, referral_source="small_business_loans")
+    bucket = Bucket(name=business, client_name=name, bucket_type="main_street_intake", status="collecting_documents",
+                    purpose=ULTRAFLEX_PROGRAM_NAME, ai_context={"requested_program_key": ULTRAFLEX_PROGRAM_KEY})
+    db.add_all([client, bucket])
+    await db.flush()
+    intake = PublicUnderwritingIntake(
+        id=draft.id, client_id=client.id, bucket_id=bucket.id,
+        token_hash=secrets.token_hex(32), variant="main_street_v1", status="collecting", outcome_status="screening",
+        source_kind="public_form", source_detail="UltraFlex staged application", referral_source="small_business_loans",
+        full_name=name, email=draft.email, phone=draft.phone, business_name=business, preferred_language=draft.locale,
+        loan_purpose=ULTRAFLEX_PROGRAM_NAME,
+        intake_state={"experience_mode": "ultraflex_staged", "source": "small_business_loans",
+                      "funding_intent": "working_capital", "requested_program_key": ULTRAFLEX_PROGRAM_KEY,
+                      "messages": []},
+    )
+    _sync_business(intake, bucket, draft.business)
+    db.add(intake)
+    await db.flush()
+    profile = await application_profiles.provision_profile_for_intake(db, intake, seed_primary_owner=False)
+    profile.funding_category = ULTRAFLEX_PROGRAM_KEY
+    profile.program_selection_mode = "manual"
+    draft.intake_id, draft.profile_id, draft.bucket_id = intake.id, profile.id, bucket.id
+    await sync_progress(db, draft, intake=intake)
+    db.add(Activity(client_id=client.id, actor_label="ultraflex_public", kind="ultraflex.draft_created",
+                    summary="Started an unverified UltraFlex application", payload={"intake_id": str(intake.id)}))
+
+
+async def setup_pin(db, draft, response, pin):
+    if not (draft.email_verified_at and draft.sms_verified_at):
+        raise HTTPException(403, "Verify both your email and mobile number before choosing a PIN.")
+    if _pin_configured(draft):
+        return draft
+    problem = client_room.passcode_problem(pin)
+    if problem:
+        raise HTTPException(422, problem)
+    intake = await _active_intake(db, draft, lock=True)
+    link = await db.get(BucketUploadLink, intake.bucket_upload_link_id, with_for_update=True) if intake.bucket_upload_link_id else None
+    if link is not None and (link.bucket_id != draft.bucket_id or not client_room.link_is_usable(link)):
+        raise HTTPException(409, "The file's room access needs to be restored by your team.")
+    if link is None:
+        link = BucketUploadLink(bucket_id=draft.bucket_id, token=secrets.token_urlsafe(32), recipient_name=draft.full_name,
+                                recipient_email=draft.email, status="active", allow_notes=False,
+                                can_use_ai_chat=False, can_view_ai_tasks=False)
+        db.add(link)
+    await client_room.set_passcode(db, link, pin)
+    intake.bucket_upload_link_id = draft.room_link_id = link.id
+    draft.pin_configured_at = datetime.now(UTC)
+    draft.revision += 1
+    _rotate_session(draft, response, protected=True)
+    await sync_progress(db, draft, intake=intake)
+    db.add(Activity(client_id=intake.client_id, actor_label="ultraflex_public", kind="ultraflex.draft_protected",
+                    summary="Secured the UltraFlex application room", payload={"intake_id": str(intake.id)}))
+    return draft
+
+
+async def send_code(db, request, draft, channel):
+    if (draft.email_verified_at if channel == "email" else draft.sms_verified_at):
+        raise HTTPException(409, "That contact method is already verified.")
+    value = verification.destination(draft, channel)
+    await verification.reserve_rate(db, request, "verification_sent", destination_value=f"{channel}:{value}")
+    challenge, code = verification.issue(draft, channel)
+    locale = draft.locale
+    await db.commit()
+    if not await verification.deliver(channel, value, locale, code):
+        raise HTTPException(503, "We could not deliver a code. Check the destination and try again.")
+    return challenge
+
+
+async def confirm_code(db, draft, channel, challenge, code):
+    outcome = verification.matches(draft, channel, challenge, code)
+    if outcome is False:
+        await verification.failed(db, draft, channel)
+    if outcome is not True:
+        raise HTTPException(403, "That code could not be verified. Check the latest message or request a new code.")
+    verification.consume(draft, channel)
+    if channel == "email":
+        draft.email_verified_at = datetime.now(UTC)
+    else:
+        draft.sms_verified_at = datetime.now(UTC)
+    draft.revision += 1
+    await sync_progress(db, draft)
+    return draft
+
+
+async def resume(db, request, email, background):
+    require_enabled()
+    require_origin(request)
+    email = email.casefold()
+    draft = await db.scalar(
+        select(UltraFlexDraft)
+        .join(PublicUnderwritingIntake, PublicUnderwritingIntake.id == UltraFlexDraft.intake_id)
+        .join(Bucket, Bucket.id == UltraFlexDraft.bucket_id)
+        .outerjoin(BucketUploadLink, BucketUploadLink.id == UltraFlexDraft.room_link_id)
+        .where(UltraFlexDraft.email == email, PublicUnderwritingIntake.archived_at.is_(None), Bucket.archived_at.is_(None),
+               or_(and_(UltraFlexDraft.room_link_id.is_(None), UltraFlexDraft.pin_configured_at.is_(None)),
+                   and_(BucketUploadLink.status == "active", PublicUnderwritingIntake.bucket_upload_link_id == BucketUploadLink.id,
+                        BucketUploadLink.bucket_id == Bucket.id, BucketUploadLink.passcode_set_by_client_at.is_not(None))))
+        .order_by(UltraFlexDraft.created_at.desc()).limit(1).with_for_update(of=UltraFlexDraft)
+    )
+    fake = secrets.token_urlsafe(24)
+    try:
+        await verification.reserve_rate(db, request, "resume_requested", destination_value=email)
+        if draft is not None:
+            challenge, code = verification.issue(draft, "resume")
+    except HTTPException as exc:
+        if exc.status_code != 429:
+            raise
+        return fake
+    if draft is None:
+        return fake
+    await db.commit()
+    background.add_task(verification.deliver, "resume", draft.email, draft.locale, code, pin_required=_pin_configured(draft))
+    return challenge
+
+
+async def confirm_resume(db, request, response, challenge, code, pin):
+    require_enabled()
+    require_origin(request)
+    draft = await db.scalar(select(UltraFlexDraft).where(
+        UltraFlexDraft.resume_ticket_hash == verification.digest("challenge", challenge)
+    ).with_for_update())
+    error = HTTPException(403, "The code or PIN could not be verified. Check the latest message and try again.")
+    if draft is None:
+        raise error
+    match = verification.matches(draft, "resume", challenge, code)
+    if match is None:
+        raise error
+    if match is False:
+        await verification.failed(db, draft, "resume")
+        raise error
+    protected = bool(draft.room_link_id or draft.pin_configured_at)
+    try:
+        intake = await _active_intake(db, draft, lock=True)
+        if protected:
+            require_banking_access(draft)
+            link = await application_room(db, draft, lock=True)
+    except HTTPException:
+        raise error from None
+    if protected:
+        if pin is None:
+            raise HTTPException(409, {"code": "ultraflex_resume_pin_required", "message": "Enter your six-digit application PIN."})
+        if not await asyncio.to_thread(client_room.verify_passcode, pin, link.passcode_hash):
+            await verification.failed(db, draft, "resume")
+            raise error
+    else:
+        draft.email_verified_at = datetime.now(UTC)
+        draft.sms_verified_at = None
+        verification.consume(draft, "email")
+        verification.consume(draft, "sms")
+    verification.consume(draft, "resume")
+    draft.revision += 1
+    _rotate_session(draft, response, protected=protected)
+    await sync_progress(db, draft, intake=intake)
+    return draft
+
+
+async def request_staff_resume(db, request, draft):
+    """A caller who already authorized the staff action may send one exact-case resume message."""
+    require_enabled()
+    draft = await db.get(UltraFlexDraft, draft.id, with_for_update=True, populate_existing=True)
+    if draft is None:
+        raise HTTPException(404, "This application is unavailable.")
+    await _active_intake(db, draft)
+    protected = bool(draft.room_link_id or draft.pin_configured_at)
+    if protected:
+        await application_room(db, draft)
+    await verification.reserve_rate(db, request, "resume_requested", destination_value=draft.email)
+    challenge, code = verification.issue(draft, "resume")
+    email, locale = draft.email, draft.locale
+    await db.commit()
+    return await verification.deliver("resume", email, locale, code, pin_required=protected, resume_challenge=challenge)

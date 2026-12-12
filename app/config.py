@@ -191,6 +191,9 @@ class Settings(BaseSettings):
     quidity_partner_api_key: str = ""
     quidity_partner_base_url: str = "https://portal.quidity.fund/api/partner/sandbox/v1"
     quidity_public_enabled: bool = False
+    ultraflex_staged_enabled: bool = False
+    ultraflex_decision_sla_enabled: bool = False
+    ultraflex_soft_pull_confirmed: bool = False
 
     # FRED (Federal Reserve Economic Data) — daily index pull
     # Get a key at https://fred.stlouisfed.org/docs/api/api_key.html

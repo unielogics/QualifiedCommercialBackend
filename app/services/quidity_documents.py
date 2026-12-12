@@ -900,15 +900,17 @@ async def queue_selected(
     return queued
 
 
-async def bind_initial(db, profile, submission):
+async def bind_initial(db, profile, submission, *, file_ids=None):
     """Authorize only files already present at this new application's capture."""
     manifest = await _manifest(db, profile, lock=True)
-    files = await financial_workspace.source_files_for_profile(db, profile)
+    if file_ids is None:
+        files = await financial_workspace.source_files_for_profile(db, profile)
+        file_ids = [str(file.id) for file in files]
     manifest.selection = {
         **(manifest.selection or {}),
         "initial_submission_id": str(submission.id),
-        "initial_file_ids": [str(file.id) for file in files],
-        "initial_pending": bool(files),
+        "initial_file_ids": [str(file_id) for file_id in file_ids],
+        "initial_pending": bool(file_ids),
     }
     await db.flush()
 

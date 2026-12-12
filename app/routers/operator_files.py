@@ -796,6 +796,8 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
         normalized = funding.label if funding else working.label
         health, health_tone = _health(normalized, intake.outcome_status)
         title = intake.business_name or intake.full_name
+        draft_progress = (intake.intake_state or {}).get("ultraflex_draft_progress") or {}
+        staged_draft = draft_progress and draft_progress.get("stage") not in {"submitted", "enhanced"}
         rows.append(
             UnifiedFileRow(
                 id=f"intake:{intake.id}",
@@ -805,7 +807,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 source_id=intake.id,
                 ref=_source_ref("QC-I", intake.id),
                 title=title,
-                subtitle=intake.loan_purpose,
+                subtitle="UltraFlex application in progress" if staged_draft else intake.loan_purpose,
                 principal=intake.full_name,
                 phone=intake.phone,
                 client_id=intake.client_id,
@@ -817,7 +819,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 vertical_label=VERTICAL_LABELS[vertical],
                 origin=origin,  # type: ignore[arg-type]
                 origin_label=ORIGIN_LABELS[origin],
-                source_label=partner.name if partner else "Public AI intake",
+                source_label=partner.name if partner else "UltraFlex application" if draft_progress else "Public AI intake",
                 amount=_money(funding_requests.intake_requested_amount(intake)),
                 amount_label=_money_label(funding_requests.intake_requested_amount(intake)),
                 working_stage=working,
