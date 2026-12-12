@@ -7725,7 +7725,7 @@ def _staff_intake_state(state: Any) -> dict[str, Any] | None:
         return safe
     visible_fields = (
         "stage", "last_saved_at", "email_verified", "sms_verified", "pin_configured",
-        "annual_revenue", "use_of_funds",
+        "annual_revenue", "use_of_funds", "applicant_role",
     )
     staff_progress = {key: progress[key] for key in visible_fields if key in progress}
     return {**(safe or {}), "ultraflex_draft_progress": staff_progress} if staff_progress else safe

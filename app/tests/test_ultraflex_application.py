@@ -14,6 +14,7 @@ from app.routers import ultraflex_application as routes
 from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
 from app.tests.test_quidity_submissions import application
 from app.tests.test_ultraflex_sessions import (
+    CONTACT,
     PIN,
     URL,
     browser,
@@ -111,3 +112,40 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         enqueue.assert_awaited_once()
         assert enqueue.call_args.kwargs["initial_file_ids"] == ["verified-source"]
+
+
+async def test_representative_resumes_same_file_without_submitting_as_owner(staged_app, monkeypatch):  # noqa: F811
+    app, db, _, deliveries = staged_app
+    app.include_router(routes.router, prefix="/api/v1/public/small-business-loans")
+    latest = AsyncMock()
+    monkeypatch.setattr(routes.quidity_submissions, "latest", latest)
+
+    async with browser(app) as client, browser(app) as resumed_client:
+        started = await client.post(f"{URL}/start", json={
+            "contact": CONTACT, "privacy_acknowledged": True, "applicant_role": "representative",
+        })
+        assert started.status_code == 200, started.text
+        assert started.json()["applicant_role"] == "representative"
+        assert (await start(client)).json()["applicant_role"] == "representative"
+        intake = await db.scalar(select(PublicUnderwritingIntake))
+        assert intake.intake_state["ultraflex_draft_progress"]["applicant_role"] == "representative"
+
+        issued = await resumed_client.post(f"{URL}/resume", json={"email": CONTACT["email"]})
+        resumed = await resumed_client.post(f"{URL}/resume/confirm", json={
+            "challenge": issued.json()["challenge"], "code": deliveries.call_args.args[-1],
+        })
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["applicant_role"] == "representative"
+        await verify(resumed_client, deliveries, "sms")
+        pin = await resumed_client.post(f"{URL}/pin", json={"pin": PIN})
+        assert pin.status_code == 200, pin.text
+
+        data = application()
+        rejected = await resumed_client.post(f"{URL}/submit", json={
+            "revision": pin.json()["revision"], "application": data, "owner_ids": [str(uuid4())],
+            "quidity_environment": "sandbox", "credit_consent": True, "quidity_consent": True,
+        })
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["detail"]["code"] == "ultraflex_owner_submission_required"
+        latest.assert_not_awaited()
+        assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1

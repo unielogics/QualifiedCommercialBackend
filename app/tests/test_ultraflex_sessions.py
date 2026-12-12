@@ -246,6 +246,22 @@ async def test_email_recovery_before_pin_requires_a_fresh_phone_check(staged_app
         assert (await db.scalar(select(PublicUnderwritingIntake))).id == original.id
 
 
+async def test_legacy_draft_can_set_its_role_once(staged_app):
+    app, _, _, _ = staged_app
+    async with browser(app) as client:
+        original = await start(client)
+        assert original.json()["applicant_role"] is None
+        updated = await client.patch(URL, json={
+            "revision": original.json()["revision"], "applicant_role": "owner",
+        })
+        assert updated.status_code == 200, updated.text
+        attempted_switch = await client.patch(URL, json={
+            "revision": updated.json()["revision"], "applicant_role": "representative",
+        })
+        assert attempted_switch.status_code == 409, attempted_switch.text
+        assert (await client.get(URL)).json()["applicant_role"] == "owner"
+
+
 async def test_saved_ein_is_encrypted_and_only_revealed_after_protected_access(staged_app, monkeypatch):
     app, db, _, deliveries = staged_app
     cipher = AESGCM(AESGCM.generate_key(bit_length=256))
