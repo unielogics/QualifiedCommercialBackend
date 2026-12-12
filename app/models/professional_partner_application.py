@@ -11,6 +11,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 from app.models._mixins import TimestampMixin
 
+ACCOUNTING_FIRM_TYPES = frozenset({"cpa_firm", "tax_preparer", "enrolled_agent", "bookkeeping_accounting"})
+BROKERAGE_FIRM_TYPES = frozenset({"mortgage_brokerage", "real_estate_brokerage"})
+
 
 class ProfessionalPartnerApplication(TimestampMixin, Base):
     __tablename__ = "professional_partner_applications"

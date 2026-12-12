@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +11,7 @@ from app.db import get_db
 from app.deps import CurrentUser
 from app.models.funding_program import FundingProgramCatalog
 from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralPartnerCompany
+from app.schemas.partner_files import PartnerFileFilter, PartnerFilePage
 from app.schemas.partner_workspace import (
     AgreementCreate,
     CollectionBindingCreate,
@@ -28,6 +29,7 @@ from app.schemas.partner_workspace import (
     Settlement,
 )
 from app.services import partner_workspace as service
+from app.services.partner_files import list_files
 
 router = APIRouter(prefix="/partner-workspace", tags=["partner-workspace"])
 
@@ -36,7 +38,11 @@ router = APIRouter(prefix="/partner-workspace", tags=["partner-workspace"])
 async def me(user: CurrentUser, db: AsyncSession = Depends(get_db)):
     company = await service.require_workspace(db, user)
     admin = user.role in service.DESK or bool(user.referral_partner_company_admin)
-    return {"company": {"id": company.id, "name": company.name} if company else None,
+    company_info = (
+        {"id": company.id, "name": company.name, "portal_type": await service.portal_type(db, company.id)}
+        if company else None
+    )
+    return {"company": company_info,
         "is_admin": admin, "can_manage_team": admin, "can_manage_compensation": user.role in service.DESK}
 
 
@@ -70,6 +76,16 @@ async def invite_member(payload: MemberInvite, user: CurrentUser, db: AsyncSessi
 async def deactivate_member(identity: UUID, payload: MemberPatch, user: CurrentUser,
         db: AsyncSession = Depends(get_db), company_id: UUID | None = None):
     return await service.deactivate_member(db, user, identity, payload, company_id)
+
+
+@router.get("/files", response_model=PartnerFilePage)
+async def files(
+    response: Response, user: CurrentUser,
+    db: AsyncSession = Depends(get_db), q: str | None = Query(None, max_length=255),
+    status: PartnerFileFilter = "all", offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await list_files(db, user, query=q, status=status, offset=offset, limit=limit)
 
 
 @router.get("/leads")

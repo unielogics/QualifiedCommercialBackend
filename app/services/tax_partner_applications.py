@@ -11,6 +11,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy import and_, func, or_, select
 
+from app.config import get_settings
 from app.db import SessionLocal
 from app.enums import Role
 from app.models.tax_partner_application import (
@@ -26,6 +27,7 @@ from app.models.tax_partner_application import (
     TaxPartnerStagedFile as File,
 )
 from app.schemas.tax_partner_application import CONSENT_TEXT, CONSENT_VERSION, ApplicationFields
+from app.services import middesk_prefill
 from app.services import partner_workspace as partners
 from app.services import tax_application_storage as storage
 
@@ -138,9 +140,12 @@ async def read_row(db, row, *, redacted=False):
     sources = await files(db, row)
     authority = await consent(db, row, required=False)
     redacted = redacted or not authority or bool(authority.revoked_at) or not valid_snapshot(authority.snapshot)
+    fields = row.fields if row.status == "draft" and not expired else {
+        key: value for key, value in row.fields.items() if key != "business_ein"
+    }
     return {"id": row.id, "company_id": row.company_id, "created_by_user_id": row.created_by_user_id,
         "revision": row.revision, "source_revision": row.source_revision, "status": "expired" if expired else row.status,
-        "client": row.client, "fields": {} if redacted else row.fields, "field_sources": {} if redacted else row.field_sources,
+        "client": row.client, "fields": {} if redacted else fields, "field_sources": {} if redacted else row.field_sources,
         "prefill": {"status": row.prefill_status, "suggestions": {} if redacted else row.suggestions, "warnings": [] if redacted else row.warnings,
             "mixed_entities": any(item.get("code") == "mixed_entities" for item in row.warnings)},
         "files": [{"id": file.id, "file_name": file.file_name, "content_type": file.content_type,
@@ -167,6 +172,8 @@ async def list_drafts(db, user, *, offset=0, limit=50):
 
 async def create(db, user, payload):
     company_id = await partners.firm_id(db, user, payload.company_id)
+    if payload.fields.business_ein:
+        raise HTTPException(422, "Record the independently sourced business EIN after creating the authorized draft")
     from app.models.referral_partner_company import ReferralPartnerCompany
     await db.get(ReferralPartnerCompany, company_id, with_for_update=True)
     fingerprint = digest(payload.model_dump(mode="json"))
@@ -202,6 +209,8 @@ async def patch(db, user, draft_id, payload):
     changes = dict(payload.fields)
     provenance = dict(row.field_sources)
     for key in payload.accepted_suggestions:
+        if key == "business_ein":
+            raise HTTPException(422, "Enter and confirm the business EIN from an independent source")
         suggestion = (row.suggestions or {}).get(key)
         if not suggestion or suggestion.get("conflict"):
             raise HTTPException(409, "The suggestion is missing or conflicts; choose the value explicitly")
@@ -221,6 +230,8 @@ async def patch(db, user, draft_id, payload):
         checked = ApplicationFields.model_validate({**proposed, **changes})
     except ValidationError as error:
         raise HTTPException(422, error.errors(include_context=False, include_input=False)) from error
+    if "business_ein" in changes and checked.business_ein and payload.business_ein_confirmed is not True:
+        raise HTTPException(422, "Confirm the business EIN came from an independent business source")
     row.fields = {**checked.model_dump(mode="json"), **{key: value for key, value in row.fields.items() if key.startswith("_")}}
     row.field_sources = provenance
     if "business_name" in changes:
@@ -229,6 +240,57 @@ async def patch(db, user, draft_id, payload):
     event(db, row, user, "draft.fields_saved", fields=sorted(changes), revision=row.revision)
     await db.flush()
     return await read_row(db, row)
+
+
+async def _authorized_partner_draft(db, user, draft_id):
+    if user.role in DESK:
+        raise HTTPException(403, "An authorized firm member is required")
+    row = await load(db, user, draft_id, active=True)
+    return row, await consent(db, row)
+
+
+async def read_business_ein(db, user, draft_id):
+    row, _ = await _authorized_partner_draft(db, user, draft_id)
+    return {"ein": row.fields.get("business_ein")}
+
+
+async def business_prefill_availability(db, user, draft_id):
+    await _authorized_partner_draft(db, user, draft_id)
+    return middesk_prefill.PrefillAvailability(
+        enabled=middesk_prefill.partner_configured_key(get_settings()) is not None
+    )
+
+
+async def business_prefill(db, user, draft_id, payload):
+    row, authority = await _authorized_partner_draft(db, user, draft_id)
+    check_revision(row, payload.expected_revision)
+    settings = get_settings()
+    key = middesk_prefill.partner_configured_key(settings)
+    user_id = user.id
+    if key is None or not middesk_prefill.allow_partner_lookup(user_id, settings.middesk_prefill_daily_limit):
+        return middesk_prefill.PrefillResult(status="unavailable")
+
+    authority_id = authority.id
+    result = await middesk_prefill.lookup(payload.ein.replace("-", ""), key)
+
+    # Consent, membership, or the draft can change while the provider responds.
+    from app.models.user import User
+
+    actor = await db.get(User, user_id, populate_existing=True)
+    if actor is None:
+        raise HTTPException(403, "Active firm membership is required")
+    row, authority = await _authorized_partner_draft(db, actor, draft_id)
+    check_revision(row, payload.expected_revision)
+    if authority.id != authority_id:
+        raise HTTPException(409, "Client authorization changed. Review the draft before searching again")
+
+    industry = result.suggestions.industry if result.suggestions else None
+    if industry and industry.naics:
+        from app.routers.quidity_reviews import naics_codes
+
+        if industry.naics not in naics_codes():
+            industry.naics = None
+    return result
 
 
 async def upload_init(db, user, draft_id, payload):
@@ -387,6 +449,7 @@ async def submit(db, user, draft_id, payload, request):
     check_revision(row, payload.expected_revision)
     values = dict(row.fields)
     prospect_id = values.pop("_prospect_id", None)
+    declared_ein = values.pop("business_ein", None)
     from app.schemas.client_application import ClientApplicationFields
     from app.services.client_application import validate_submission
     vertical = {"mca_refinance": "mca", "real_estate": "real_estate", "dealer": "dealer", "main_street": "main_street"}[values["variant"]]
@@ -426,6 +489,11 @@ async def submit(db, user, draft_id, payload, request):
     intake = await db.get(core.PublicUnderwritingIntake, created.intake.id)
     from app.services import application_profiles as profiles
     profile = await profiles.find_profile(db, intake_id=intake.id)
+    if declared_ein:
+        from app.services.business_ein import record_application
+
+        await record_application(db, profile, declared_ein)
+        row.fields = {key: value for key, value in row.fields.items() if key != "business_ein"}
     from app.models.bucket import BucketFile
     from app.models.user import User
     from app.services.bucket_ai import enqueue_file_analysis
@@ -507,7 +575,7 @@ def aggregate(row, sources):
         for field, candidate in (analysis.get("fields") or {}).items():
             if field not in ApplicationFields.model_fields or not isinstance(candidate, dict) or candidate.get("value") in (None, ""):
                 continue
-            if field in {"variant", "program_key", "requested_amount", "loan_purpose", "intent"}:
+            if field in {"variant", "program_key", "requested_amount", "loan_purpose", "intent", "business_ein"}:
                 continue
             try:
                 value = getattr(ApplicationFields.model_validate({field: candidate["value"]}), field)

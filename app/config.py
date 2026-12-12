@@ -58,6 +58,9 @@ class Settings(BaseSettings):
     middesk_prefill_api_key: SecretStr = SecretStr("")
     middesk_prefill_daily_limit: int = Field(default=250, ge=1, le=10_000)
 
+    # Authenticated partner intake uses the same production credential.
+    middesk_partner_prefill_enabled: bool = False
+
     # CORS
     cors_origins: str = (
         "http://localhost:3000,http://localhost:8081,http://localhost:19006,"
