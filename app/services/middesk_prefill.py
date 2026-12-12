@@ -1,12 +1,15 @@
-"""Project Middesk Smart Populate into the public loan's business fields only."""
+"""Project Middesk Smart Populate into reviewable business fields only."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
+from collections import deque
 from datetime import date
+from time import monotonic
 from typing import Literal
+from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -62,11 +65,37 @@ class PrefillResult(BaseModel):
 def configured_key(settings: Settings) -> str | None:
     if not (settings.quidity_public_enabled and settings.middesk_prefill_enabled):
         return None
+    return _live_key(settings)
+
+
+def partner_configured_key(settings: Settings) -> str | None:
+    return _live_key(settings) if settings.middesk_partner_prefill_enabled else None
+
+
+def _live_key(settings: Settings) -> str | None:
     credential = settings.middesk_production_key
     if credential is None:
         credential = settings.middesk_prefill_api_key
     key = credential.get_secret_value().strip()
     return key if re.fullmatch(r"mk_live_[A-Za-z0-9_-]{8,}", key) else None
+
+
+# This bounded process-local budget mirrors the public integration's limits.
+# Keep authenticated partner attempts separate from anonymous public traffic.
+_partner_attempts: deque[tuple[float, UUID]] = deque()
+
+
+def allow_partner_lookup(user_id: UUID, daily_limit: int) -> bool:
+    stamp = monotonic()
+    while _partner_attempts and stamp - _partner_attempts[0][0] >= 86_400:
+        _partner_attempts.popleft()
+    if len(_partner_attempts) >= daily_limit:
+        return False
+    recent = [actor for started, actor in _partner_attempts if stamp - started < 60]
+    if len(recent) >= 30 or recent.count(user_id) >= 6:
+        return False
+    _partner_attempts.append((stamp, user_id))
+    return True
 
 
 def _token(value: object) -> str:

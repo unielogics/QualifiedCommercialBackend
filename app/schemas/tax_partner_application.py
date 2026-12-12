@@ -1,9 +1,17 @@
 """Explicit input boundaries for private partner application staging."""
 from datetime import UTC, datetime
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.schemas.partner_client_authority import AuthorityScope
 from app.schemas.phone import RequiredPhone
@@ -76,6 +84,7 @@ class ApplicationFields(BusinessProfileFields):
     email: EmailStr | None = None
     phone: RequiredPhone | None = None
     business_name: str | None = Field(default=None, max_length=180)
+    business_ein: str | None = None
     loan_purpose: str | None = Field(default=None, max_length=255)
     requested_amount: float | None = Field(default=None, gt=0, le=999999999999, allow_inf_nan=False)
     intent: str | None = Field(default=None, max_length=64)
@@ -84,6 +93,14 @@ class ApplicationFields(BusinessProfileFields):
     transaction_type: str | None = Field(default=None, max_length=80)
     estimated_value_or_purchase_price: float | None = Field(default=None, gt=0, le=999999999999, allow_inf_nan=False)
     monthly_rent: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+    @field_validator("business_ein", mode="before")
+    @classmethod
+    def normalize_business_ein(cls, value):
+        from app.services.business_ein import normalize_ein
+
+        return normalize_ein(value)
 
 
 class DraftCreate(Input):
@@ -95,10 +112,42 @@ class DraftCreate(Input):
     prospect_id: UUID | None = None
 
 
+def _confirm(value):
+    if value is not True:
+        raise ValueError("Explicit confirmation is required")
+    return value
+
+
+ExplicitConfirmation = Annotated[Literal[True], BeforeValidator(_confirm)]
+
+
 class DraftPatch(Input):
     expected_revision: int = Field(ge=1)
     fields: dict = Field(default_factory=dict)
     accepted_suggestions: list[str] = Field(default_factory=list, max_length=40)
+    business_ein_confirmed: ExplicitConfirmation | None = None
+
+
+class DraftBusinessPrefill(Input):
+    ein: str
+    expected_revision: int = Field(ge=1)
+    # Separate from document-transfer authority. This attests that the business
+    # EIN was sourced independently and the partner may share it with Middesk.
+    authorized: ExplicitConfirmation
+
+    @field_validator("ein", mode="before")
+    @classmethod
+    def business_ein_only(cls, value):
+        from app.services.business_ein import normalize_ein
+
+        normalized = normalize_ein(value)
+        if not normalized:
+            raise ValueError("Enter a valid nine-digit business EIN")
+        return normalized
+
+
+class DraftBusinessEinRead(BaseModel):
+    ein: str | None = None
 
 
 class FileUpload(Input):

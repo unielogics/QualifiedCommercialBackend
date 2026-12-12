@@ -3,6 +3,7 @@ import hashlib
 import json
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
@@ -23,6 +24,11 @@ from app.models.partner_workspace import (
     PartnerPayable,
     PartnerProspect,
     PartnerWorkspaceAudit,
+)
+from app.models.professional_partner_application import (
+    ACCOUNTING_FIRM_TYPES,
+    BROKERAGE_FIRM_TYPES,
+    ProfessionalPartnerApplication,
 )
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralPartnerCompany
@@ -121,6 +127,41 @@ async def require_workspace(db, user):
                     ContractAgreement.signed_at.is_not(None)).limit(1)):
                 raise HTTPException(403, "Complete the firm and individual partner agreements")
     return company
+
+
+async def portal_type(db, company_id) -> Literal["accountant", "broker", "partner"]:
+    """Resolve branding for a firm already authorized by require_workspace."""
+    application = ProfessionalPartnerApplication
+    firm_type = await db.scalar(
+        select(application.firm_type)
+        .where(application.promoted_company_id == company_id, application.status == "approved")
+        .order_by(func.coalesce(application.reviewed_at, application.created_at).desc(), application.id.desc())
+        .limit(1)
+    )
+    if firm_type in ACCOUNTING_FIRM_TYPES:
+        return "accountant"
+    if firm_type in BROKERAGE_FIRM_TYPES:
+        return "broker"
+    if firm_type is not None:
+        return "partner"
+
+    signed_platform_access = select(ContractAgreement.id).where(
+        ContractAgreement.contract_type == ContractType.PLATFORM_ACCESS,
+        ContractAgreement.subject_type == ContractSubjectType.USER,
+        ContractAgreement.subject_id == User.id,
+        ContractAgreement.signed_at.is_not(None),
+    ).exists()
+    broker_admin = await db.scalar(
+        select(User.id).where(
+            User.referral_partner_company_id == company_id,
+            User.referral_partner_company_admin.is_(True),
+            User.role == Role.BROKER,
+            User.account_status == "active",
+            User.deleted_at.is_(None),
+            signed_platform_access,
+        ).limit(1)
+    )
+    return "broker" if broker_admin is not None else "partner"
 
 
 async def firm_id(db, user, requested=None):

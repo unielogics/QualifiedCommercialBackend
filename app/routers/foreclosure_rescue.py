@@ -26,7 +26,10 @@ from app.models.bucket import (
     BucketRequestedDocument,
     BucketUploadLink,
 )
-from app.models.professional_partner_application import ProfessionalPartnerApplication
+from app.models.professional_partner_application import (
+    ACCOUNTING_FIRM_TYPES,
+    ProfessionalPartnerApplication,
+)
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralPartnerCompany
 from app.models.user import User
@@ -61,8 +64,6 @@ operator_router = APIRouter(prefix="/foreclosure-rescues", tags=["foreclosure-re
 partner_router = APIRouter(prefix="/professional/foreclosure-rescues", tags=["professional-foreclosure-rescue"])
 professional_public_router = APIRouter(prefix="/public/partner-applications", tags=["professional-partners"])
 professional_operator_router = APIRouter(prefix="/partner-applications", tags=["professional-partners"])
-
-ACCOUNTING_FIRM_TYPES = frozenset({"cpa_firm", "tax_preparer", "enrolled_agent", "bookkeeping_accounting"})
 
 SubmitterType = Literal["attorney", "broker", "owner_direct"]
 PropertyType = Literal["multifamily_5_plus", "mixed_use", "retail", "industrial", "office", "other"]

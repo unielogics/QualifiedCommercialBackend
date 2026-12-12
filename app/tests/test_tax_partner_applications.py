@@ -17,10 +17,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
+from app.config import Settings
 from app.db import get_db
 from app.deps import get_current_user
 from app.enums import Role
-from app.models.application_profile import ApplicationProfile
+from app.models.application_profile import ApplicationExtractedFact, ApplicationProfile
 from app.models.bucket import Bucket, BucketFile
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
@@ -39,6 +40,7 @@ from app.models.tax_partner_application import (
 from app.routers.tax_partner_applications import router
 from app.schemas.tax_partner_application import (
     ConsentReview,
+    DraftBusinessPrefill,
     DraftCreate,
     DraftPatch,
     DraftSubmit,
@@ -46,6 +48,7 @@ from app.schemas.tax_partner_application import (
     ProfileConsent,
     SourceReview,
 )
+from app.services import middesk_prefill
 from app.services import tax_partner_applications as service
 from app.services.main_street_programs import (
     MAIN_STREET_INDUSTRIES,
@@ -258,6 +261,15 @@ def test_transport_detection_preserves_structural_office_files_and_rejects_filen
 async def test_prepared_packet_submits_real_application_atomically_without_invitation(db, monkeypatch, record_property):
     started = perf_counter()
     setup = await setup_draft(db)
+    with pytest.raises(HTTPException, match="422"):
+        await service.patch(db, setup.partner, setup.id, DraftPatch(
+            expected_revision=setup.read["revision"], fields={"business_ein": "295010382"},
+        ))
+    updated = await service.patch(db, setup.partner, setup.id, DraftPatch(
+        expected_revision=setup.read["revision"], fields={"business_ein": "295010382"},
+        business_ein_confirmed=True,
+    ))
+    assert updated["fields"]["business_ein"] == "29-5010382"
     init, _, _ = await add_source(db, setup, monkeypatch)
     current = await review(db, setup, [init["file_id"]])
     from app.routers import dealer_ai_intake as core
@@ -272,6 +284,12 @@ async def test_prepared_packet_submits_real_application_atomically_without_invit
     assert result["submission"]["prepared_by_user_id"] == str(setup.partner.id)
     assert await db.scalar(select(func.count()).select_from(Intake)) == 1
     assert await db.scalar(select(func.count()).select_from(ApplicationProfile)) == 1
+    ein = await db.scalar(select(ApplicationExtractedFact).where(ApplicationExtractedFact.field_key == "business_ein"))
+    assert ein.normalized_value == "29-5010382" and ein.extraction_method == "application_form"
+    assert "business_ein" not in result["fields"]
+    assert "29-5010382" not in str(result["submission"])
+    assert "29-5010382" not in str(await service.list_drafts(db, setup.partner))
+    assert "29-5010382" not in str((await db.scalars(select(Event.details))).all())
     file = await db.scalar(select(BucketFile).where(BucketFile.content_hash == hashlib.sha256(b"Synthetic sealed source").hexdigest()))
     assert file.uploaded_by_user_id == setup.partner.id and file.s3_version_id == "storage-version-1"
     replay = await service.submit(db, setup.partner, setup.id, request, Request({"type": "http", "headers": []}))
@@ -297,6 +315,90 @@ async def test_routes_require_current_authority_and_reject_spoofed_client_ack(db
         bad["authority"]["source"] = "client_acknowledged"
         assert (await api.post("/partner-workspace/application-drafts", json=bad)).status_code == 422
         assert (await api.post(f"/partner-workspace/application-drafts/{uuid4()}/prefill")).status_code == 404
+
+
+def partner_prefill_settings(**overrides):
+    return Settings(_env_file=None, **{
+        "quidity_public_enabled": False, "middesk_prefill_enabled": False,
+        "middesk_partner_prefill_enabled": True, "middesk_production_key": "mk_live_test_fixture_for_partner",
+        **overrides,
+    })
+
+
+async def test_business_prefill_route_is_opt_in_scoped_and_returns_suggestions_only(db, monkeypatch):
+    setup = await setup_draft(db)
+    path = f"/partner-workspace/application-drafts/{setup.id}/business-prefill"
+    ein_path = f"/partner-workspace/application-drafts/{setup.id}/business-ein"
+    updated = await service.patch(db, setup.partner, setup.id, DraftPatch(
+        expected_revision=setup.read["revision"], fields={"business_ein": "295010383"}, business_ein_confirmed=True,
+    ))
+    payload = {"ein": "29-5010382", "expected_revision": updated["revision"], "authorized": True}
+    lookup = AsyncMock(return_value=middesk_prefill.PrefillResult(
+        status="matched", suggestions=middesk_prefill.BusinessSuggestions(
+            legal_name="Synthetic LLC",
+            industry=middesk_prefill.IndustrySuggestion(description="Unmapped industry", naics="999998"),
+        ),
+    ))
+    monkeypatch.setattr(middesk_prefill, "lookup", lookup)
+    monkeypatch.setattr(middesk_prefill, "allow_partner_lookup", lambda *_: True)
+    monkeypatch.setattr(service, "get_settings", lambda: partner_prefill_settings(middesk_partner_prefill_enabled=False))
+    async with client(db, setup.partner) as api:
+        assert (await api.get(path)).json() == {"enabled": False}
+        ein = await api.get(ein_path)
+        assert ein.json() == {"ein": "29-5010383"}
+        assert ein.headers["cache-control"] == "no-store"
+        assert (await api.post(path, json=payload)).json() == {"status": "unavailable", "suggestions": None}
+        lookup.assert_not_awaited()
+        monkeypatch.setattr(service, "get_settings", partner_prefill_settings)
+        capability = await api.get(path)
+        assert capability.json() == {"enabled": True}
+        assert capability.headers["cache-control"] == "no-store"
+        lookup.assert_not_awaited()
+        invalid = await api.post(path, json={**payload, "ein": "private invalid identifier"})
+        assert invalid.status_code == 422 and "private invalid identifier" not in invalid.text
+        for invalid_confirmation in (False, 1):
+            assert (await api.post(path, json={**payload, "authorized": invalid_confirmation})).status_code == 422
+        assert (await api.post(path, json={**payload, "expected_revision": updated["revision"] + 1})).status_code == 409
+        lookup.assert_not_awaited()
+
+        result = await api.post(path, json=payload)
+        assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+        assert result.json()["suggestions"]["legal_name"] == "Synthetic LLC"
+        assert result.json()["suggestions"]["industry"]["naics"] is None
+        assert payload["ein"] not in result.text
+    lookup.assert_awaited_once_with("295010382", "mk_live_test_fixture_for_partner")
+    assert (await service.read(db, setup.partner, setup.id))["fields"] == updated["fields"]
+
+    other = await firm(db, "Other prefill firm")
+    outsider = await person(db, other, admin=True)
+    async with client(db, outsider) as api:
+        assert (await api.get(path)).status_code == 404
+        assert (await api.get(ein_path)).status_code == 404
+        assert (await api.post(path, json=payload)).status_code == 404
+    assert lookup.await_count == 1
+    async with client(db, setup.partner) as api:
+        consent = await db.scalar(select(Consent).where(Consent.draft_id == setup.id))
+        consent.revoked_at = service.now()
+        await db.flush()
+        assert (await api.get(ein_path)).status_code == 403
+
+
+async def test_business_prefill_discards_result_when_draft_authority_changes(db, monkeypatch):
+    setup = await setup_draft(db)
+    monkeypatch.setattr(service, "get_settings", partner_prefill_settings)
+    monkeypatch.setattr(middesk_prefill, "allow_partner_lookup", lambda *_: True)
+
+    async def revoke_in_flight(*_):
+        record = await db.scalar(select(Consent).where(Consent.draft_id == setup.id))
+        record.revoked_at = service.now()
+        await db.flush()
+        return middesk_prefill.PrefillResult(status="matched",
+            suggestions=middesk_prefill.BusinessSuggestions(legal_name="Private stale match"))
+
+    monkeypatch.setattr(middesk_prefill, "lookup", revoke_in_flight)
+    payload = DraftBusinessPrefill(ein="295010382", expected_revision=setup.read["revision"], authorized=True)
+    with pytest.raises(HTTPException, match="403"):
+        await service.business_prefill(db, setup.partner, setup.id, payload)
 
 
 async def test_expired_draft_cannot_upload_and_cleanup_is_bounded_retryable(db, monkeypatch):
