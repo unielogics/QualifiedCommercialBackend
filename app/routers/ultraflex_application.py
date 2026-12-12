@@ -611,6 +611,11 @@ async def _eligible_delivery_files(db, draft, profile, evidence, owner_ids):
 @router.post("/submit")
 async def submit_application(payload: FinalApplication, request: Request, response: Response, db: DB):
     draft, intake, profile = await _scope(request, response, db, lock=True)
+    if draft.applicant_role == "representative":
+        raise HTTPException(409, {
+            "code": "ultraflex_owner_submission_required",
+            "message": "The application team can help the business owner complete their authorization.",
+        })
     previous = case_data(intake)
     delivery = await quidity_submissions.latest(db, profile.id)
     if draft.submitted_at is not None:
