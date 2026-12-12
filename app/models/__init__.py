@@ -285,6 +285,7 @@ from app.models.ultraflex_owner_authorization import UltraFlexOwnerAuthorization
 from app.models.coverage_plan_package import CoveragePlanPackage  # noqa: F401
 from app.models.funding_opportunity import FundingOpportunityEvaluation, FundingOpportunityState  # noqa: F401
 from app.models.partner_client_authority import PartnerClientAuthority  # noqa: F401
+from app.models import partner_file_comment  # noqa: F401
 from app.models import partner_workspace  # noqa: F401
 from app.models import tax_partner_application  # noqa: F401
 from app.models import tax_partner_network  # noqa: F401

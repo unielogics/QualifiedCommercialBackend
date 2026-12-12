@@ -8540,6 +8540,8 @@ async def _complete_upload(
     file = await db.get(BucketFile, payload.file_id)
     if file is None or file.bucket_id != intake.bucket_id or file.upload_link_id != upload_link_id or file.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
+    if provenance.is_manual_partner_supplement(file):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
     if file.status != "uploaded":
         req = None
         if file.requested_document_id:

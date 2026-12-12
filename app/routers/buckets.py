@@ -2750,6 +2750,8 @@ async def _reconcile_completed_bucket_file(
     actor_email: str,
 ) -> None:
     """Expand archives and queue every resulting file through one upload path."""
+    if provenance.is_manual_partner_supplement(file):
+        return
     from app.services.bucket_ai import enqueue_file_analysis
     from app.services.bucket_evidence import reconcile_uploaded_file
 
@@ -2939,7 +2941,10 @@ async def admin_upload_complete(
 
     await require_bucket_hosted_permission(db, bucket_id, capability="document_sharing")
     file = await db.get(BucketFile, payload.file_id)
-    if file is None or file.bucket_id != bucket_id or file.upload_link_id is not None or file.deleted_at is not None:
+    if (
+        file is None or file.bucket_id != bucket_id or file.upload_link_id is not None
+        or file.deleted_at is not None or provenance.is_manual_partner_supplement(file)
+    ):
         await _log(db, bucket_id, "admin_file_upload_failed", request=request, user=user, target_type="file", target_id=str(payload.file_id), detail="complete failed: file not found")
         await db.commit()
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")
@@ -4297,7 +4302,10 @@ async def request_upload_complete(
 
     await require_bucket_hosted_permission(db, link.bucket_id, capability="document_sharing")
     file = await db.get(BucketFile, payload.file_id)
-    if file is None or file.bucket_id != link.bucket_id or file.upload_link_id != link.id or file.deleted_at is not None:
+    if (
+        file is None or file.bucket_id != link.bucket_id or file.upload_link_id != link.id
+        or file.deleted_at is not None or provenance.is_manual_partner_supplement(file)
+    ):
         await _log(db, link.bucket_id, "file_upload_failed", request=request, actor_name=link.recipient_name, actor_email=link.recipient_email, actor_role="uploader", target_type="file", target_id=str(payload.file_id), detail="complete failed: file not found")
         await db.commit()
         raise HTTPException(status.HTTP_404_NOT_FOUND, "File not found")

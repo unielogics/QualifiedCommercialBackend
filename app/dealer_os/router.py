@@ -6718,6 +6718,7 @@ async def _ingest_bucket_file_core(
                 BucketFile.bucket_id == dealer.bucket_id,
                 BucketFile.deleted_at.is_(None),
                 BucketFile.status == "uploaded",
+                provenance.exclude_manual_partner_supplements(BucketFile.source_detail),
             )
         )
     ).scalar_one_or_none()
@@ -6947,6 +6948,7 @@ async def ingest_all_bucket_files(
             select(BucketFile.id).where(
                 BucketFile.bucket_id == dealer.bucket_id, BucketFile.deleted_at.is_(None),
                 BucketFile.status == "uploaded", latest_document_file_clause(BucketFile.id),
+                provenance.exclude_manual_partner_supplements(BucketFile.source_detail),
             )
         )
     ).scalars().all()
