@@ -4552,10 +4552,7 @@ async def drain_file_analyses(db: AsyncSession, *, limit: int = 5) -> int:
                         BucketFile.deleted_at.is_(None),
                         latest_document_file_clause(BucketFile.id),
                         ~current_analysis,
-                        or_(
-                            BucketFile.source_detail.is_(None),
-                            ~BucketFile.source_detail.startswith(provenance.PARTNER_FILE_SUPPLEMENT_PREFIX, autoescape=True),
-                        ),
+                        provenance.exclude_manual_partner_supplements(BucketFile.source_detail),
                         # A document that just failed above may have no
                         # analysis at this version either; it waits for the
                         # next pass rather than being tried twice in this one.

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sqlalchemy import or_
+
 # --- how a file was started ---------------------------------------------------
 
 #: Every way a lead or client file comes into being.
@@ -201,3 +203,8 @@ def is_internal_package_output(row) -> bool:
 def is_manual_partner_supplement(row) -> bool:
     """A partner supplemental upload awaits manual review by QC."""
     return (getattr(row, "source_detail", None) or "").startswith(PARTNER_FILE_SUPPLEMENT_PREFIX)
+
+
+def exclude_manual_partner_supplements(source_detail):
+    """Exclude supplemental attachments from the automatic document pipeline."""
+    return or_(source_detail.is_(None), ~source_detail.startswith(PARTNER_FILE_SUPPLEMENT_PREFIX, autoescape=True))

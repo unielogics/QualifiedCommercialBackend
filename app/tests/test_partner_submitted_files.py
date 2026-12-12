@@ -1,13 +1,15 @@
 """Exact firm submission reads and supplemental room evidence."""
 # ruff: noqa: F811
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import func, select
 
+from app.dealer_os.router import _ingest_bucket_file_core
 from app.enums import Role
 from app.models.application_profile import ApplicationProfile
 from app.models.bucket import BucketFile, BucketNote
@@ -16,6 +18,7 @@ from app.models.partner_file_comment import PartnerFileComment
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.models.tax_partner_application import TaxPartnerApplicationDraft, TaxPartnerConsent
 from app.routers import buckets, dealer_ai_intake
+from app.schemas.bucket import BucketUploadComplete
 from app.schemas.partner_client_authority import AuthorityEvidenceWrite
 from app.services import (
     bucket_ai,
@@ -192,6 +195,33 @@ async def test_append_seals_document_and_retries_without_another_intake(db, monk
     assert await db.scalar(select(func.count()).select_from(Intake)) == 2
     assert await bucket_ai.analyze_bucket_file(db, saved) is None
     analysis.assert_not_awaited()
+    with pytest.raises(HTTPException, match="404"):
+        await _ingest_bucket_file_core(db, SimpleNamespace(bucket_id=intake.bucket_id), saved.id)
+
+
+@pytest.mark.parametrize("public", [True, False])
+async def test_room_completion_cannot_complete_a_pending_firm_supplement(monkeypatch, public):
+    bucket_id = uuid4()
+    link = SimpleNamespace(id=uuid4(), bucket_id=bucket_id, recipient_name="Client", recipient_email="client@example.test")
+    file = SimpleNamespace(
+        id=uuid4(), bucket_id=bucket_id, upload_link_id=link.id if public else None, deleted_at=None, status="uploading",
+        source_detail=partner_submitted_files.supplement_source(uuid4(), uuid4()),
+    )
+    session = SimpleNamespace(get=AsyncMock(return_value=file), commit=AsyncMock())
+    validate = AsyncMock()
+    monkeypatch.setattr(buckets, "_validate_completed_bucket_file", validate)
+    monkeypatch.setattr(buckets, "_log", AsyncMock())
+    monkeypatch.setattr(buckets, "_load_upload_link_or_404", AsyncMock(return_value=link))
+    monkeypatch.setattr(buckets, "_load_bucket_or_404", AsyncMock())
+    monkeypatch.setattr("app.services.arf_channel.require_bucket_hosted_permission", AsyncMock())
+    payload = BucketUploadComplete(file_id=file.id)
+    with pytest.raises(HTTPException, match="404"):
+        if public:
+            await buckets.request_upload_complete("test", payload, BackgroundTasks(), None, session)
+        else:
+            await buckets.admin_upload_complete(bucket_id, payload, BackgroundTasks(), None, SimpleNamespace(), session)
+    validate.assert_not_awaited()
+    assert file.status == "uploading"
 
 
 async def test_tax_upload_checks_exact_current_consent_again_at_completion(db, monkeypatch):
