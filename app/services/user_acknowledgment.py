@@ -31,7 +31,7 @@ from uuid import UUID
 from sqlalchemy import Select, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.enums import ContractSubjectType, ContractType, Role
+from app.enums import ContractType, Role
 from app.models.contract_agreement import ContractAgreement
 from app.models.legal_acceptance import LegalAcceptance
 from app.models.referral_partner_company import KIND_HOUSE, ReferralPartnerCompany
@@ -152,14 +152,14 @@ async def company_agreement_on_file(db: AsyncSession, user: Any) -> CompanyAgree
     company = await db.get(ReferralPartnerCompany, company_id)
     if company is None or getattr(company, "kind", None) == KIND_HOUSE:
         return None
+    from app.services.accounting_firm_agreements import signed_company_scope
+
     agreement = (
         await db.execute(
             select(ContractAgreement)
             .where(
-                ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION,
-                ContractAgreement.subject_type == ContractSubjectType.COMPANY,
                 ContractAgreement.subject_id == company.id,
-                ContractAgreement.signed_at.is_not(None),
+                signed_company_scope(),
             )
             .order_by(ContractAgreement.created_at.desc())
             .limit(1)
