@@ -1,0 +1,113 @@
+"""Staged UltraFlex completion with synthetic evidence and no provider traffic."""
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func, select
+
+from app.models.bucket import BucketFile, BucketRequestedDocument
+from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.routers import ultraflex_application as routes
+from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
+from app.tests.test_quidity_submissions import application
+from app.tests.test_ultraflex_sessions import (
+    PIN,
+    URL,
+    browser,
+    database,  # noqa: F401 - pytest fixture
+    staged_app,  # noqa: F401 - pytest fixture
+    start,
+    verify,
+)
+
+
+def test_two_hour_eastern_deadline_counts_only_open_time():
+    eastern = ZoneInfo("America/New_York")
+    friday = datetime(2026, 3, 6, 17, 30, tzinfo=eastern)
+    deadline = decision_deadline(friday)
+    assert deadline == datetime(2026, 3, 9, 14, 30, tzinfo=UTC)
+    assert remaining_business_seconds(friday, deadline) == 7200
+    assert remaining_business_seconds(datetime(2026, 3, 7, 12, tzinfo=eastern), deadline) == 5400
+    assert remaining_business_seconds(deadline, deadline) == 0
+    assert decision_deadline(datetime(2026, 12, 14, 8, 59, tzinfo=eastern)).astimezone(eastern).hour == 11
+
+
+async def _set_uploads(db, intake, owner_id, statements=3):
+    statement = BucketRequestedDocument(bucket_id=intake.bucket_id, name="Bank statements",
+        category="bank_statement", requirement_key=routes.STATEMENT, allow_multiple_files=True)
+    license_slot = BucketRequestedDocument(bucket_id=intake.bucket_id, name="Front of driver's license",
+        category="identity", requirement_key=routes.OWNER_LICENSE + owner_id)
+    db.add_all([statement, license_slot])
+    await db.flush()
+    for index in range(statements + 1):
+        is_statement = index < statements
+        identifier = uuid4()
+        db.add(BucketFile(
+            id=identifier, bucket_id=intake.bucket_id, source_kind="public_form", source_detail=routes.SOURCE,
+            requested_document_id=statement.id if is_statement else license_slot.id,
+            file_name=f"fixture-{index}.pdf", s3_key=f"synthetic/{identifier}.pdf",
+            content_type="application/pdf", content_hash=f"{index + 1:064x}", size_bytes=128, status="uploaded",
+        ))
+    await db.commit()
+
+
+async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(staged_app, monkeypatch):  # noqa: F811
+    app, db, _, deliveries = staged_app
+    app.include_router(routes.router, prefix="/api/v1/public/small-business-loans")
+    monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(
+        ultraflex_staged_enabled=True, quidity_public_enabled=True,
+        ultraflex_decision_sla_enabled=True, ultraflex_soft_pull_confirmed=False,
+    ))
+    monkeypatch.setattr(routes.quidity_client, "environment", lambda: "sandbox")
+    monkeypatch.setattr(routes.quidity_client, "configured", lambda: True)
+    monkeypatch.setattr(routes.business_ein, "record_application", AsyncMock())
+    monkeypatch.setattr(routes, "_check_bank", AsyncMock(return_value=(
+        "prequalified", {"assessment": {"selected_account_key": "verified"}, "policy": {"bank": {"required_periods": 3}}},
+    )))
+    monkeypatch.setattr(routes, "_eligible_delivery_files", AsyncMock(return_value=[{"file_id": "verified-source"}]))
+    enqueue = AsyncMock(return_value=SimpleNamespace(status="queued", reference_id=None))
+    monkeypatch.setattr(routes.quidity_submissions, "enqueue", enqueue)
+    monkeypatch.setattr(routes.quidity_submissions, "latest", AsyncMock(return_value=None))
+
+    async with browser(app) as client:
+        assert (await client.get(f"{URL}/status")).status_code == 401
+        first = await start(client)
+        assert first.status_code == 200, first.text
+        assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
+        assert (await client.get(f"{URL}/status")).status_code == 403
+        await verify(client, deliveries, "sms")
+        await verify(client, deliveries, "email")
+        pin = await client.post(f"{URL}/pin", json={"pin": PIN})
+        assert pin.status_code == 200, pin.text
+        data = application()
+        data["contact"] = {"first_name": "Test", "last_name": "Applicant", "phone": "2025550104"}
+        data["loan"]["amount_requested"] = 75000
+        state = await client.patch(URL, json={"revision": pin.json()["revision"], "owners": [{
+            "first_name": data["owners"][0]["first_name"], "last_name": data["owners"][0]["last_name"],
+            "email": data["owners"][0]["email"], "phone": data["owners"][0]["phone"], "ownership_percentage": 100,
+        }]})
+        assert state.status_code == 200, state.text
+        owner_id = state.json()["owners"][0]["id"]
+        final = {"revision": state.json()["revision"], "application": data, "owner_ids": [owner_id],
+            "quidity_environment": "sandbox", "credit_consent": True, "quidity_consent": True}
+        with monkeypatch.context() as saved:
+            saved.setattr(routes, "read_tax_id", AsyncMock(return_value="987654324"))
+            mismatch = await client.post(f"{URL}/submit", json=final)
+            assert mismatch.status_code == 409 and "saved EIN" in mismatch.text
+            assert "987654324" not in mismatch.text
+        rejected = await client.post(f"{URL}/submit", json=final)
+        assert rejected.status_code == 422 and "license" in rejected.text
+        enqueue.assert_not_awaited()
+        intake = await db.scalar(select(PublicUnderwritingIntake))
+        await _set_uploads(db, intake, owner_id)
+        submitted = await client.post(f"{URL}/submit", json=final)
+        assert submitted.status_code == 200, submitted.text
+        assert submitted.json()["bank_outcome"] == "prequalified"
+        assert submitted.json()["review"]["target_at"]
+        assert (await client.post(f"{URL}/submit", json=final)).status_code == 200
+        assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
+        enqueue.assert_awaited_once()
+        assert enqueue.call_args.kwargs["initial_file_ids"] == ["verified-source"]

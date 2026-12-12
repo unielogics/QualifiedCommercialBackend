@@ -29,7 +29,14 @@ def response_context(monkeypatch):
     profile = SimpleNamespace(id=uuid4(), communication_locale="en")
     bucket = SimpleNamespace(name="Synthetic file", notes=[], requested_documents=[])
     intake = SimpleNamespace(id=uuid4(), bucket_id=uuid4(), bucket=bucket, latest_review=SimpleNamespace(),
-        bucket_upload_link=None, variant="business_v1", preferred_language="en", intake_state={})
+        bucket_upload_link=None, variant="business_v1", preferred_language="en", intake_state={
+            "deal_profile": {"project_type": "working capital"},
+            "ultraflex_draft_progress": {
+                "stage": "started", "last_saved_at": "2026-12-12T17:02:00+00:00", "email_verified": False,
+                "internal_audit": "staff progress internals",
+            },
+            "ultraflex_application": {"internal_audit": "underwriting internals"},
+        })
     db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: profile)))
     result = {"key_metrics": {"dscr": 9, "estimated_dscr": 9, "annual_ebitda": 999999},
         "summary": "Historical AI narrative", "booking_recommended": True}
@@ -37,7 +44,7 @@ def response_context(monkeypatch):
         "_is_main_street_equipment_intake": False, "_is_main_street_mca_intake": False,
         "_call_booked": False, "_active_files": [], "_lead_result": result,
         "_latest_result_for_intake": result, "_years_in_business": 4,
-        "_client_safe_intake_state": {}, "_client_credit_check": {},
+        "_client_credit_check": {},
         "_message_for_widget": "Ready", "_format_review_update": "Current result",
         "_widget_for_type": {},
         "upload_link_visible_summary": {"summary": "Reviewed summary"},
@@ -87,6 +94,12 @@ async def test_lightweight_operator_open_skips_all_three_derived_workloads(respo
     assert response["ai_summary"] is None
     assert response["intake"].result_snapshot["key_metrics"]["dscr"] is None
     assert response["intake"].result_snapshot["key_metrics"]["annual_ebitda"] is None
+    assert response["intake"].intake_state == {
+        "deal_profile": intake.intake_state["deal_profile"],
+        "ultraflex_draft_progress": {
+            "stage": "started", "last_saved_at": "2026-12-12T17:02:00+00:00", "email_verified": False,
+        },
+    }
     assert "load separately" in response["assistant_message"]
     assert core._artifact_read.call_args.kwargs["current_input_fingerprint"] is None
     assert historical == before, "The stored historical review must not be rewritten"
@@ -101,6 +114,7 @@ async def test_default_full_operator_response_still_validates_current_financials
     fingerprint.assert_awaited_once()
     assert response["derived_pending"] is False
     assert response["latest_review"] is not None
+    assert response["intake"].intake_state["ultraflex_draft_progress"]["stage"] == "started"
     assert core._artifact_read.call_args.kwargs["current_input_fingerprint"] == "current-fingerprint"
 
 
@@ -114,6 +128,7 @@ async def test_public_room_cannot_switch_to_operator_shell_or_receive_profile_id
     fingerprint.assert_not_awaited()
     assert response["derived_pending"] is False
     assert response["application_profile_id"] is None
+    assert response["intake"].intake_state == {"deal_profile": intake.intake_state["deal_profile"]}
 
 
 @pytest.mark.asyncio
@@ -131,6 +146,7 @@ async def test_admin_lightweight_route_preserves_access_and_seen_write(monkeypat
     load.assert_awaited_once_with(db, intake.id)
     seen.assert_awaited_once_with(db, user, intake.id)
     assert respond.call_args.kwargs["include_derived"] is False
+    assert respond.call_args.kwargs["include_management"] is True
 
 
 @pytest.mark.asyncio
@@ -145,6 +161,7 @@ async def test_broker_lightweight_route_retains_ownership_and_partner_gate(monke
     require.assert_awaited_once_with(user, db)
     load.assert_awaited_once_with(db, user, intake.id)
     assert respond.call_args.kwargs["include_derived"] is False
+    assert not respond.call_args.kwargs.get("include_management")
 
 
 @pytest.mark.asyncio

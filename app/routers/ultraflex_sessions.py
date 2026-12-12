@@ -1,0 +1,114 @@
+"""Start, save and recover a protected UltraFlex application."""
+
+# ruff: noqa: B008
+
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import get_db
+from app.schemas.ultraflex_draft import (
+    ConfirmResume,
+    ConfirmVerification,
+    ResumeDraft,
+    SaveDraft,
+    SendVerification,
+    SetPin,
+    StartDraft,
+)
+from app.services import ultraflex_sessions as service
+
+_NO_CACHE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+_BODY_LIMIT = 65536
+
+
+class PrivateDraftRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def guarded(request: Request):
+            try:
+                service.require_enabled()
+                service.require_origin(request)
+                if request.method in {"POST", "PATCH"}:
+                    limit = _BODY_LIMIT
+                    receive = request.receive
+
+                    async def limited_receive():
+                        nonlocal limit
+                        message = await receive()
+                        limit -= len(message.get("body", b""))
+                        if limit < 0:
+                            raise HTTPException(413, "The request is too large.")
+                        return message
+
+                    request = Request(request.scope, receive=limited_receive)
+                response = await handler(request)
+            except RequestValidationError:
+                response = JSONResponse({"detail": "Check the application fields and try again."}, status_code=422)
+            except HTTPException as exc:
+                response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+            response.headers.update(_NO_CACHE)
+            return response
+
+        return guarded
+
+
+router = APIRouter(prefix="/draft", tags=["ultraflex-draft"], route_class=PrivateDraftRoute)
+
+
+@router.post("/start")
+async def start(payload: StartDraft, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    draft = await service.start(db, request, response, payload)
+    await db.commit()
+    return service.public_state(draft)
+
+
+@router.get("")
+async def status(request: Request, db: AsyncSession = Depends(get_db)):
+    return await service.protected_state(db, await service.authorize(db, request))
+
+
+@router.patch("")
+async def save(payload: SaveDraft, request: Request, db: AsyncSession = Depends(get_db)):
+    draft = await service.save(db, await service.authorize(db, request, lock=True), payload)
+    await db.commit()
+    return service.public_state(draft)
+
+
+@router.post("/verification/send")
+async def send_code(payload: SendVerification, request: Request, db: AsyncSession = Depends(get_db)):
+    draft = await service.authorize(db, request, lock=True)
+    return {"challenge": await service.send_code(db, request, draft, payload.channel)}
+
+
+@router.post("/verification/confirm")
+async def confirm_code(payload: ConfirmVerification, request: Request, db: AsyncSession = Depends(get_db)):
+    draft = await service.authorize(db, request, lock=True)
+    await service.confirm_code(db, draft, payload.channel, payload.challenge, payload.code)
+    await db.commit()
+    return service.public_state(draft)
+
+
+@router.post("/pin")
+async def setup_pin(payload: SetPin, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    draft = await service.authorize(db, request, lock=True)
+    first_setup = draft.pin_configured_at is None
+    await service.setup_pin(db, draft, response, payload.pin.get_secret_value())
+    await db.commit()
+    return await service.protected_state(db, draft) if first_setup else service.public_state(draft)
+
+
+@router.post("/resume")
+async def resume(payload: ResumeDraft, request: Request, background: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+    return {"challenge": await service.resume(db, request, payload.email, background)}
+
+
+@router.post("/resume/confirm")
+async def confirm_resume(payload: ConfirmResume, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
+    draft = await service.confirm_resume(db, request, response, payload.challenge, payload.code,
+                                         payload.pin.get_secret_value() if payload.pin is not None else None)
+    await db.commit()
+    return service.public_state(draft)

@@ -937,7 +937,7 @@ def _split_name(name: str) -> tuple[str, str]:
 
 
 async def provision_profile_for_intake(
-    db: AsyncSession, intake: PublicUnderwritingIntake
+    db: AsyncSession, intake: PublicUnderwritingIntake, *, seed_primary_owner: bool = True
 ) -> ApplicationProfile:
     """The application profile for an AI-intake file, created if missing.
 
@@ -1028,7 +1028,8 @@ async def provision_profile_for_intake(
             raise
         return existing
 
-    await _seed_primary_owner(db, profile, intake=intake)
+    if seed_primary_owner:
+        await _seed_primary_owner(db, profile, intake=intake)
     from app.services.fee_pricing_policy import seed_default_origination
     seed_default_origination(profile)
     await ensure_supporting_document_group(db, profile)

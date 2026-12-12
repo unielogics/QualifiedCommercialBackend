@@ -1,0 +1,422 @@
+"""Exercise the protected staged application without any external delivery or lender calls."""
+
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from fastapi import FastAPI, Request
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
+
+from app.db import get_db
+from app.enums import Role
+from app.models.application_profile import ApplicationProfile
+from app.models.bucket import BucketFile, BucketRequestedDocument, BucketUploadLink
+from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.models.quidity_submission import QuiditySubmission
+from app.models.ultraflex_draft import UltraFlexDraft
+from app.routers import dealer_ai_intake, operator_files
+from app.routers import ultraflex_application as application_routes
+from app.routers import ultraflex_owners as owner_routes
+from app.routers import ultraflex_sessions as routes
+from app.services import ultraflex_owner_authorizations as authorizations
+from app.services import ultraflex_sessions as service
+from app.services import ultraflex_tax_id as tax_ids
+from app.services import ultraflex_verification as verification
+from app.tests._sqlite_schema import sqlite_session, sqlite_template
+
+URL = f"/api/v1{service.PREFIX}"
+ORIGIN = "https://qualifiedcommercial.com"
+PIN = "046297"
+CONTACT = {"full_name": "Test Applicant", "email": "applicant@example.com", "phone": "+1 (202) 555-0104"}
+
+
+@pytest.fixture(scope="module")
+def database(tmp_path_factory):
+    return sqlite_template(tmp_path_factory, "ultraflex_sessions")
+
+
+@pytest.fixture
+async def staged_app(database, tmp_path, monkeypatch):
+    settings = SimpleNamespace(ultraflex_staged_enabled=True, resource_marketing_url=ORIGIN)
+    monkeypatch.setattr(service, "get_settings", lambda: settings)
+    monkeypatch.setattr(verification, "_secret", lambda: b"synthetic-ultraflex-secret")
+    monkeypatch.setattr(verification, "reserve_rate", AsyncMock())  # Postgres JSONB existence operator.
+    deliveries = AsyncMock(return_value=True)
+    monkeypatch.setattr(verification, "deliver", deliveries)
+    monkeypatch.setattr(service.client_room, "_encrypt_fernet", lambda _pin: "encrypted-test-pin")
+    async with sqlite_session(database, tmp_path) as db:
+        async def session():
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+        app = FastAPI()
+        app.dependency_overrides[get_db] = session
+        app.include_router(routes.router, prefix="/api/v1/public/small-business-loans")
+        app.include_router(owner_routes.router, prefix="/api/v1/public/small-business-loans")
+        yield app, db, settings, deliveries
+
+
+def browser(app):
+    return AsyncClient(transport=ASGITransport(app), base_url="https://api.qualifiedcommercial.com",
+                       headers={"Origin": ORIGIN})
+
+
+async def start(client):
+    return await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True})
+
+
+async def verify(client, deliveries, channel):
+    issued = await client.post(f"{URL}/verification/send", json={"channel": channel})
+    assert issued.status_code == 200, issued.text
+    request = {"channel": channel, "challenge": issued.json()["challenge"], "code": deliveries.call_args.args[-1]}
+    assert request["code"] not in issued.text
+    confirmed = await client.post(f"{URL}/verification/confirm", json=request)
+    assert confirmed.status_code == 200, confirmed.text
+    assert (await client.post(f"{URL}/verification/confirm", json=request)).status_code == 403
+    return confirmed.json()
+
+
+async def test_contact_verification_setup_autosave_recovery_and_revocation(staged_app):
+    app, db, _, deliveries = staged_app
+    async with browser(app) as client, browser(app) as new_browser:
+        started = await start(client)
+        assert started.status_code == 200, started.text
+        state = started.json()
+        assert state["stage"] == "verification" and not state["banking_ready"]
+        cookie = started.headers["set-cookie"]
+        assert all(flag in cookie for flag in ("HttpOnly", "Secure", "SameSite=lax"))
+        initial_cookie = client.cookies[service.COOKIE]
+        assert initial_cookie not in started.text
+        assert (await new_browser.get(URL)).status_code == 401
+        assert (await client.post(f"{URL}/pin", json={"pin": PIN})).status_code == 403
+        assert (await db.scalar(select(func.count()).select_from(BucketUploadLink))) == 0
+        opened = await db.scalar(select(PublicUnderwritingIntake))
+        assert opened.outcome_status == "screening"
+        assert opened.intake_state[service.PROGRESS_KEY]["stage"] == "started"
+        assert opened.intake_state[service.PROGRESS_KEY]["email_verified"] is False
+        assert (await start(client)).status_code == 200
+        assert (await start(new_browser)).status_code == 409
+        deliveries.assert_not_called()
+
+        details = {"revision": state["revision"], "business": {"legal_name": "Synthetic LLC", "website": "example.com"},
+                   "loan": {"amount_requested": 75_000, "purpose": "expansion"}}
+        response = await client.patch(URL, json=details)
+        assert response.status_code == 200, response.text
+        assert response.json()["business"]["website"] == "https://example.com"
+        assert not response.json()["business_confirmed"]
+        assert (await client.patch(URL, json=details)).status_code == 409
+        staff_rows = await operator_files._intake_rows(SimpleNamespace(role=Role.SUPER_ADMIN), db)
+        assert len(staff_rows) == 1
+        assert staff_rows[0].source_id == opened.id
+        assert staff_rows[0].title == "Synthetic LLC"
+        assert staff_rows[0].subtitle == "UltraFlex application in progress"
+        assert staff_rows[0].amount == 75000
+        confirmed = await client.patch(URL, json={"revision": response.json()["revision"],
+            "business_confirmed": True, "business": {**details["business"], "entity_type": "llc",
+                "address": {"line1": "1 Test Street", "city": "Orlando", "state": "FL", "zip": "32801"}},
+        })
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["business_confirmed"]
+        assert opened.intake_state[service.PROGRESS_KEY]["stage"] == "verification"
+
+        phone_only = await verify(client, deliveries, "sms")
+        assert phone_only["verification"] == {"email_verified": False, "sms_verified": True}
+        assert not phone_only["banking_ready"]
+        assert (await client.post(f"{URL}/pin", json={"pin": PIN})).status_code == 403
+        verified = await verify(client, deliveries, "email")
+        assert verified["stage"] == "pin" and not verified["banking_ready"]
+        weak = await client.post(f"{URL}/pin", json={"pin": "123456"})
+        assert weak.status_code == 422 and "123456" not in weak.text
+        protected = await client.post(f"{URL}/pin", json={"pin": PIN})
+        assert protected.status_code == 200, protected.text
+        state = protected.json()
+        assert state["stage"] == "banking" and state["banking_ready"]
+        assert PIN not in protected.text and client.cookies[service.COOKIE] != initial_cookie
+        assert (await client.post(f"{URL}/pin", json={"pin": PIN})).status_code == 200
+        assert (await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake))) == 1
+        assert (await db.scalar(select(func.count()).select_from(ApplicationProfile))) == 1
+        assert (await db.scalar(select(func.count()).select_from(QuiditySubmission))) == 0
+
+        intake = await db.scalar(select(PublicUnderwritingIntake))
+        draft = await db.scalar(select(UltraFlexDraft))
+        assert intake.id == opened.id
+        assert intake.intake_state[service.PROGRESS_KEY]["pin_configured"] is True
+        assert intake.business_name == "Synthetic LLC"
+        draft.bank_qualified_at = datetime.now(UTC)
+        intake.intake_state = {**intake.intake_state, service.CASE_STATE_KEY: {"bank_outcome": "prequalified"}}
+        await db.commit()
+        renamed = await client.patch(URL, json={"revision": state["revision"],
+                                                "business": {"legal_name": "Revised Synthetic LLC"}})
+        assert renamed.status_code == 200, renamed.text
+        assert intake.business_name == "Revised Synthetic LLC"
+        assert draft.bank_qualified_at is None
+        assert "bank_outcome" not in intake.intake_state[service.CASE_STATE_KEY]
+        state = renamed.json()
+
+        owner = {"first_name": "Test", "last_name": "Applicant", "ownership_percentage": 100}
+        saved = await client.patch(URL, json={"revision": state["revision"], "owners": [owner]})
+        assert saved.status_code == 200, saved.text
+        saved_state = saved.json()
+        saved_owner_id = saved_state["owners"][0]["id"]
+        foreign = await client.patch(URL, json={"revision": saved_state["revision"],
+                                                "owners": [{**owner, "id": str(uuid4())}]})
+        assert foreign.status_code == 422
+        updated = await client.patch(URL, json={"revision": saved_state["revision"],
+                                                 "owners": [{**owner, "id": saved_owner_id, "first_name": "Updated"}]})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["owners"][0]["id"] == saved_owner_id
+
+        unrelated = await new_browser.post(f"{URL}/resume", json={"email": "unrelated@example.com"})
+        recovery = await new_browser.post(f"{URL}/resume", json={"email": CONTACT["email"]})
+        assert unrelated.status_code == recovery.status_code == 200
+        assert set(unrelated.json()) == set(recovery.json()) == {"challenge"}
+        payload = {"challenge": recovery.json()["challenge"], "code": deliveries.call_args.args[-1], "pin": PIN}
+        challenge_only = await new_browser.post(f"{URL}/resume/confirm", json={key: value for key, value in payload.items() if key != "pin"})
+        assert challenge_only.status_code == 409
+        assert challenge_only.json()["detail"]["code"] == "ultraflex_resume_pin_required"
+        forbidden = await new_browser.post(f"{URL}/resume/confirm", json={**payload, "pin": "045297"})
+        assert forbidden.status_code == 403 and "045297" not in forbidden.text
+        resumed = await new_browser.post(f"{URL}/resume/confirm", json=payload)
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["owners"][0]["id"] == saved_owner_id
+        assert resumed.json()["owners"][0]["first_name"] == "Updated"
+        assert (await new_browser.post(f"{URL}/resume/confirm", json=payload)).status_code == 403
+        assert (await client.get(URL)).status_code == 401
+
+        draft = await db.scalar(select(UltraFlexDraft))
+        draft.submitted_at = datetime.now(UTC)
+        await db.commit()
+        assert (await new_browser.get(URL)).json()["stage"] == "submitted"
+        assert (await new_browser.patch(URL, json={"revision": draft.revision, "owners": []})).status_code == 409
+        link = await db.get(BucketUploadLink, draft.room_link_id)
+        link.status = "revoked"
+        await db.commit()
+        assert (await new_browser.get(URL)).status_code == 409
+
+
+async def test_fail_closed_validation_and_session_expiry(staged_app):
+    app, db, settings, deliveries = staged_app
+    async with browser(app) as client:
+        settings.ultraflex_staged_enabled = False
+        assert (await start(client)).status_code == 404
+        settings.ultraflex_staged_enabled = True
+        assert (await client.post(f"{URL}/start", headers={"Origin": "https://untrusted.example"})).status_code == 403
+        body = deepcopy(CONTACT)
+        body["123-45-6789"] = "another private value"
+        rejected = await client.post(f"{URL}/start", json={"contact": body, "privacy_acknowledged": True})
+        assert rejected.status_code == 422
+        assert rejected.headers["cache-control"] == "no-store"
+        assert "123-45-6789" not in rejected.text and "another private value" not in rejected.text
+        too_large = await client.post(f"{URL}/start", json={"payload": "*" * 70000})
+        assert too_large.status_code == 413
+        assert (await start(client)).status_code == 200
+        draft = await db.scalar(select(UltraFlexDraft))
+        draft.session_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await db.commit()
+        assert (await client.get(URL)).status_code == 401
+        deliveries.assert_not_called()
+
+
+async def test_email_recovery_before_pin_requires_a_fresh_phone_check(staged_app):
+    app, db, _, deliveries = staged_app
+    async with browser(app) as client, browser(app) as new_browser:
+        assert (await start(client)).status_code == 200
+        original = await db.scalar(select(PublicUnderwritingIntake))
+        assert await verify(client, deliveries, "sms")
+        issued = await new_browser.post(f"{URL}/resume", json={"email": CONTACT["email"]})
+        assert issued.status_code == 200
+        resumed = await new_browser.post(f"{URL}/resume/confirm", json={
+            "challenge": issued.json()["challenge"], "code": deliveries.call_args.args[-1],
+        })
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["verification"] == {"email_verified": True, "sms_verified": False}
+        assert resumed.json()["stage"] == "verification" and not resumed.json()["banking_ready"]
+        assert original.intake_state[service.PROGRESS_KEY]["sms_verified"] is False
+        assert (await client.get(URL)).status_code == 401
+        assert (await new_browser.post(f"{URL}/pin", json={"pin": PIN})).status_code == 403
+        assert (await db.scalar(select(PublicUnderwritingIntake))).id == original.id
+
+
+async def test_saved_ein_is_encrypted_and_only_revealed_after_protected_access(staged_app, monkeypatch):
+    app, db, _, deliveries = staged_app
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    monkeypatch.setattr(tax_ids.secure_ssns, "_file_cipher", lambda *_args, **_kwargs: cipher)
+    ein = "181234567"
+    async with browser(app) as client, browser(app) as resumed_browser:
+        started = await start(client)
+        revision = started.json()["revision"]
+        rejected = await client.patch(URL, json={"revision": revision, "tax_id": "000000000"})
+        assert rejected.status_code == 422 and "000000000" not in rejected.text
+        saved = await client.patch(URL, json={
+            "revision": revision, "business": {"legal_name": "Synthetic LLC", "entity_type": "llc",
+                "address": {"line1": "100 Test Street", "city": "Austin", "state": "TX", "zip": "78701"}},
+            "business_confirmed": True, "tax_id": "18-1234567",
+        })
+        assert saved.status_code == 200, saved.text
+        assert "tax_id" not in saved.json() and "tax_id" not in (await client.get(URL)).json()
+        assert (await resumed_browser.get(URL)).status_code == 401
+        draft = await db.scalar(select(UltraFlexDraft))
+        intake = await db.scalar(select(PublicUnderwritingIntake))
+        encrypted = await db.scalar(select(UltraFlexDraft.encrypted_tax_id))
+        assert encrypted and ein.encode() not in encrypted
+        assert "tax_id" not in draft.business and ein not in str(intake.intake_state)
+
+        for channel in ("email", "sms"):
+            assert "tax_id" not in await verify(client, deliveries, channel)
+        assert "tax_id" not in (await client.get(URL)).json()
+        pin = await client.post(f"{URL}/pin", json={"pin": PIN})
+        assert pin.status_code == 200 and pin.headers["cache-control"] == "no-store"
+        assert pin.json()["tax_id"] == ein
+        assert "tax_id" not in (await client.post(f"{URL}/pin", json={"pin": PIN})).json()
+
+        recovery = await resumed_browser.post(f"{URL}/resume", json={"email": CONTACT["email"]})
+        resumed = await resumed_browser.post(f"{URL}/resume/confirm", json={
+            "challenge": recovery.json()["challenge"], "code": deliveries.call_args.args[-1], "pin": PIN,
+        })
+        assert resumed.status_code == 200 and "tax_id" not in resumed.json()
+        protected = await resumed_browser.get(URL)
+        assert protected.json()["tax_id"] == ein
+        assert (await client.get(URL)).status_code == 401
+
+        revised = await resumed_browser.patch(URL, json={"revision": protected.json()["revision"],
+                                                        "loan": {"amount_requested": 75000}})
+        assert revised.status_code == 200 and "tax_id" not in revised.json()
+        assert (await resumed_browser.get(URL)).json()["tax_id"] == ein
+
+        draft.encrypted_tax_id = encrypted[:-1] + bytes([encrypted[-1] ^ 1])
+        await db.commit()
+        unavailable = await resumed_browser.get(URL)
+        assert unavailable.status_code == 200 and unavailable.json()["tax_id_unavailable"] is True
+        assert "tax_id" not in unavailable.json()
+        assert unavailable.json()["business"]["legal_name"] == "Synthetic LLC"
+        cleared = await resumed_browser.patch(URL, json={"revision": revised.json()["revision"], "tax_id": None})
+        assert cleared.status_code == 200 and await db.scalar(select(UltraFlexDraft.encrypted_tax_id)) is None
+        assert "tax_id" not in (await resumed_browser.get(URL)).json()
+
+
+async def test_explicit_staff_resume_is_bound_to_one_saved_case(staged_app):
+    app, db, _, deliveries = staged_app
+    async with browser(app) as client, browser(app) as different, browser(app) as resumed_browser:
+        assert (await start(client)).status_code == 200
+        original = await db.scalar(select(UltraFlexDraft))
+        assert (await different.post(f"{URL}/start", json={
+            "contact": {**CONTACT, "phone": "2025550124"}, "privacy_acknowledged": True,
+        })).status_code == 200
+        deliveries.assert_not_called()
+        request = Request({"type": "http", "headers": [], "client": ("198.51.100.4", 1234)})
+        assert await service.request_staff_resume(db, request, original)
+        code = deliveries.call_args.args[-1]
+        challenge = deliveries.call_args.kwargs["resume_challenge"]
+        resumed = await resumed_browser.post(f"{URL}/resume/confirm", json={"challenge": challenge, "code": code})
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["contact"]["phone"] == "2025550104"
+        assert resumed.json()["verification"] == {"email_verified": True, "sms_verified": False}
+
+
+async def test_owner_invite_is_single_use_non_readable_and_bound_to_current_owner(staged_app, monkeypatch):
+    app, db, _, deliveries = staged_app
+    app.include_router(application_routes.router, prefix="/api/v1/public/small-business-loans")
+    outbox = AsyncMock(return_value=SimpleNamespace(ok=True))
+    monkeypatch.setattr(authorizations.outbox, "deliver_email", outbox)
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    monkeypatch.setattr(authorizations.secure_ssns, "_file_cipher", lambda *_args, **_kwargs: cipher)
+
+    async def fake_start(db, intake, payload, _request, *, upload_link, source_kind, source_detail, **_kwargs):
+        file = BucketFile(id=uuid4(), bucket_id=intake.bucket_id, upload_link_id=upload_link.id,
+                          requested_document_id=payload.requested_document_id, file_name=payload.file_name,
+                          upload_idempotency_key=payload.idempotency_key, content_type=payload.content_type,
+                          size_bytes=payload.size_bytes, s3_key="synthetic/license.png", status="uploading",
+                          source_kind=source_kind, source_detail=source_detail)
+        db.add(file)
+        await db.flush()
+        return SimpleNamespace(file_id=file.id, upload_url="https://storage.example/synthetic",
+                               required_headers={}, already_uploaded=False)
+
+    async def fake_complete(db, _intake, payload, _request, **_kwargs):
+        file = await db.get(BucketFile, payload.file_id)
+        file.status = "uploaded"
+
+    monkeypatch.setattr(dealer_ai_intake, "_start_upload", fake_start)
+    monkeypatch.setattr(dealer_ai_intake, "_complete_upload", fake_complete)
+    async with browser(app) as client, browser(app) as owner_browser:
+        assert (await start(client)).status_code == 200
+        await verify(client, deliveries, "email")
+        await verify(client, deliveries, "sms")
+        protected = await client.post(f"{URL}/pin", json={"pin": PIN})
+        details = {"first_name": "Another", "last_name": "Owner", "ownership_percentage": 40,
+                   "email": "second.owner@example.com", "phone": "2025550147"}
+        saved = await client.patch(URL, json={"revision": protected.json()["revision"], "owners": [details]})
+        state = saved.json()
+        owner_id = state["owners"][0]["id"]
+        foreign_invite = await owner_browser.post(f"{URL}/owners/{owner_id}/invite")
+        assert foreign_invite.status_code == 401
+        sent = await client.post(f"{URL}/owners/{owner_id}/invite")
+        assert sent.status_code == 200, sent.text
+        assert sent.json() == {"status": "invited"}
+        message = outbox.call_args.args[1]
+        assert message.to == details["email"]
+        token = message.secrets[0]
+        assert token in message.body_text and token not in sent.text
+        opened = await owner_browser.post(f"{URL}/owner/invitation", json={"token": token})
+        assert opened.status_code == 200 and opened.json()["first_name"] == details["first_name"]
+        assert opened.json()["license_uploaded"] is False
+        assert details["email"] not in opened.text
+        owner_payload = {"token": token, "date_of_birth": "1987-07-17", "ssn": "999-81-6789",
+                         "home_address": {"line1": "100 Test Street", "city": "Austin", "state": "TX", "zip": "78701"},
+                         "consent": True}
+        missing_license = await owner_browser.post(f"{URL}/owner/authorization", json=owner_payload)
+        assert missing_license.status_code == 422 and "license" in missing_license.text
+        assert "999-81-6789" not in missing_license.text
+        photo = await owner_browser.post(f"{URL}/owner/license/upload-init", json={
+            "token": token, "file_name": "front.png", "size_bytes": 128, "content_type": "image/png",
+            "idempotency_key": str(uuid4()),
+        })
+        assert photo.status_code == 200, photo.text
+        file_id = photo.json()["file_id"]
+        file = await db.get(BucketFile, UUID(file_id))
+        slot = await db.get(BucketRequestedDocument, file.requested_document_id)
+        assert slot.requirement_key == application_routes.OWNER_LICENSE + owner_id
+        different_slot = BucketRequestedDocument(bucket_id=file.bucket_id, name="Different owner's license",
+                                                 category="identity", requirement_key=application_routes.OWNER_LICENSE + str(uuid4()))
+        db.add(different_slot)
+        await db.flush()
+        other_file = BucketFile(id=uuid4(), bucket_id=file.bucket_id, upload_link_id=file.upload_link_id,
+                                requested_document_id=different_slot.id, file_name="foreign.png", content_type="image/png",
+                                size_bytes=128, s3_key="synthetic/other-license.png", status="uploading",
+                                source_kind="public_form", source_detail=application_routes.SOURCE)
+        db.add(other_file)
+        await db.commit()
+        assert (await owner_browser.post(f"{URL}/owner/license/complete", json={
+            "token": token, "file_id": str(other_file.id),
+        })).status_code == 404
+        assert (await owner_browser.post(f"{URL}/owner/license/complete", json={"token": token, "file_id": file_id})).status_code == 200
+        ready = await owner_browser.post(f"{URL}/owner/invitation", json={"token": token})
+        assert ready.json()["license_uploaded"] is True
+        accepted = await owner_browser.post(f"{URL}/owner/authorization", json=owner_payload)
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json() == {"authorized": True}
+        assert (await owner_browser.post(f"{URL}/owner/authorization", json=owner_payload)).status_code == 404
+        assert (await owner_browser.post(f"{URL}/owner/license/complete", json={"token": token, "file_id": file_id})).status_code == 404
+        assert (await owner_browser.get(URL)).status_code == 401
+        directory = await client.get(f"{URL}/owners/authorizations")
+        assert directory.json() == {"owners": [{"id": owner_id, "status": "authorized"}]}
+        borrower_state = await client.get(URL)
+        assert "999816789" not in borrower_state.text and "1987-07-17" not in borrower_state.text
+        draft = await db.scalar(select(UltraFlexDraft))
+        identity = await authorizations.identity_for(db, draft, UUID(owner_id))
+        assert identity["ssn"] == "999816789"
+        assert identity["home_address"] == owner_payload["home_address"]
+        saved = await client.patch(URL, json={"revision": state["revision"],
+                                              "owners": [{**details, "id": owner_id, "email": "changed@example.com"}]})
+        assert saved.status_code == 200
+        assert (await client.get(f"{URL}/owners/authorizations")).json()["owners"][0]["status"] == "not_invited"
+        assert await authorizations.identity_for(db, draft, UUID(owner_id)) is None

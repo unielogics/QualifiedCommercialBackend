@@ -2056,6 +2056,7 @@ class DealerIntakeResponse(BaseModel):
 
 class DealerAILeadRow(BaseModel):
     profile_id: UUID | None = None
+    ultraflex_progress_stage: str | None = None
     projected_fee_economics: ProjectedFeeEconomics | None = None
     closing_milestone: ClosingMilestone | None = None
     id: UUID
@@ -7717,6 +7718,19 @@ def _client_safe_intake_state(state: Any) -> dict[str, Any] | None:
     return safe or None
 
 
+def _staff_intake_state(state: Any) -> dict[str, Any] | None:
+    safe = _client_safe_intake_state(state)
+    progress = state.get("ultraflex_draft_progress") if isinstance(state, dict) else None
+    if not isinstance(progress, dict):
+        return safe
+    visible_fields = (
+        "stage", "last_saved_at", "email_verified", "sms_verified", "pin_configured",
+        "annual_revenue", "use_of_funds",
+    )
+    staff_progress = {key: progress[key] for key in visible_fields if key in progress}
+    return {**(safe or {}), "ultraflex_draft_progress": staff_progress} if staff_progress else safe
+
+
 def _client_safe_result(result: Any) -> Any:
     """Strip internal underwriter-only fields from an AI review result before
     it reaches a public/uploader response. The dealer intelligence panel shows
@@ -7934,7 +7948,10 @@ async def _response(
     intake_read.bucket_name = intake.bucket.name
     # Redact internal-only data from the public/uploader payload. The dealer
     # sees only whitelisted intake_state keys and a sanitized review result.
-    intake_read.intake_state = _client_safe_intake_state(intake.intake_state)
+    intake_read.intake_state = (
+        _staff_intake_state(intake.intake_state)
+        if include_management else _client_safe_intake_state(intake.intake_state)
+    )
     if include_management or admin_thread:
         intake_read.personal_use_review = business_purpose.desk_read(intake)
     intake_read.result_snapshot = _client_safe_result(current_result_projection if current_result_projection is not None else _latest_result_for_intake(intake))
@@ -9297,6 +9314,7 @@ def _lead_row(
     )
     return DealerAILeadRow(
         id=intake.id,
+        ultraflex_progress_stage=(_intake_state(intake).get("ultraflex_draft_progress") or {}).get("stage"),
         requested_program_name=primary_program.get("name"),
         requested_program_names=[item["name"] for item in requested_programs if item.get("name")],
         requested_program_keys=[item["program_key"] for item in requested_programs if item.get("program_key")],
