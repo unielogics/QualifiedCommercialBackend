@@ -142,6 +142,7 @@ def public_state(draft):
     business_confirmed = business.pop("confirmed", False)
     return {
         "revision": draft.revision, "stage": stage, "locale": draft.locale,
+        "applicant_role": draft.applicant_role,
         "contact": {"email": draft.email, "phone": draft.phone, "full_name": draft.full_name},
         "verification": {"email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at)},
         "pin_configured": pin_ready, "banking_ready": contacts_ready and pin_ready,
@@ -193,6 +194,7 @@ async def sync_progress(db, draft, *, intake=None):
         stage = "started"
     intake.intake_state = {**stored, PROGRESS_KEY: {
         "stage": stage, "last_saved_at": now.isoformat(), "abandonment_after": draft.expires_at.isoformat(),
+        "applicant_role": state["applicant_role"],
         **state["verification"], "pin_configured": state["pin_configured"],
         "annual_revenue": state["loan"].get("annual_revenue"),
         "use_of_funds": state["loan"].get("use_of_funds") or [],
@@ -236,6 +238,7 @@ async def start(db, request, response, payload: StartDraft):
     await _claim_contact_pair(db, payload.contact.email, payload.contact.phone)
     draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
                           full_name=payload.contact.full_name, locale=payload.locale,
+                          applicant_role=payload.applicant_role,
                           expires_at=datetime.now(UTC) + DRAFT_TTL)
     _rotate_session(draft, response, protected=False)
     db.add(draft)
@@ -294,6 +297,10 @@ async def save(db, draft, payload: SaveDraft):
     intake = await _active_intake(db, draft, lock=True)
     if ((intake.intake_state or {}).get(CASE_STATE_KEY) or {}).get("enhanced_program"):
         raise HTTPException(409, "Continue your application in its secure file room.")
+    if payload.applicant_role is not None and payload.applicant_role != draft.applicant_role:
+        if draft.applicant_role is not None or draft.owners:
+            raise HTTPException(409, "The applicant role is locked to this application.")
+        draft.applicant_role = payload.applicant_role
     if payload.contact is not None:
         await _save_contact(db, draft, payload.contact)
         intake.email, intake.phone, intake.full_name = draft.email, draft.phone, draft.full_name

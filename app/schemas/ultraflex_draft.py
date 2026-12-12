@@ -25,6 +25,7 @@ from app.schemas.quidity_submission import (
 from app.services.business_profile import normalize_website
 
 Channel = Literal["email", "sms"]
+ApplicantRole = Literal["owner", "representative"]
 Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{32}$")]
 SixDigits = Annotated[str, StringConstraints(pattern=r"^[0-9]{6}$")]
 
@@ -111,6 +112,7 @@ class DraftOwner(StrictModel):
 class StartDraft(StrictModel):
     contact: DraftContact
     locale: Literal["en", "es"] = "en"
+    applicant_role: ApplicantRole | None = None
     privacy_acknowledged: Literal[True]
 
     @model_validator(mode="after")
@@ -122,6 +124,7 @@ class StartDraft(StrictModel):
 
 class SaveDraft(StrictModel):
     revision: int = Field(ge=1)
+    applicant_role: ApplicantRole | None = None
     contact: DraftContact | None = None
     business: DraftBusiness | None = None
     business_confirmed: Literal[True] | None = None

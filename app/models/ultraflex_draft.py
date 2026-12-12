@@ -21,6 +21,7 @@ class UltraFlexDraft(TimestampMixin, Base):
     phone: Mapped[str] = mapped_column(String(10))
     full_name: Mapped[str | None] = mapped_column(String(160))
     locale: Mapped[str] = mapped_column(String(2))
+    applicant_role: Mapped[str | None] = mapped_column(String(14))
     revision: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
     session_hash: Mapped[str] = mapped_column(String(64), unique=True)
