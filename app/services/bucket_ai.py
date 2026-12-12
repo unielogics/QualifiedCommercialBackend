@@ -2049,6 +2049,8 @@ def _s3_client():
 
 
 def _fetch_file(file: BucketFile) -> tuple[bytes, str] | None:
+    if provenance.is_manual_partner_supplement(file):
+        return None
     settings = get_settings()
     if not settings.s3_bucket:
         return None
@@ -3244,7 +3246,7 @@ async def analyze_bucket_file(
 
     if not await staged_promoted_source_authorized(db, file):
         return None
-    if provenance.is_internal_package_output(file):
+    if provenance.is_internal_package_output(file) or provenance.is_manual_partner_supplement(file):
         # This PDF was produced from evidence by the underwriting pipeline; it
         # must never be analyzed as new evidence or consume another model call.
         return None
@@ -3671,7 +3673,9 @@ async def run_bucket_ai_review(db: AsyncSession, review_id: UUID) -> BucketAIRev
     # Generated executive summaries and lender packages are outputs of this
     # review pipeline, never source evidence. Feeding them back into a later
     # review creates circular citations and can double-count financial facts.
-    files = [file for file in files if not provenance.is_internal_package_output(file)]
+    files = [file for file in files if not (
+        provenance.is_internal_package_output(file) or provenance.is_manual_partner_supplement(file)
+    )]
     from app.services.financial_workspace import filter_current_files
     files = await filter_current_files(db, files, include_pending_document_versions=True)
     # The fingerprint of what this review reads, so the automatic review can
@@ -4123,6 +4127,8 @@ async def enqueue_file_analysis(db: AsyncSession, file: BucketFile, *, force: bo
     'pending' hash; drain_file_analyses re-keys the row to the real hash when it
     runs analyze_bucket_file.
     """
+    if provenance.is_manual_partner_supplement(file):
+        return
     # A placeholder the drain has taken keeps status "pending" under a
     # "consumed:" hash (bucket history is never deleted); it is not in flight.
     # Only a live placeholder or a running analysis blocks a new queue entry,
@@ -4546,6 +4552,10 @@ async def drain_file_analyses(db: AsyncSession, *, limit: int = 5) -> int:
                         BucketFile.deleted_at.is_(None),
                         latest_document_file_clause(BucketFile.id),
                         ~current_analysis,
+                        or_(
+                            BucketFile.source_detail.is_(None),
+                            ~BucketFile.source_detail.startswith(provenance.PARTNER_FILE_SUPPLEMENT_PREFIX, autoescape=True),
+                        ),
                         # A document that just failed above may have no
                         # analysis at this version either; it waits for the
                         # next pass rather than being tried twice in this one.
@@ -5523,7 +5533,10 @@ async def _chat_context(
             from app.services.operator_file_links import selected_files_for_intake
 
             linked_files = await selected_files_for_intake(db, intake_id)
-        visible_files = list({file.id: file for file in [*primary_files, *linked_files]}.values())
+        visible_files = list({
+            file.id: file for file in [*primary_files, *linked_files]
+            if not provenance.is_manual_partner_supplement(file)
+        }.values())
         from app.services.financial_workspace import filter_current_files
         visible_files = await filter_current_files(db, visible_files)
         review = await latest_review(db, bucket.id)
@@ -5571,7 +5584,10 @@ async def _chat_context(
         evidence_map = latest_result.get("document_evidence_map") if latest_result else None
         from app.services.financial_workspace import filter_current_files
 
-        current_uploaded = await filter_current_files(db, [file for file in bucket.files if file.status == "uploaded" and file.deleted_at is None and not provenance.is_internal_package_output(file)])
+        current_uploaded = await filter_current_files(db, [
+            file for file in bucket.files if file.status == "uploaded" and file.deleted_at is None
+            and not provenance.is_internal_package_output(file) and not provenance.is_manual_partner_supplement(file)
+        ])
         if readiness_profile is None:
             base["financial_versions"] = await current_version_context(db, visible_file_ids={file.id for file in current_uploaded}, client_safe=True)
         return {
@@ -5616,7 +5632,10 @@ async def _chat_context(
         public_review_type = public_ai_context.get("review_type") if public_ai_context else None
         from app.services.financial_workspace import filter_current_files
 
-        current_shared = await filter_current_files(db, [file for file in share.files if file.status == "uploaded" and file.deleted_at is None])
+        current_shared = await filter_current_files(db, [
+            file for file in share.files if file.status == "uploaded" and file.deleted_at is None
+            and not provenance.is_manual_partner_supplement(file)
+        ])
         scoped_versions = await current_version_context(db, visible_file_ids={file.id for file in current_shared})
         return {
             **base,
@@ -5650,7 +5669,7 @@ async def _chat_context(
         )
         visible_files = [
             file for file in files
-            if file.status == "uploaded" and file.deleted_at is None
+            if file.status == "uploaded" and file.deleted_at is None and not provenance.is_manual_partner_supplement(file)
         ]
         from app.services.financial_workspace import filter_current_files
         visible_files = await filter_current_files(db, visible_files)

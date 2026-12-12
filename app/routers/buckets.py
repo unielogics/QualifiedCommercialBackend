@@ -2750,6 +2750,8 @@ async def _reconcile_completed_bucket_file(
     actor_email: str,
 ) -> None:
     """Expand archives and queue every resulting file through one upload path."""
+    if provenance.is_manual_partner_supplement(file):
+        return
     from app.services.bucket_ai import enqueue_file_analysis
     from app.services.bucket_evidence import reconcile_uploaded_file
 

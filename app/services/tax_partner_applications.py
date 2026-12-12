@@ -30,6 +30,7 @@ from app.schemas.tax_partner_application import CONSENT_TEXT, CONSENT_VERSION, A
 from app.services import middesk_prefill
 from app.services import partner_workspace as partners
 from app.services import tax_application_storage as storage
+from app.services.tax_application_prefill import document_category
 
 DESK = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
 
@@ -151,6 +152,10 @@ async def read_row(db, row, *, redacted=False):
         "files": [{"id": file.id, "file_name": file.file_name, "content_type": file.content_type,
             "size_bytes": file.size_bytes, "content_hash": file.content_hash, "upload_status": file.upload_status,
             "analysis_status": file.analysis_status, "parent_file_id": file.parent_file_id, "entry_path": file.entry_path,
+            "document_category": document_category(file.analysis) if (
+                file.upload_status == "received" and file.analysis_status == "completed"
+                and not file.excluded_at and not file.purged_at
+            ) else None,
             "extraction": file.analysis if file.analysis_status == "archive" else None,
             "received_at": file.received_at, "excluded": bool(file.excluded_at),
             "upload_idempotency_key": file.idempotency_key,
@@ -525,10 +530,14 @@ async def submit(db, user, draft_id, payload, request):
         scopes=authority.snapshot["scopes"], purpose=authority.snapshot["purpose"], recipient=authority.snapshot["recipient"],
         source_reference=authority.snapshot["source_reference"], expires_at=authority.snapshot.get("expires_at"), authority_attested=True), user, request)
     submitted_at = now()
+    from app.services.partner_submitted_files import submission_snapshot
+
     intake.intake_state = {**(intake.intake_state or {}), "partner_application_submission": {
         "draft_id": str(row.id), "prepared_by_user_id": str(user.id), "prepared_by_role": str(user.role),
         "submitted_at": submitted_at.isoformat(), "client_signed": False, "consent_id": str(authority.id),
-        "consent_version": authority.version, "source_revision": row.source_revision}}
+        "consent_version": authority.version, "source_revision": row.source_revision,
+        "submitted_business_name": intake.business_name,
+        "submitted_copy": submission_snapshot(intake, values).model_dump(mode="json")}}
     authority.intake_id, authority.profile_id = intake.id, profile.id
     authority.profile_identity_digest = await profile_identity(db, profile)
     row.status, row.submit_key, row.submit_fingerprint = "submitted", payload.idempotency_key, fingerprint
@@ -929,6 +938,24 @@ async def consent_eligibility(db, *, intake_id=None, profile_id=None, company_id
     result["eligible"] = review["decision"] == "approved" and purpose in review["approved_purposes"]
     result["status"] = "approved" if result["eligible"] else "not_approved"
     return result
+
+
+async def require_supplement_tax_consent(db, intake, profile, company_id):
+    """Use current consent bound to this firm, client identity and exact submitted file."""
+    records = await db.scalars(select(Consent).where(
+        Consent.intake_id == intake.id, Consent.profile_id == profile.id, Consent.company_id == company_id,
+    ).order_by(Consent.version.desc()).execution_options(populate_existing=True))
+    required = {"upload_financial_documents", "submit_to_qc"}
+    record = next((item for item in records if required.issubset(item.snapshot.get("scopes", []))), None)
+    if (
+        record is None or record.revoked_at or not valid_snapshot(record.snapshot)
+        or record.snapshot.get("tax_information_included") is not True
+        or record.profile_identity_digest != await profile_identity(db, profile)
+    ):
+        raise HTTPException(403, {
+            "code": "tax_information_consent_required",
+            "message": "Record current tax-information consent for this client file before adding tax documents.",
+        })
 
 
 async def staged_promoted_source_authorized(db, file, *, raw=None, analysis=None):

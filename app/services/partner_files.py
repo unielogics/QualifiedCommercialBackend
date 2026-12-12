@@ -129,6 +129,7 @@ def submitted_files(user):
             ReferralPartnerCompany.kind == KIND_REFERRAL_PARTNER,
             Bucket.archived_at.is_(None),
             firm_link.archived_at.is_(None),
+            Intake.archived_at.is_(None),
             Intake.delete_requested_at.is_(None),
         )
     )

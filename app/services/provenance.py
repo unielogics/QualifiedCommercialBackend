@@ -69,6 +69,7 @@ CLIENT_SOURCES = frozenset({"client_room", "email"})
 # evidence so operators and explicitly invited vendors can use one package.
 # They are not client uploads and must not appear in the generic client room.
 PACKAGE_READINESS_SOURCE_PREFIX = "package_readiness:"
+PARTNER_FILE_SUPPLEMENT_PREFIX = "partner_file_supplement:"
 
 
 @dataclass(frozen=True)
@@ -195,3 +196,8 @@ def is_internal_package_output(row) -> bool:
             PACKAGE_READINESS_SOURCE_PREFIX
         )
     )
+
+
+def is_manual_partner_supplement(row) -> bool:
+    """A partner supplemental upload awaits manual review by QC."""
+    return (getattr(row, "source_detail", None) or "").startswith(PARTNER_FILE_SUPPLEMENT_PREFIX)

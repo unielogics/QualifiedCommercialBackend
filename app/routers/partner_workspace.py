@@ -3,7 +3,7 @@
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,7 +11,15 @@ from app.db import get_db
 from app.deps import CurrentUser
 from app.models.funding_program import FundingProgramCatalog
 from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralPartnerCompany
-from app.schemas.partner_files import PartnerFileFilter, PartnerFilePage
+from app.schemas.partner_files import (
+    PartnerFileDocument,
+    PartnerFileFilter,
+    PartnerFilePage,
+    PartnerFileUpload,
+    PartnerFileUploadComplete,
+    PartnerFileUploadInit,
+    PartnerSubmittedFile,
+)
 from app.schemas.partner_workspace import (
     AgreementCreate,
     CollectionBindingCreate,
@@ -28,6 +36,7 @@ from app.schemas.partner_workspace import (
     Reconcile,
     Settlement,
 )
+from app.services import partner_submitted_files
 from app.services import partner_workspace as service
 from app.services.partner_files import list_files
 
@@ -86,6 +95,33 @@ async def files(
 ):
     response.headers["Cache-Control"] = "private, no-store"
     return await list_files(db, user, query=q, status=status, offset=offset, limit=limit)
+
+
+@router.get("/files/{intake_id}", response_model=PartnerSubmittedFile)
+async def submitted_file(intake_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)):
+    return await partner_submitted_files.detail(db, user, intake_id)
+
+
+@router.post("/files/{intake_id}/files/upload-init", response_model=PartnerFileUploadInit)
+async def submitted_file_upload_init(
+    intake_id: UUID,
+    payload: PartnerFileUpload,
+    request: Request,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    return await partner_submitted_files.start_upload(db, user, intake_id, payload, request)
+
+
+@router.post("/files/{intake_id}/files/complete", response_model=PartnerFileDocument)
+async def submitted_file_upload_complete(
+    intake_id: UUID,
+    payload: PartnerFileUploadComplete,
+    request: Request,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    return await partner_submitted_files.complete_upload(db, user, intake_id, payload.file_id, request)
 
 
 @router.get("/leads")
