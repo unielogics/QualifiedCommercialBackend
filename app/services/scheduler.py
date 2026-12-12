@@ -176,6 +176,12 @@ def start_scheduler() -> None:
         _wrap(drain_quidity_documents), "interval", seconds=30,
         id="quidity_documents", replace_existing=True, coalesce=True, max_instances=1,
     )
+    from app.services.ultraflex_notifications import drain_updates as drain_ultraflex_updates
+
+    scheduler.add_job(
+        _wrap(drain_ultraflex_updates), "interval", seconds=30,
+        id="ultraflex_updates", replace_existing=True, coalesce=True, max_instances=1,
+    )
 
     from app.services.email_marketing_delivery import drain_pending as drain_email_marketing
     from app.services.marketing_permission_delivery import drain_pending as drain_permission_requests

@@ -42,6 +42,9 @@ from app.models.user import User
 from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
 from app.routers import ultraflex_documents
 from app.routers.quidity_reviews import naics_codes
+from app.routers.ultraflex_application import router as ultraflex_application_router
+from app.routers.ultraflex_owners import router as ultraflex_owner_router
+from app.routers.ultraflex_sessions import router as ultraflex_session_router
 from app.schemas.quidity_review import ReviewRequest
 from app.schemas.quidity_submission import Purpose, QuidityCapture, SafeValidationRoute
 from app.services import (
@@ -144,6 +147,9 @@ router = APIRouter(
     route_class=SafeValidationRoute,
 )
 router.include_router(ultraflex_documents.router)
+router.include_router(ultraflex_session_router)
+router.include_router(ultraflex_application_router)
+router.include_router(ultraflex_owner_router)
 admin = APIRouter(prefix="/admin/small-business-loans", tags=["small-business-loans"])
 _STARTS: dict[str, float] = {}
 
@@ -555,6 +561,7 @@ async def receive(
                 payload.quidity_application,
                 source="public_fast_working_capital",
                 audit={"locale": payload.locale, "ip": request_context.client_ip(request)},
+                hold_for_review=getattr(get_settings(), "ultraflex_staged_enabled", False),
             )
             intake.intake_state = {**intake.intake_state, "quidity_submission_id": str(delivery.id)}
         db.add(

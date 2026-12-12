@@ -1,0 +1,171 @@
+"""Allowlisted staged fields with the EIN accepted only as an explicit secret field."""
+
+from datetime import date
+from decimal import Decimal
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import (
+    EmailStr,
+    Field,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
+
+from app.schemas.quidity_submission import (
+    STATES,
+    Business,
+    EntityType,
+    Purpose,
+    StrictModel,
+    us_phone,
+)
+from app.services.business_profile import normalize_website
+
+Channel = Literal["email", "sms"]
+Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{32}$")]
+SixDigits = Annotated[str, StringConstraints(pattern=r"^[0-9]{6}$")]
+
+
+class DraftAddress(StrictModel):
+    line1: str | None = Field(default=None, max_length=100)
+    line2: str | None = Field(default=None, max_length=100)
+    city: str | None = Field(default=None, max_length=60)
+    state: str | None = Field(default=None, max_length=2)
+    zip: str | None = Field(default=None, pattern=r"^[0-9]{5}(-[0-9]{4})?$")
+
+    @field_validator("state")
+    @classmethod
+    def state_code(cls, value):
+        if value is not None and value.upper() not in STATES:
+            raise ValueError("Use a USPS state code.")
+        return value.upper() if value is not None else None
+
+
+class DraftContact(StrictModel):
+    email: EmailStr = Field(max_length=254)
+    phone: str = Field(max_length=30)
+    full_name: str | None = Field(default=None, max_length=160)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value):
+        return value.casefold()
+
+    @field_validator("phone")
+    @classmethod
+    def normalize_phone(cls, value):
+        return us_phone(value)
+
+
+class DraftBusiness(StrictModel):
+    legal_name: str | None = Field(default=None, max_length=50)
+    dba_name: str | None = Field(default=None, max_length=50)
+    entity_type: EntityType | None = None
+    address: DraftAddress | None = None
+    start_month: int | None = Field(default=None, ge=1, le=12)
+    start_year: int | None = Field(default=None, ge=1800, le=2100)
+    formation_date: date | None = None
+    phone: str | None = Field(default=None, max_length=30)
+    email: EmailStr | None = Field(default=None, max_length=120)
+    website: str | None = Field(default=None, max_length=255)
+    industry_description: str | None = Field(default=None, max_length=160)
+    naics_code: str | None = Field(default=None, pattern=r"^[0-9]{2,6}$")
+
+    @field_validator("phone")
+    @classmethod
+    def normalize_phone(cls, value):
+        return us_phone(value) if value else None
+
+    @field_validator("website")
+    @classmethod
+    def website_url(cls, value):
+        website, _ = normalize_website(value)
+        return website
+
+
+class DraftLoan(StrictModel):
+    amount_requested: Decimal | None = Field(default=None, ge=0, le=250000, decimal_places=2)
+    annual_revenue: Decimal | None = Field(default=None, ge=0, le=50000000, decimal_places=2)
+    purpose: Purpose | None = None
+    use_of_funds: list[Purpose] | None = Field(default=None, max_length=7)
+
+
+class DraftOwner(StrictModel):
+    id: UUID | None = None
+    first_name: str | None = Field(default=None, max_length=40)
+    last_name: str | None = Field(default=None, max_length=80)
+    email: EmailStr | None = Field(default=None, max_length=120)
+    phone: str | None = Field(default=None, max_length=30)
+    ownership_percentage: Decimal | None = Field(default=None, gt=0, le=100, decimal_places=2)
+    home_address: DraftAddress | None = None
+
+    @field_validator("phone")
+    @classmethod
+    def normalize_phone(cls, value):
+        return us_phone(value) if value else None
+
+
+class StartDraft(StrictModel):
+    contact: DraftContact
+    locale: Literal["en", "es"] = "en"
+    privacy_acknowledged: Literal[True]
+
+    @model_validator(mode="after")
+    def identifiable_contact(self):
+        if not self.contact.full_name or len(self.contact.full_name) < 2:
+            raise ValueError("Add your full name, email, and phone to start an application.")
+        return self
+
+
+class SaveDraft(StrictModel):
+    revision: int = Field(ge=1)
+    contact: DraftContact | None = None
+    business: DraftBusiness | None = None
+    business_confirmed: Literal[True] | None = None
+    loan: DraftLoan | None = None
+    owners: list[DraftOwner] | None = Field(default=None, max_length=25)
+    tax_id: SecretStr | None = Field(default=None, min_length=9, max_length=10)
+
+    @field_validator("tax_id")
+    @classmethod
+    def normalize_tax_id(cls, value):
+        return Business.ein(value) if value is not None else None
+
+    @model_validator(mode="after")
+    def valid_draft_changes(self):
+        if self.business_confirmed:
+            business = self.business
+            address = business.address if business else None
+            if not (business and business.legal_name and business.entity_type
+                    and address and address.line1 and address.city and address.state and address.zip):
+                raise ValueError("Confirm the complete legal name, business type, and address.")
+        ids = [owner.id for owner in self.owners or [] if owner.id is not None]
+        if len(ids) != len(set(ids)):
+            raise ValueError("Each owner must have a unique row.")
+        return self
+
+
+class SendVerification(StrictModel):
+    channel: Channel
+
+
+class ConfirmVerification(SendVerification):
+    challenge: Challenge
+    code: SixDigits = Field(repr=False)
+
+
+class SetPin(StrictModel):
+    pin: SecretStr = Field(min_length=6, max_length=6)
+
+
+class ResumeDraft(StrictModel):
+    email: EmailStr = Field(max_length=254)
+
+
+class ConfirmResume(StrictModel):
+    challenge: Challenge
+    code: SixDigits = Field(repr=False)
+    pin: SecretStr | None = Field(default=None, min_length=6, max_length=6)

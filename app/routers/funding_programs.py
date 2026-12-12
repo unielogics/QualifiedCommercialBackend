@@ -12,6 +12,7 @@ from app.db import get_db
 from app.deps import require_role
 from app.enums import Role
 from app.models.user import User
+from app.routers.ultraflex_application import admin_router as ultraflex_admin_router
 from app.schemas.funding_program import (
     FundingProgramCatalogItem,
     FundingProgramCommercialTermsCreate,
@@ -29,6 +30,7 @@ from app.services import (
     capital_readiness,
     funding_programs,
     public_funding_programs,
+    ultraflex_policy,
     working_capital_import,
     working_capital_program,
 )
@@ -37,6 +39,22 @@ from app.services.working_capital_program import PROGRAM_KEY as PRIVATE_WORKING_
 
 public_router = APIRouter(prefix="/public/funding-programs", tags=["funding-programs"])
 admin_router = APIRouter(prefix="/admin/funding-programs", tags=["funding-programs"])
+admin_router.include_router(ultraflex_admin_router)
+
+
+@admin_router.get("/ultraflex-bank-screen", response_model=ultraflex_policy.Policy)
+async def read_ultraflex_bank_screen(
+    _: User = Depends(require_role(Role.SUPER_ADMIN)), db: AsyncSession = Depends(get_db),
+):
+    return await ultraflex_policy.read_policy(db)
+
+
+@admin_router.put("/ultraflex-bank-screen", response_model=ultraflex_policy.Policy)
+async def publish_ultraflex_bank_screen(
+    payload: ultraflex_policy.PolicyWrite,
+    user: User = Depends(require_role(Role.SUPER_ADMIN)), db: AsyncSession = Depends(get_db),
+):
+    return await ultraflex_policy.publish_policy(db, payload, user.id)
 
 
 @public_router.get("", response_model=list[PublicFundingProgramCatalogItem])

@@ -166,7 +166,10 @@ def activity(db, profile, kind, **metadata):
     )
 
 
-async def enqueue(db, profile, application, *, source, actor_id=None, audit=None):
+async def enqueue(
+    db, profile, application, *, source, actor_id=None, audit=None,
+    hold_for_review=False, initial_file_ids=None,
+):
     # All callers lock the canonical profile, so public/manual submits cannot race.
     await db.execute(
         select(ApplicationProfile.id).where(ApplicationProfile.id == profile.id).with_for_update()
@@ -183,6 +186,8 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
     }
     fingerprint = hashlib.sha256(canonical(payload)).hexdigest()
     _, readiness = vendor_projection(payload)
+    if hold_for_review or (current and (current.readiness or {}).get("ultraflex_held_for_review")):
+        readiness = {**readiness, "ready": False, "ultraflex_held_for_review": True}
     status = "queued" if readiness["ready"] else "pending_completion"
     same_body = current is not None and current.payload_hash == fingerprint
     if current is not None:
@@ -248,7 +253,8 @@ async def enqueue(db, profile, application, *, source, actor_id=None, audit=None
     db.add(row)
     from app.services import quidity_documents
 
-    await quidity_documents.bind_initial(db, profile, row)
+    if not hold_for_review:
+        await quidity_documents.bind_initial(db, profile, row, file_ids=initial_file_ids)
     activity(
         db,
         profile,
@@ -519,7 +525,7 @@ async def record_public_owners(db, profile, application):
     await db.flush()
 
 
-def public_business_state(application, description=None):
+def public_business_state(application, description=None, *, website=None):
     from app.services import business_profile
 
     business = application.business
@@ -530,6 +536,7 @@ def public_business_state(application, description=None):
         business_state=address.state,
         business_zip=address.zip,
         business_phone=business.phone,
+        business_website=website,
         business_description=description
         if description and len(description) >= business_profile.MIN_DESCRIPTION
         else None,

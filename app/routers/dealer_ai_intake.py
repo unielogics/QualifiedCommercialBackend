@@ -2056,6 +2056,7 @@ class DealerIntakeResponse(BaseModel):
 
 class DealerAILeadRow(BaseModel):
     profile_id: UUID | None = None
+    ultraflex_progress_stage: str | None = None
     projected_fee_economics: ProjectedFeeEconomics | None = None
     closing_milestone: ClosingMilestone | None = None
     id: UUID
@@ -9297,6 +9298,7 @@ def _lead_row(
     )
     return DealerAILeadRow(
         id=intake.id,
+        ultraflex_progress_stage=(_intake_state(intake).get("ultraflex_draft_progress") or {}).get("stage"),
         requested_program_name=primary_program.get("name"),
         requested_program_names=[item["name"] for item in requested_programs if item.get("name")],
         requested_program_keys=[item["program_key"] for item in requested_programs if item.get("program_key")],

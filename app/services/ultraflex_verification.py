@@ -1,0 +1,137 @@
+"""Scoped, single-use verification and recovery challenges for UltraFlex."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+from datetime import UTC, datetime, timedelta
+
+from fastapi import HTTPException
+from sqlalchemy import func, select
+
+from app import request_context
+from app.config import get_settings
+from app.db import SessionLocal
+from app.models.activity import Activity
+from app.services.resource_assessments import _secret
+
+TTL = timedelta(minutes=10)
+RESEND = timedelta(minutes=1)
+MAX_ATTEMPTS = 5
+
+
+def digest(*parts):
+    message = "ultraflex:" + "\x1f".join(str(part) for part in parts)
+    return hmac.new(_secret(), message.encode(), hashlib.sha256).hexdigest()
+
+
+def destination(draft, purpose):
+    return draft.phone if purpose == "sms" else draft.email
+
+
+async def reserve_rate(db, request, action, *, destination_value=None):
+    kind = f"ultraflex.{action}"
+    caps = {digest(action, "source", request_context.client_ip(request) or "unknown"): 12}
+    if destination_value is not None:
+        caps[digest(action, "destination", destination_value)] = 3
+    caps[digest(action, "global")] = 200
+    cutoff = datetime.now(UTC) - timedelta(hours=1)
+    for rate_key in sorted(caps):
+        if db.get_bind().dialect.name == "postgresql":
+            lock_key = int.from_bytes(bytes.fromhex(rate_key[:16]), "big", signed=True)
+            await db.execute(select(func.pg_advisory_xact_lock(lock_key)))
+        count = await db.scalar(
+            select(func.count()).select_from(Activity).where(
+                Activity.kind == kind,
+                Activity.occurred_at >= cutoff,
+                Activity.payload["rate_keys"].has_key(rate_key),  # noqa: W601
+            )
+        )
+        if count >= caps[rate_key]:
+            raise HTTPException(429, "Please wait before trying again.", headers={"Retry-After": "60"})
+    db.add(Activity(kind=kind, actor_label="ultraflex_public", summary="Requested protected application access",
+                    payload={"rate_keys": dict.fromkeys(caps, True)}))
+
+
+def issue(draft, purpose):
+    now = datetime.now(UTC)
+    previous = (draft.verification or {}).get(purpose) or {}
+    locked_until = previous.get("locked_until")
+    if locked_until and datetime.fromisoformat(locked_until) > now:
+        raise HTTPException(429, "Please wait before requesting another code.", headers={"Retry-After": "60"})
+    if previous.get("sent_at") and datetime.fromisoformat(previous["sent_at"]) + RESEND > now:
+        raise HTTPException(429, "A code was just requested. Wait a minute before resending.",
+                            headers={"Retry-After": "60"})
+
+    challenge = secrets.token_urlsafe(24)
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    attempt = {
+        "challenge_hash": digest("challenge", challenge),
+        "code_hash": digest(draft.id, purpose, destination(draft, purpose), challenge, code),
+        "sent_at": now.isoformat(),
+        "expires_at": (now + TTL).isoformat(),
+        "attempts": previous.get("attempts", 0) if not locked_until else 0,
+    }
+    draft.verification = {**(draft.verification or {}), purpose: attempt}
+    if purpose == "resume":
+        draft.resume_ticket_hash = attempt["challenge_hash"]
+    return challenge, code
+
+
+def matches(draft, purpose, challenge, code):
+    attempt = (draft.verification or {}).get(purpose) or {}
+    if not attempt.get("code_hash") or not attempt.get("expires_at"):
+        return None
+    if datetime.fromisoformat(attempt["expires_at"]) <= datetime.now(UTC):
+        return None
+    if not hmac.compare_digest(attempt["challenge_hash"], digest("challenge", challenge)):
+        return None
+    return hmac.compare_digest(attempt["code_hash"],
+                               digest(draft.id, purpose, destination(draft, purpose), challenge, code))
+
+
+async def failed(db, draft, purpose):
+    attempt = dict(draft.verification[purpose])
+    attempt["attempts"] += 1
+    if attempt["attempts"] >= MAX_ATTEMPTS:
+        attempt["code_hash"] = None
+        attempt["locked_until"] = (datetime.now(UTC) + TTL).isoformat()
+    draft.verification = {**draft.verification, purpose: attempt}
+    await db.commit()
+
+
+def consume(draft, purpose):
+    draft.verification = {key: value for key, value in draft.verification.items() if key != purpose}
+    if purpose == "resume":
+        draft.resume_ticket_hash = None
+
+
+async def deliver(purpose, value, locale, code, *, pin_required=False, resume_challenge=None):
+    """Send after committing the challenge. Persist only redacted message text."""
+    from app.services.messaging import outbox
+    from app.services.sms import send_sms_checked
+
+    spanish = locale == "es"
+    subject = "Su código de UltraFlex" if spanish else "Your UltraFlex code"
+    body = (f"Qualified Commercial: Su código de UltraFlex es {code}. Vence en 10 minutos."
+            if spanish else f"Qualified Commercial: Your UltraFlex code is {code}. It expires in 10 minutes.")
+    sensitive = (code,)
+    if purpose == "resume" and pin_required:
+        body += " También necesitará su PIN." if spanish else " You will also need your PIN."
+    if resume_challenge:
+        origin = get_settings().resource_marketing_url.rstrip("/")
+        body += f"\n\n{origin}{'/es' if spanish else ''}/ultraflex#resume={resume_challenge}"
+        sensitive += (resume_challenge,)
+    async with SessionLocal() as db:
+        if purpose == "sms":
+            result = await send_sms_checked(db, to_phone=value, body=body,
+                                            ledger_body="UltraFlex verification code [redacted]",
+                                            context="ultraflex_verification")
+        else:
+            result = await outbox.deliver_email(
+                db, outbox.Draft(to=value, subject=subject, body_text=body, artifact_locale=locale, secrets=sensitive),
+                context="ultraflex_verification", template_key="ultraflex_verification", durable_handoff=True,
+            )
+        await db.commit()
+        return result.ok

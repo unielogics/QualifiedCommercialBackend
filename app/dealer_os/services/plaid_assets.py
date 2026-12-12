@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import calendar
 import logging
+import re
 from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -116,6 +117,7 @@ def classify_playbook_inflows(transactions):
     sales = ("eligible_deposits", "unclassified_deposits")
     non_sales = ("transfer_deposits", "loan_proceeds_deposits", "owner_contribution_deposits")
     classes = dict.fromkeys((*sales, *non_sales), 0.0)
+    qualifying_count = 0
     for row in transactions:
         amount = row["amount"]
         if amount <= 0:
@@ -133,12 +135,16 @@ def classify_playbook_inflows(transactions):
         else:
             category = "unclassified_deposits"
         classes[category] += amount
+        if category == "eligible_deposits":
+            qualifying_count += 1
     for category in classes:
         classes[category] = round(classes[category], 2)
     classes["excluded_deposits"] = round(sum(classes[key] for key in non_sales), 2)
     if classes["unclassified_deposits"]:
         # A subtotal of identified receipts cannot stand in for the full month's eligible deposits.
         classes["identified_customer_receipts"] = classes.pop("eligible_deposits")
+    else:
+        classes["qualifying_deposit_count"] = qualifying_count
     return classes
 
 
@@ -241,7 +247,12 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                         ),
                         "low_daily_balance": min(balance_values) if balance_values else None,
                         "nsf_count": sum(
-                            1 for description in descriptions if any(term in description for term in _NSF_TERMS)
+                            1 for description in descriptions if re.search(r"\bnsf\b", description)
+                            or any(term in description for term in _NSF_TERMS if term != "nsf")
+                        ),
+                        "returned_payment_count": sum(
+                            1 for description in descriptions if any(term in description for term in
+                                ("returned payment", "returned ach", "returned check", "returned item", "return item"))
                         ),
                         "negative_balance_dates": [
                             observed.isoformat() for observed, value in balances if value < 0

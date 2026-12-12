@@ -1185,6 +1185,10 @@ async def apply_underwriting_changes(
         )
     status_value = changes.get("underwriting_status")
     if status_value is not None:
+        if status_value == "closed_won":
+            from app.routers.ultraflex_application import require_closing_check
+
+            await require_closing_check(db, profile)
         profile.underwriting_status = status_value
         if status_value == "closed_won":
             profile.underwriting_close_outcome = "won"
