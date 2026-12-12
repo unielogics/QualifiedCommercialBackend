@@ -51,8 +51,8 @@ def decision_db(firm_type="cpa_firm", existing_user=None):
         added.append(value)
     db = SimpleNamespace(get=AsyncMock(return_value=row), add=add, flush=AsyncMock(),
         commit=AsyncMock(), refresh=AsyncMock(), execute=AsyncMock(side_effect=[
-            SimpleNamespace(scalar_one_or_none=lambda: company),
-            SimpleNamespace(scalar_one_or_none=lambda: existing_user), Mock(),
+            SimpleNamespace(scalar_one_or_none=lambda: existing_user),
+            SimpleNamespace(scalar_one_or_none=lambda: company), Mock(),
         ]))
     return db, row, company, added
 
@@ -70,6 +70,7 @@ async def test_approved_accounting_firm_uses_referral_access_and_retains_rescue_
     assert member.role == expected_role
     assert member.referral_partner_company_id == company.id
     assert member.referral_partner_company_admin is True
+    assert row.owner_agreement_required is (firm_type in routes.ACCOUNTING_FIRM_TYPES)
     assert invite.await_args.kwargs["role"] == expected_role
     db.commit.assert_awaited_once()
 
