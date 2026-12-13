@@ -4,8 +4,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0325_partner_file_comments"
-down_revision = "0324_ultraflex_owner_consent"
+revision = "0327_partner_file_comments"
+down_revision = "0325_ultraflex_applicant_role"
 branch_labels = None
 depends_on = None
 
