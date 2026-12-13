@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models.bucket import BucketFile
+from app.services import provenance
 from app.services.document_version_selection import latest_document_file_clause
 
 from ..models import DealerBusiness, DealerDocument
@@ -98,6 +99,7 @@ async def auto_ingest_dealer_bucket_files(dealer_id: UUID) -> None:
                             BucketFile.bucket_id == dealer.bucket_id,
                             BucketFile.deleted_at.is_(None),
                             BucketFile.status == "uploaded",
+                            provenance.exclude_manual_partner_supplements(BucketFile.source_detail),
                             latest_document_file_clause(BucketFile.id),
                         )
                         .order_by(BucketFile.created_at.asc())

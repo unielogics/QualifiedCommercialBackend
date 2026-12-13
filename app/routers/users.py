@@ -27,6 +27,7 @@ from app.models.referral_partner_company import (
 from app.models.user import User
 from app.services import clerk as clerk_service
 from app.services import user_acknowledgment as ack
+from app.services.accounting_firm_agreements import signed_company_scope
 
 # OPERATOR_ROLES has one definition already; a second copy here is how
 # permission sets drift apart.
@@ -246,8 +247,7 @@ async def _signed_company_ids(db: AsyncSession, company_ids: set[UUID]) -> set[U
         (
             await db.execute(
                 select(ContractAgreement.subject_id).where(
-                    ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION,
-                    ContractAgreement.subject_type == ContractSubjectType.COMPANY,
+                    signed_company_scope(),
                     ContractAgreement.subject_id.in_(company_ids),
                 )
             )
@@ -259,8 +259,7 @@ async def _platform_access_by_user(db: AsyncSession, user_ids: set[UUID]) -> dic
     """The newest SIGNED Platform Access Agreement per person, one query.
     signed_at IS NOT NULL is what lifts the PlatformAccessGate (contracts.py
     contract_status), so this column can never say Signed for a partner the
-    gate still blocks. _signed_company_ids keeps its row-existence test —
-    every _sign() stamps signed_at, so the two agree on real rows."""
+    gate still blocks."""
     if not user_ids:
         return {}
     rows = (
@@ -309,10 +308,9 @@ async def list_signed_referral_companies(
             select(ReferralPartnerCompany)
             .join(
                 ContractAgreement,
-                (ContractAgreement.subject_id == ReferralPartnerCompany.id)
-                & (ContractAgreement.subject_type == ContractSubjectType.COMPANY)
-                & (ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION),
+                ContractAgreement.subject_id == ReferralPartnerCompany.id,
             )
+            .where(signed_company_scope())
             .distinct()
             .order_by(ReferralPartnerCompany.name)
         )
@@ -417,17 +415,7 @@ async def list_users(db: AsyncSession = Depends(get_db)) -> list[UserRead]:
             await db.execute(select(ReferralPartnerCompany).where(ReferralPartnerCompany.id.in_(company_ids)))
         ).scalars().all()
         companies = {c.id: c for c in company_rows}
-        signed_company_ids = set(
-            (
-                await db.execute(
-                    select(ContractAgreement.subject_id).where(
-                        ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION,
-                        ContractAgreement.subject_type == ContractSubjectType.COMPANY,
-                        ContractAgreement.subject_id.in_(company_ids),
-                    )
-                )
-            ).scalars().all()
-        )
+        signed_company_ids = await _signed_company_ids(db, company_ids)
 
     acceptances = await ack.latest_acceptances(db, {r.id for r in rows})
     platform_access = await _platform_access_by_user(

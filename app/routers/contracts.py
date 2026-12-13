@@ -8,14 +8,10 @@ app.enums.ContractType, app.services.contract_templates).
   - GET  /contracts/{contract_type}/certificate — super-admin: presigned
     download URL for a given subject's latest signed certificate.
 
-Individual-scoped types (PLATFORM_ACCESS) resolve the subject to the
-authenticated user. Company-scoped types (REFERRAL_PROTECTION) resolve the
-subject to the user's linked ReferralPartnerCompany (via
-referral_partner_company_id) for /status and /sign when called by an
-authenticated user, OR accept an explicit company_name for the public,
-token-free "fill and sign" portal flow — the public portal has no logged-in
-user at all, so /sign there creates the company on demand (find-or-create by
-name) rather than resolving one from a session.
+Individual Platform Access signatures resolve to the authenticated user.
+Referral Protection standing resolves to the exact linked company. Approved
+accounting firms use their authenticated primary owner. Other companies can
+use the existing public form, which resolves the company by name.
 
 The three client-facing types (SBA_ENGAGEMENT, CLIENT_ENGAGEMENT,
 CONSULTING_ADDENDUM) are NOT exposed through this router at all — those are
@@ -30,25 +26,35 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import secrets
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, EmailStr, Field
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
-from app.deps import CurrentUser
+from app.deps import CurrentUser, _fetch_clerk_user
 from app.enums import ContractSubjectType, ContractType, Role
 from app.models.agreement_counterparty import AgreementCounterparty
 from app.models.contract_agreement import ContractAgreement
 from app.models.public_contract_sign_session import PublicContractSignSession
-from app.models.referral_partner_company import KIND_HOUSE, ReferralPartnerCompany
+from app.models.referral_partner_company import (
+    KIND_HOUSE,
+    KIND_REFERRAL_PARTNER,
+    ReferralPartnerCompany,
+)
 from app.models.user import User
 from app.services import contract_templates as tpl
+from app.services.accounting_firm_agreements import (
+    approved_accounting_application,
+    is_approved_owner,
+    signed_company_agreement,
+)
 
 router = APIRouter(prefix="/contracts", tags=["contracts"])
 
@@ -111,6 +117,8 @@ class ContractStatus(BaseModel):
     document: ContractDocumentRead
     fields: list[ContractFieldRead]
     certificate_download_url: str | None = None
+    owner_signing_required: bool = False
+    can_sign_as_owner: bool = False
 
 
 class ContractSignRequest(BaseModel):
@@ -252,6 +260,36 @@ class ContractRenderRequest(BaseModel):
     field_values: dict[str, Any] = Field(default_factory=dict)
 
 
+class FirmOwnerContext(BaseModel):
+    company_id: UUID
+    company_name: str
+    signer_name: str
+    signer_email: str
+    signer_title: str | None
+    company_entity_type: str | None
+    company_state_of_formation: str | None
+    company_principal_address: str | None
+    signed_at: datetime | None
+    contract_number: str | None
+    certificate_download_url: str | None
+    document_version: str
+
+
+class FirmOwnerPreview(ContractPreview):
+    document_hash: str
+
+
+class FirmOwnerSignRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    typed_name: str = Field(min_length=1, max_length=160)
+    esign_consent: bool
+    signature_data_url: str = Field(min_length=1, max_length=2_000_000)
+    field_values: dict[str, Any]
+    document_version: str = Field(min_length=1, max_length=64)
+    document_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 @router.post("/{contract_type}/render", response_model=ContractPreview)
 async def contract_render(contract_type: ContractType, payload: ContractRenderRequest) -> ContractPreview:
     """Same public, token-free surface as /preview, but folds the signer's
@@ -338,6 +376,9 @@ async def contract_status(
 ) -> ContractStatus:
     _require_routable(contract_type)
     required = user.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}
+    owner_signing_required = False
+    can_sign_as_owner = False
+    show_signed_document = True
 
     if contract_type in _INDIVIDUAL_SCOPED:
         agreement = await _latest_agreement(
@@ -346,16 +387,17 @@ async def contract_status(
     else:  # company-scoped
         agreement = None
         if user.referral_partner_company_id is not None:
-            agreement = await _latest_agreement(
-                db,
-                contract_type=contract_type,
-                subject_type=ContractSubjectType.COMPANY,
-                subject_id=user.referral_partner_company_id,
-            )
+            application = await approved_accounting_application(db, user.referral_partner_company_id)
+            agreement = await signed_company_agreement(db, user.referral_partner_company_id, application)
+            if application is not None:
+                required |= user.role == Role.BROKER
+                owner_signing_required = required and agreement is None
+                can_sign_as_owner = is_approved_owner(user, application)
+                show_signed_document = can_sign_as_owner or user.role == Role.SUPER_ADMIN
 
     signed_at = agreement.signed_at if agreement else None
-    cert_url = tpl.presign_private_s3_object(agreement.certificate_s3_key) if agreement else None
-    field_values = {k: str(v) for k, v in (agreement.field_values or {}).items()} if agreement else None
+    cert_url = tpl.presign_private_s3_object(agreement.certificate_s3_key) if agreement and show_signed_document else None
+    field_values = agreement.field_values if agreement and show_signed_document else None
     return ContractStatus(
         required=required and signed_at is None,
         signed_at=signed_at,
@@ -363,6 +405,8 @@ async def contract_status(
         document=_document_read(contract_type, field_values),
         fields=_fields_read(contract_type),
         certificate_download_url=cert_url,
+        owner_signing_required=owner_signing_required,
+        can_sign_as_owner=can_sign_as_owner,
     )
 
 
@@ -371,7 +415,11 @@ async def _find_or_create_company(db: AsyncSession, payload: ContractSignRequest
     if not name:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Company name is required")
     existing = (
-        await db.execute(select(ReferralPartnerCompany).where(ReferralPartnerCompany.name.ilike(name)))
+        await db.execute(
+            select(ReferralPartnerCompany)
+            .where(func.lower(ReferralPartnerCompany.name) == name.lower())
+            .with_for_update()
+        )
     ).scalar_one_or_none()
     if existing is not None and getattr(existing, "kind", None) == KIND_HOUSE:
         # Signing an agreement "for" the house would turn it into a sponsor candidate.
@@ -418,6 +466,8 @@ async def sign_referral_protection(
     """Public, token-free endpoint (the agreement.qualifiedcommercial.com
     portal) — no authenticated user. Resolves/creates the company by name."""
     company = await _find_or_create_company(db, payload)
+    if await approved_accounting_application(db, company.id) is not None:
+        raise HTTPException(403, "The approved firm owner must sign in to complete this agreement")
     return await _sign(
         db,
         request,
@@ -427,6 +477,184 @@ async def sign_referral_protection(
         payload=payload,
         notify_email=payload.signer_email,
     )
+
+
+async def _firm_owner(db: AsyncSession, user: User, *, lock: bool = False):
+    if lock:
+        user = await db.get(User, user.id, with_for_update=True, populate_existing=True)
+    if user is None:
+        raise HTTPException(403, "Approved accounting firm owner access required")
+    company_id = user.referral_partner_company_id
+    company = (
+        await db.get(ReferralPartnerCompany, company_id, with_for_update=lock, populate_existing=lock)
+        if company_id else None
+    )
+    if company is None or company.kind != KIND_REFERRAL_PARTNER:
+        raise HTTPException(403, "Approved accounting firm owner access required")
+    application = await approved_accounting_application(db, company.id)
+    if application is None or not is_approved_owner(user, application):
+        raise HTTPException(403, "Approved accounting firm owner access required")
+    return company, application
+
+
+@router.get("/referral-protection/owner/context", response_model=FirmOwnerContext)
+async def firm_owner_context(response: Response, user: CurrentUser, db: AsyncSession = Depends(get_db)):
+    company, application = await _firm_owner(db, user)
+    agreement = await signed_company_agreement(db, company.id, application)
+    response.headers["Cache-Control"] = "private, no-store"
+    return FirmOwnerContext(
+        company_id=company.id,
+        company_name=company.name,
+        signer_name=application.contact_name,
+        signer_email=application.contact_email,
+        signer_title=application.contact_title,
+        company_entity_type=company.entity_type,
+        company_state_of_formation=company.state_of_formation,
+        company_principal_address=company.principal_address,
+        signed_at=agreement.signed_at if agreement else None,
+        contract_number=agreement.contract_number if agreement else None,
+        certificate_download_url=tpl.presign_private_s3_object(agreement.certificate_s3_key) if agreement else None,
+        document_version=tpl.CONTRACT_DOCUMENT_VERSIONS[ContractType.REFERRAL_PROTECTION],
+    )
+
+
+_OWNER_REQUIRED_FIELDS = {
+    "referral_partner_entity_type", "referral_partner_state_of_organization",
+    "referral_partner_principal_place_of_business", "referral_partner_notice_attn",
+    "referral_partner_notice_address_line1", "referral_partner_notice_address_line2",
+    "referral_partner_notice_email", "counterparty_signatory_title", "effective_date",
+}
+_OWNER_SCHEDULE_FIELDS = {
+    "schedule_a_institutional_rows", "schedule_a_other_capital_rows", "schedule_a_pending_rows",
+}
+
+
+def _owner_contract_fields(company, application, supplied):
+    primary = company.name.strip()
+    signer = application.contact_name.strip()
+    locked = {
+        "referral_partner_legal_name_coverpage": primary,
+        "referral_partner_legal_name": primary,
+        "referral_partner_notice_name": primary,
+        "schedule_a_certifying_officer_name": signer,
+        "counterparty_signatory_name": signer,
+    }
+    for key, expected in locked.items():
+        value = supplied.get(key, expected)
+        if not isinstance(value, str) or _normalize_identity(value) != _normalize_identity(expected):
+            raise HTTPException(422, "The agreement must use the approved firm and signer")
+    allowed = (
+        _OWNER_REQUIRED_FIELDS | _OWNER_SCHEDULE_FIELDS | locked.keys()
+        | {"referral_partner_entity_type_state", "referral_partner_notice_counsel_copy",
+           "schedule_a_certifying_officer_title", "schedule_a_certification_date"}
+    )
+    if supplied.keys() - allowed:
+        raise HTTPException(422, "The agreement includes an unsupported field")
+    result = dict(locked)
+    for key in _OWNER_REQUIRED_FIELDS | {"referral_partner_notice_counsel_copy"}:
+        value = supplied.get(key, "N/A" if key == "referral_partner_notice_counsel_copy" else None)
+        if not isinstance(value, str) or not value.strip() or len(value) > 512:
+            raise HTTPException(422, "Complete the required agreement details")
+        result[key] = value.strip()
+    try:
+        if date.fromisoformat(result["effective_date"]).isoformat() != result["effective_date"]:
+            raise ValueError
+    except ValueError:
+        raise HTTPException(422, "Enter a valid agreement date") from None
+    for key in _OWNER_SCHEDULE_FIELDS:
+        rows = supplied.get(key, [])
+        if not isinstance(rows, list) or len(rows) > 25 or any(not isinstance(row, dict) for row in rows):
+            raise HTTPException(422, "The Schedule A disclosures are invalid")
+        result[key] = rows
+    result["schedule_a_certifying_officer_title"] = result["counterparty_signatory_title"]
+    result["schedule_a_certification_date"] = result["effective_date"]
+    result["referral_partner_entity_type_state"] = (
+        f"{result['referral_partner_entity_type']}, {result['referral_partner_state_of_organization']}"
+    )
+    return result
+
+
+def _owner_review_hash(application_id: UUID, version: str, document: ContractDocumentRead) -> str:
+    snapshot = {
+        "application_id": str(application_id),
+        "document_version": version,
+        "document": document.model_dump(mode="json"),
+    }
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@router.post("/referral-protection/owner/render", response_model=FirmOwnerPreview)
+async def firm_owner_render(
+    payload: ContractRenderRequest, response: Response, user: CurrentUser, db: AsyncSession = Depends(get_db),
+):
+    company, application = await _firm_owner(db, user)
+    fields = _owner_contract_fields(company, application, payload.field_values)
+    contract_type = ContractType.REFERRAL_PROTECTION
+    version = tpl.CONTRACT_DOCUMENT_VERSIONS[contract_type]
+    document = _document_read(contract_type, fields)
+    response.headers["Cache-Control"] = "private, no-store"
+    return FirmOwnerPreview(
+        document_version=version,
+        document_hash=_owner_review_hash(application.id, version, document),
+        document=document,
+        fields=_fields_read(contract_type),
+    )
+
+
+@router.post("/referral-protection/owner/sign", response_model=ContractAgreementRead, status_code=201)
+async def firm_owner_sign(
+    payload: FirmOwnerSignRequest, request: Request, response: Response,
+    user: CurrentUser, db: AsyncSession = Depends(get_db),
+):
+    await _firm_owner(db, user)
+    clerk_id = user.clerk_id
+    if not clerk_id:
+        raise HTTPException(403, "Verify the approved email before signing")
+    clerk_user = await _fetch_clerk_user(clerk_id)
+    if clerk_user is None:
+        raise HTTPException(503, "Email verification is temporarily unavailable. Try again.")
+    primary_email_id = clerk_user.get("primary_email_address_id")
+    verified_email = next((
+        address.get("email_address")
+        for address in (clerk_user.get("email_addresses") or [])
+        if primary_email_id and address.get("id") == primary_email_id
+        and (address.get("verification") or {}).get("status") == "verified"
+    ), None)
+    company, application = await _firm_owner(db, user, lock=True)
+    if not isinstance(verified_email, str) or verified_email.strip().casefold() != application.contact_email.strip().casefold() or user.clerk_id != clerk_id:
+        raise HTTPException(403, "Verify the approved email before signing")
+    if not payload.esign_consent or _normalize_identity(payload.typed_name) != _normalize_identity(application.contact_name):
+        raise HTTPException(422, "Use the approved signer name and confirm E-SIGN consent")
+    response.headers["Cache-Control"] = "private, no-store"
+    contract_type = ContractType.REFERRAL_PROTECTION
+    existing = await signed_company_agreement(db, company.id, application)
+    if existing:
+        if existing.professional_partner_application_id == application.id and existing.document_version == payload.document_version and _owner_review_hash(
+            application.id, existing.document_version, _document_read(contract_type, existing.field_values),
+        ) == payload.document_hash:
+            return _agreement_read(existing)
+        raise HTTPException(409, "This firm's agreement is already signed. Refresh to open the signed copy.")
+
+    fields = _owner_contract_fields(company, application, payload.field_values)
+    version = tpl.CONTRACT_DOCUMENT_VERSIONS[contract_type]
+    document = _document_read(contract_type, fields)
+    if payload.document_version != version or payload.document_hash != _owner_review_hash(application.id, version, document):
+        raise HTTPException(409, "The agreement changed. Review it again before signing.")
+    agreement = await _sign(
+        db,
+        request,
+        contract_type=contract_type,
+        subject_type=ContractSubjectType.COMPANY,
+        subject_id=company.id,
+        signed_by_user_id=application.promoted_user_id,
+        professional_partner_application_id=application.id,
+        payload=ContractSignRequest(
+            typed_name=application.contact_name.strip(), esign_consent=True,
+            signature_data_url=payload.signature_data_url, field_values=fields,
+        ),
+        notify_email=application.contact_email,
+    )
+    return _agreement_read(agreement)
 
 
 def _normalize_identity(value: str) -> str:
@@ -643,6 +871,8 @@ async def _sign(
     payload: ContractSignRequest,
     notify_email: str | None = None,
     public_session: PublicContractSignSession | None = None,
+    signed_by_user_id: UUID | None = None,
+    professional_partner_application_id: UUID | None = None,
 ) -> ContractAgreement:
     if not payload.esign_consent:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "E-SIGN consent is required")
@@ -666,6 +896,8 @@ async def _sign(
         document_version=rendered.document_version,
         document_hash=doc_hash,
         typed_name=payload.typed_name.strip(),
+        signed_by_user_id=signed_by_user_id,
+        professional_partner_application_id=professional_partner_application_id,
         esign_consent=True,
         ip_address=tpl.client_ip(request),
         user_agent=(request.headers.get("user-agent") or "")[:512] or None,
@@ -765,10 +997,13 @@ async def contract_certificate(
 ) -> dict[str, str | None]:
     _require_routable(contract_type)
     _require_super_admin(admin)
-    subject_type = ContractSubjectType.USER if contract_type in _INDIVIDUAL_SCOPED else ContractSubjectType.COMPANY
-    agreement = await _latest_agreement(
-        db, contract_type=contract_type, subject_type=subject_type, subject_id=subject_id
-    )
+    if contract_type in _COMPANY_SCOPED:
+        application = await approved_accounting_application(db, subject_id)
+        agreement = await signed_company_agreement(db, subject_id, application)
+    else:
+        agreement = await _latest_agreement(
+            db, contract_type=contract_type, subject_type=ContractSubjectType.USER, subject_id=subject_id,
+        )
     if agreement is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No signed agreement found for this subject")
     return {

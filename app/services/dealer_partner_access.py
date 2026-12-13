@@ -13,6 +13,10 @@ from app.enums import ContractSubjectType, ContractType, Role
 from app.models.contract_agreement import ContractAgreement
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
+from app.services.accounting_firm_agreements import (
+    approved_accounting_application,
+    signed_company_scope,
+)
 
 DEALER_INTAKE_VARIANT = "dealer_gatekeeper_v1"
 REFERRAL_PARTNER_ROLES = frozenset({Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER})
@@ -29,9 +33,12 @@ async def require_dealer_partner_standing(db: AsyncSession, user: User) -> None:
     ):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Active referral partner role required")
 
-    # Existing real estate originators retain their established onboarding.
+    company_id = getattr(user, "referral_partner_company_id", None)
+    # Existing real estate originators retain their established onboarding outside new accounting enrollment.
     if user.role == Role.BROKER:
-        return
+        accounting_application = await approved_accounting_application(db, company_id) if company_id else None
+        if not accounting_application or not accounting_application.owner_agreement_required:
+            return
 
     individual_signed = (
         await db.execute(
@@ -49,17 +56,13 @@ async def require_dealer_partner_standing(db: AsyncSession, user: User) -> None:
             "You must sign the Platform Access Agreement before using the platform",
         )
 
-    company_id = getattr(user, "referral_partner_company_id", None)
     company_signed = None
     if company_id is not None:
         company_signed = (
             await db.execute(
-                select(ContractAgreement.id).where(
-                    ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION,
-                    ContractAgreement.subject_type == ContractSubjectType.COMPANY,
-                    ContractAgreement.subject_id == company_id,
-                    ContractAgreement.signed_at.is_not(None),
-                )
+                select(ContractAgreement.id)
+                .where(ContractAgreement.subject_id == company_id, signed_company_scope())
+                .limit(1)
             )
         ).first()
     if company_signed is None:

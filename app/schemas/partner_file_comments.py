@@ -1,0 +1,32 @@
+from datetime import UTC, datetime
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class PartnerFileCommentRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    author_name: str
+    body: str
+    created_at: datetime
+
+    @field_validator("created_at")
+    @classmethod
+    def timestamp_in_utc(cls, value: datetime) -> datetime:
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+class PartnerFileCommentHistory(BaseModel):
+    company_id: UUID
+    company_name: str
+    items: list[PartnerFileCommentRead]
+
+
+class PartnerFileCommentCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    expected_company_id: UUID
+    idempotency_key: UUID
+    body: str = Field(min_length=1, max_length=4000)

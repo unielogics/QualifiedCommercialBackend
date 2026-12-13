@@ -3,8 +3,9 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, String, Text
-from sqlalchemy.dialects.postgresql import JSONB, UUID as PG_UUID
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -50,6 +51,12 @@ class ContractAgreement(TimestampMixin, Base):
     document_version: Mapped[str] = mapped_column(String(32), nullable=False)
     document_hash: Mapped[str] = mapped_column(String(128), nullable=False)
     typed_name: Mapped[str] = mapped_column(String(160), nullable=False)
+    signed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"),
+    )
+    professional_partner_application_id: Mapped[uuid.UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True), ForeignKey("professional_partner_applications.id", ondelete="SET NULL"),
+    )
     esign_consent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     signature_s3_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     signature_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)

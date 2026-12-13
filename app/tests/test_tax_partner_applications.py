@@ -441,14 +441,23 @@ async def test_background_prefill_suggests_only_and_revoked_work_cannot_persist(
     await db.commit()
     monkeypatch.setattr(service, "SessionLocal", lambda: AsyncSession(db.bind, expire_on_commit=False))
     from app.services import tax_application_prefill
-    extract = AsyncMock(return_value={"fields": {"business_description": {"value": "Printed documented activity", "page": 1}}, "legal_entity_names": ["Synthetic Client Business"]})
+    extract = AsyncMock(return_value={
+        "fields": {"business_description": {"value": "Printed documented activity", "page": 1}},
+        "legal_entity_names": ["Synthetic Client Business"], "document_category": "bank_statement",
+    })
     monkeypatch.setattr(tax_application_prefill, "extract", extract)
     assert await service.process_one(setup.id)
     row = await db.get(Draft, setup.id, populate_existing=True)
     assert row.fields["business_description"] == fields()["business_description"]
     assert row.suggestions["business_description"]["value"] == "Printed documented activity"
     assert (await db.get(File, init["file_id"], populate_existing=True)).analysis_status == "completed"
+    assert (await service.read(db, setup.partner, setup.id))["files"][0]["document_category"] == "bank_statement"
     file = await db.get(File, init["file_id"])
+    file.analysis = {"document_category": "unsupported provider data", "source_private": "Never expose"}
+    await db.flush()
+    projected_file = (await service.read(db, setup.partner, setup.id))["files"][0]
+    assert projected_file["document_category"] is None
+    assert "source_private" not in projected_file
     file.analysis_status = "pending"
     row.prefill_status = "queued"
     await db.commit()
@@ -462,6 +471,7 @@ async def test_background_prefill_suggests_only_and_revoked_work_cannot_persist(
     assert not await service.process_one(setup.id)
     await db.refresh(row)
     assert row.suggestions["business_description"]["value"] == "Printed documented activity"
+    assert (await service.read(db, setup.partner, setup.id))["files"] == []
 
 
 async def test_specific_purpose_recipient_jurisdiction_review_and_revocation_gate_eligibility(db):
@@ -534,6 +544,32 @@ async def test_opaque_non_tax_declaration_never_sends_pdf_bytes_to_external_ai(d
     result = await tax_application_prefill.extract(db, file, tax_authorized=False)
     assert result["manual_review"] and result["fields"] == {}
     external.assert_not_called()
+
+
+async def test_tax_return_category_cannot_bypass_tax_document_authority(db, monkeypatch):
+    from app.services import bucket_ai, tax_application_prefill
+    from app.services.ai import bedrock_client, usage
+
+    setup = await setup_draft(db)
+    init, _, _ = await add_source(db, setup, monkeypatch)
+    file = await db.get(File, init["file_id"])
+
+    def attach(**kwargs):
+        kwargs["content"].append({"type": "text", "text": "Synthetic source"})
+        return True, 0, 0
+
+    monkeypatch.setattr(bucket_ai, "_append_review_file_content", attach)
+    monkeypatch.setattr(tax_application_prefill, "get_settings", lambda: SimpleNamespace(bedrock_enabled=True))
+    monkeypatch.setattr(bedrock_client, "get_client", lambda: None)
+    monkeypatch.setattr(bedrock_client, "model_light", lambda: "synthetic-model")
+    reply = SimpleNamespace(content=[SimpleNamespace(
+        text='{"document_category":"personal_tax_return","tax_document":false,"fields":{}}',
+    )])
+    monkeypatch.setattr(usage, "tracked_messages_create", AsyncMock(return_value=reply))
+    denied = await tax_application_prefill.extract(db, file, tax_authorized=False)
+    assert denied["authority_blocked"] and tax_application_prefill.document_category(denied) is None
+    allowed = await tax_application_prefill.extract(db, file, tax_authorized=True)
+    assert allowed["tax_document"] is True and allowed["document_category"] == "personal_tax_return"
 
 
 async def test_non_tax_promotion_requires_exact_explicit_review_and_cannot_override_detected_tax(db, monkeypatch):

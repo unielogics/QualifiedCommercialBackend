@@ -30,7 +30,7 @@ from app.dealer_os.deps import is_rep
 from app.dealer_os.models import DealerBusiness
 from app.dealer_os.services import consent_delivery
 from app.dealer_os.services import sms_consent as sms_consent_svc
-from app.enums import ContractSubjectType, ContractType, Role
+from app.enums import Role
 from app.models.application_profile import ApplicationProfile
 from app.models.contract_agreement import ContractAgreement
 from app.models.production_package import (
@@ -66,6 +66,7 @@ from app.services import production_arrangement as pa
 from app.services import production_prefill as prefill_svc
 from app.services import production_term_sheets as sheets_svc
 from app.services import production_term_structure as term_structure
+from app.services.accounting_firm_agreements import signed_company_scope
 from app.services.dealer_partner_access import REFERRAL_PARTNER_ROLES
 from app.services.payment_authorization import client_ip, presign_private_s3_object
 
@@ -504,11 +505,10 @@ async def _latest_rpa(db: AsyncSession, company_id: UUID) -> ContractAgreement |
         await db.execute(
             select(ContractAgreement)
             .where(
-                ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION,
-                ContractAgreement.subject_type == ContractSubjectType.COMPANY,
+                signed_company_scope(),
                 ContractAgreement.subject_id == company_id,
             )
-            .order_by(ContractAgreement.created_at.desc())
+            .order_by(ContractAgreement.signed_at.desc(), ContractAgreement.created_at.desc(), ContractAgreement.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
@@ -608,11 +608,9 @@ async def sponsor_options(db: AsyncSession, *, user: User) -> list[SponsorOption
             select(ReferralPartnerCompany)
             .join(
                 ContractAgreement,
-                (ContractAgreement.subject_id == ReferralPartnerCompany.id)
-                & (ContractAgreement.subject_type == ContractSubjectType.COMPANY)
-                & (ContractAgreement.contract_type == ContractType.REFERRAL_PROTECTION),
+                ContractAgreement.subject_id == ReferralPartnerCompany.id,
             )
-            .where(ReferralPartnerCompany.kind == KIND_REFERRAL_PARTNER)
+            .where(ReferralPartnerCompany.kind == KIND_REFERRAL_PARTNER, signed_company_scope())
             .distinct()
             .order_by(ReferralPartnerCompany.name)
         )

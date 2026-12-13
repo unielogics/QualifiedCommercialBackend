@@ -385,7 +385,9 @@ async def source_files(db: AsyncSession, intake: Any) -> list[Any]:
     ]
     linked = await selected_files_for_intake(db, intake.id)
     files = list({file.id: file for file in [*files, *linked]}.values())
-    files = [file for file in files if not provenance.is_internal_package_output(file)]
+    files = [file for file in files if not (
+        provenance.is_internal_package_output(file) or provenance.is_manual_partner_supplement(file)
+    )]
     return await filter_current_files(db, files, include_pending_document_versions=True)
 
 
