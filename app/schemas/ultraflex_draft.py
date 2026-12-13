@@ -28,6 +28,7 @@ Channel = Literal["email", "sms"]
 ApplicantRole = Literal["owner", "representative"]
 Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{32}$")]
 SixDigits = Annotated[str, StringConstraints(pattern=r"^[0-9]{6}$")]
+ContactCode = Annotated[str, StringConstraints(pattern=r"^(?:[0-9]{4}|[0-9]{6})$")]
 
 
 class DraftAddress(StrictModel):
@@ -153,11 +154,25 @@ class SaveDraft(StrictModel):
 
 class SendVerification(StrictModel):
     channel: Channel
+    code_length: Literal[4] | None = None
+
+    @model_validator(mode="after")
+    def sms_only(self):
+        if self.code_length is not None and self.channel != "sms":
+            raise ValueError("Only mobile verification supports a four-digit code.")
+        return self
 
 
-class ConfirmVerification(SendVerification):
+class ConfirmVerification(StrictModel):
+    channel: Channel
     challenge: Challenge
-    code: SixDigits = Field(repr=False)
+    code: ContactCode = Field(repr=False)
+
+    @model_validator(mode="after")
+    def email_code_length(self):
+        if self.channel == "email" and len(self.code) != 6:
+            raise ValueError("Enter the six-digit email code.")
+        return self
 
 
 class SetPin(StrictModel):

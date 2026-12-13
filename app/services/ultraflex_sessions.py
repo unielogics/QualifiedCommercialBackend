@@ -398,17 +398,23 @@ async def setup_pin(db, draft, response, pin):
     return draft
 
 
-async def send_code(db, request, draft, channel):
+async def send_code(db, request, draft, channel, *, code_length=None):
     if (draft.email_verified_at if channel == "email" else draft.sms_verified_at):
         raise HTTPException(409, "That contact method is already verified.")
+    mobile_check = channel == "sms" and code_length == verification.MOBILE_CODE_LENGTH
+    if mobile_check and not draft.email_verified_at:
+        raise HTTPException(409, {
+            "code": "ultraflex_email_verification_required",
+            "message": "Verify your email before requesting a four-digit mobile code.",
+        })
     value = verification.destination(draft, channel)
     await verification.reserve_rate(db, request, "verification_sent", destination_value=f"{channel}:{value}")
-    challenge, code = verification.issue(draft, channel)
+    challenge, code = verification.issue(draft, channel, mobile_check=mobile_check)
     locale = draft.locale
     await db.commit()
     if not await verification.deliver(channel, value, locale, code):
         raise HTTPException(503, "We could not deliver a code. Check the destination and try again.")
-    return challenge
+    return {"challenge": challenge, "code_length": len(code)}
 
 
 async def confirm_code(db, draft, channel, challenge, code):

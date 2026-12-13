@@ -19,6 +19,9 @@ from app.services.resource_assessments import _secret
 TTL = timedelta(minutes=10)
 RESEND = timedelta(minutes=1)
 MAX_ATTEMPTS = 5
+MOBILE_CODE_LENGTH = 4
+MOBILE_CODE_TTL = timedelta(minutes=5)
+MOBILE_CODE_ATTEMPTS = 3
 
 
 def digest(*parts):
@@ -54,7 +57,7 @@ async def reserve_rate(db, request, action, *, destination_value=None):
                     payload={"rate_keys": dict.fromkeys(caps, True)}))
 
 
-def issue(draft, purpose):
+def issue(draft, purpose, *, mobile_check=False):
     now = datetime.now(UTC)
     previous = (draft.verification or {}).get(purpose) or {}
     locked_until = previous.get("locked_until")
@@ -65,14 +68,17 @@ def issue(draft, purpose):
                             headers={"Retry-After": "60"})
 
     challenge = secrets.token_urlsafe(24)
-    code = f"{secrets.randbelow(1_000_000):06d}"
+    code_length = MOBILE_CODE_LENGTH if mobile_check else 6
+    code = f"{secrets.randbelow(10 ** code_length):0{code_length}d}"
     attempt = {
         "challenge_hash": digest("challenge", challenge),
         "code_hash": digest(draft.id, purpose, destination(draft, purpose), challenge, code),
         "sent_at": now.isoformat(),
-        "expires_at": (now + TTL).isoformat(),
+        "expires_at": (now + (MOBILE_CODE_TTL if mobile_check else TTL)).isoformat(),
         "attempts": previous.get("attempts", 0) if not locked_until else 0,
     }
+    if mobile_check:
+        attempt["max_attempts"] = MOBILE_CODE_ATTEMPTS
     draft.verification = {**(draft.verification or {}), purpose: attempt}
     if purpose == "resume":
         draft.resume_ticket_hash = attempt["challenge_hash"]
@@ -94,7 +100,7 @@ def matches(draft, purpose, challenge, code):
 async def failed(db, draft, purpose):
     attempt = dict(draft.verification[purpose])
     attempt["attempts"] += 1
-    if attempt["attempts"] >= MAX_ATTEMPTS:
+    if attempt["attempts"] >= attempt.get("max_attempts", MAX_ATTEMPTS):
         attempt["code_hash"] = None
         attempt["locked_until"] = (datetime.now(UTC) + TTL).isoformat()
     draft.verification = {**draft.verification, purpose: attempt}
@@ -114,8 +120,10 @@ async def deliver(purpose, value, locale, code, *, pin_required=False, resume_ch
 
     spanish = locale == "es"
     subject = "Su código de UltraFlex" if spanish else "Your UltraFlex code"
-    body = (f"Qualified Commercial: Su código de UltraFlex es {code}. Vence en 10 minutos."
-            if spanish else f"Qualified Commercial: Your UltraFlex code is {code}. It expires in 10 minutes.")
+    lifetime = MOBILE_CODE_TTL if purpose == "sms" and len(code) == MOBILE_CODE_LENGTH else TTL
+    minutes = int(lifetime.total_seconds() // 60)
+    body = (f"Qualified Commercial: Su código de UltraFlex es {code}. Vence en {minutes} minutos."
+            if spanish else f"Qualified Commercial: Your UltraFlex code is {code}. It expires in {minutes} minutes.")
     sensitive = (code,)
     if purpose == "resume" and pin_required:
         body += " También necesitará su PIN." if spanish else " You will also need your PIN."

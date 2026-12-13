@@ -81,7 +81,7 @@ async def save(payload: SaveDraft, request: Request, db: AsyncSession = Depends(
 @router.post("/verification/send")
 async def send_code(payload: SendVerification, request: Request, db: AsyncSession = Depends(get_db)):
     draft = await service.authorize(db, request, lock=True)
-    return {"challenge": await service.send_code(db, request, draft, payload.channel)}
+    return await service.send_code(db, request, draft, payload.channel, code_length=payload.code_length)
 
 
 @router.post("/verification/confirm")

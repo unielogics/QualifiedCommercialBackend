@@ -67,7 +67,7 @@ async def _create_schema(path) -> None:
                 constraint.sqltext = sa.text(str(constraint.sqltext).replace("jsonb_typeof(", "json_type("))
             elif isinstance(constraint, sa.CheckConstraint) and "char_length(" in str(constraint.sqltext):
                 constraint.sqltext = sa.text(str(constraint.sqltext).replace("char_length(", "length("))
-            elif constraint.name in {"ck_payment_transfers_one_target", "ck_ach_mandates_one_target"}:
+            elif constraint.name in {"ck_payment_transfers_one_target", "ck_ach_mandates_one_target", "ck_plaid_asset_report_one_owner"}:
                 # SQLite's IS NOT NULL already evaluates to integer 0 or 1.
                 constraint.sqltext = sa.text(str(constraint.sqltext).replace("::int", ""))
         for constraint in list(clone.foreign_key_constraints):
