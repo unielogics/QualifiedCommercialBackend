@@ -17,11 +17,17 @@ from sqlalchemy.orm import undefer
 
 from app.config import get_settings
 from app.db import get_db
+from app.dealer_os.services import plaid_client
 from app.dealer_os.services.client_room import room_url
 from app.deps import require_role
 from app.enums import Role
 from app.models.activity import Activity
-from app.models.application_profile import ApplicationOwner, ApplicationProfile
+from app.models.application_profile import (
+    ApplicationOwner,
+    ApplicationPlaidItem,
+    ApplicationProfile,
+    PlaidAssetReport,
+)
 from app.models.bucket import Bucket, BucketFile, BucketFileAnalysis, BucketRequestedDocument
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.quidity_submission import QuiditySubmission
@@ -70,6 +76,7 @@ SOURCE = "UltraFlex staged application"
 PROGRAM = "small_business_fast_working_capital"
 CASE_KEY = "ultraflex_application"
 STATEMENT = "ultraflex_staged_bank_statement"
+REQUIRED_BANK_STATEMENTS = 3
 CLOSING_CHECK = "ultraflex_closing_voided_check"
 Alternatives = Literal["small_business_ez_term", "small_business_secured_mca_refinancing", "small_business_jumbo_term"]
 ENHANCED_DOCUMENTS = [
@@ -338,13 +345,14 @@ async def _case_documents(db, draft):
         if key != STATEMENT and owner not in owners:
             continue
         result.append({"id": file.id, "kind": "drivers_license" if owner else "bank_statement",
-            "owner_id": owner, "name": file.file_name, "status": file.status})
+            "owner_id": owner, "name": file.file_name, "status": file.status,
+            **({"source": "manual"} if not owner else {})})
     plaid_files = await db.scalars(select(BucketFile).where(
         BucketFile.bucket_id == draft.bucket_id, BucketFile.plaid_statement_id.is_not(None),
         BucketFile.deleted_at.is_(None), BucketFile.status == "uploaded", BucketFile.content_type == "application/pdf",
     ).order_by(BucketFile.created_at))
     result.extend({"id": file.id, "kind": "bank_statement", "owner_id": None,
-        "name": file.file_name, "status": file.status} for file in plaid_files)
+        "name": file.file_name, "status": file.status, "source": "plaid"} for file in plaid_files)
     return result
 
 
@@ -363,6 +371,81 @@ def _account_choices(profile, state) -> dict:
     choices = ((state.get("evidence") or {}).get("assessment") or {}).get("account_choices") or []
     return {quidity_documents.opaque(profile.id, "ultraflex-screen-account", choice["key"]): choice
         for choice in choices if choice.get("verified") and choice.get("key")}
+
+
+def _can_continue_banking(state, choices) -> bool:
+    return state.get("bank_outcome") in {"prequalified", "review_needed"} and (
+        len(choices) <= 1 or bool(state.get("operating_account_key"))
+    )
+
+
+async def _plaid_stage(db, draft, profile) -> str:
+    """Expose import progress for this verified file without requesting Plaid data."""
+    if not plaid_client.enabled():
+        return "not_connected"
+    environment = plaid_client.environment()
+    items = (await db.execute(select(
+        ApplicationPlaidItem.id, ApplicationPlaidItem.status, ApplicationPlaidItem.last_pulled_at,
+        ApplicationPlaidItem.next_refresh_at, ApplicationPlaidItem.update_mode_reason,
+    ).where(
+        ApplicationPlaidItem.profile_id == profile.id,
+        ApplicationPlaidItem.environment == environment,
+        ApplicationPlaidItem.status.not_in(("removed", "revoked")),
+    ))).all()
+    if not items:
+        return "not_connected"
+    reports = (await db.execute(select(
+        PlaidAssetReport.status, PlaidAssetReport.source_item_ids, BucketFile.id,
+    ).outerjoin(BucketFile, (BucketFile.id == PlaidAssetReport.bucket_file_id)
+        & (BucketFile.bucket_id == draft.bucket_id) & BucketFile.deleted_at.is_(None)
+        & (BucketFile.status == "uploaded"))
+        .where(
+            PlaidAssetReport.profile_id == profile.id,
+            PlaidAssetReport.environment == environment,
+            PlaidAssetReport.removed_at.is_(None),
+        ).order_by(PlaidAssetReport.created_at.desc()))).all()
+    item_ids = [item.id for item in items if item.status == "active"]
+    active_ids = {str(item_id) for item_id in item_ids}
+    report = next((row for row in reports if set(row.source_item_ids or []) & active_ids), None)
+    if report is not None and report.status == "ingested" and report.id is not None:
+        return "ready"
+    statements = (await db.execute(select(
+        BucketFile.statement_period, BucketFileAnalysis.status,
+    ).outerjoin(BucketFileAnalysis, (BucketFileAnalysis.bucket_file_id == BucketFile.id)
+        & (BucketFileAnalysis.content_hash == BucketFile.content_hash)).where(
+            BucketFile.bucket_id == draft.bucket_id,
+            BucketFile.application_plaid_item_id.in_(item_ids),
+            BucketFile.plaid_statement_id.is_not(None),
+            BucketFile.deleted_at.is_(None),
+            BucketFile.status == "uploaded",
+            BucketFile.document_version_status == "current",
+        ))).all()
+    periods = {period for period, status in statements if period and status == "completed"}
+    if len(periods) >= REQUIRED_BANK_STATEMENTS:
+        return "ready"
+    if (report is not None and report.status in {"pending", "ready"}) or any(
+        item.status == "active" and item.next_refresh_at and not item.last_pulled_at
+        and not item.update_mode_reason for item in items
+    ):
+        return "importing"
+    if any(status in {None, "pending"} for _, status in statements):
+        return "analyzing"
+    return "needs_attention"
+
+
+async def _manual_bank_statement_count(db, draft) -> int:
+    total = await db.scalar(select(func.count(func.distinct(BucketFile.content_hash)))
+        .join(BucketRequestedDocument, BucketRequestedDocument.id == BucketFile.requested_document_id)
+        .where(
+            BucketFile.bucket_id == draft.bucket_id,
+            BucketFile.source_detail == SOURCE,
+            BucketFile.status == "uploaded",
+            BucketFile.deleted_at.is_(None),
+            BucketFile.content_type == "application/pdf",
+            BucketFile.document_version_status == "current",
+            BucketRequestedDocument.requirement_key == STATEMENT,
+        ))
+    return total or 0
 
 
 async def _bank_sources(db, draft, profile, state):
@@ -403,21 +486,29 @@ async def screen_bank(payload: ScreenRequest, request: Request, response: Respon
     requested = _account_choices(profile, case_data(intake)).get(payload.operating_account_key)
     if payload.operating_account_key and requested is None:
         raise HTTPException(409, "Refresh and select an available operating account.")
+    plaid_stage = await _plaid_stage(db, draft, profile)
+    manual_statement_count = await _manual_bank_statement_count(db, draft)
+    if plaid_stage != "ready" and manual_statement_count < REQUIRED_BANK_STATEMENTS:
+        return {"bank_outcome": "pending", "can_continue": False, "plaid_stage": plaid_stage,
+            "manual_statement_count": manual_statement_count}
     account_key = requested["key"] if requested else None
     outcome, evidence = await _check_bank(db, profile, account_key)
     draft.bank_qualified_at = datetime.now(UTC) if outcome == "prequalified" else None
     set_case(intake, bank_outcome=outcome, evidence=evidence,
         operating_account_key=evidence["assessment"].get("selected_account_key"))
-    choices, addresses = await _bank_sources(db, draft, profile, case_data(intake))
+    state = case_data(intake)
+    choices, addresses = await _bank_sources(db, draft, profile, state)
     await sync_progress(db, draft, intake=intake)
     await db.commit()
-    return {"bank_outcome": outcome, "can_continue": True, "account_choices": choices, "address_choices": addresses}
+    return {
+        "bank_outcome": outcome, "can_continue": _can_continue_banking(state, choices),
+        "plaid_stage": plaid_stage, "manual_statement_count": manual_statement_count,
+        "account_choices": choices, "address_choices": addresses,
+    }
 
 
 @router.post("/plaid")
 async def open_bank_room(request: Request, response: Response, db: DB):
-    from app.dealer_os.services import plaid_client
-
     draft, _, _ = await _scope(request, response, db)
     if not plaid_client.enabled():
         raise HTTPException(409, "Bank connection is unavailable. Upload the original bank statements instead.")
@@ -492,8 +583,21 @@ async def applicant_status(request: Request, response: Response, db: DB):
     draft, intake, profile = await _scope(request, response, db)
     state = case_data(intake)
     choices, addresses = await _bank_sources(db, draft, profile, state)
+    plaid_stage = await _plaid_stage(db, draft, profile)
+    manual_statement_count = await _manual_bank_statement_count(db, draft)
+    can_continue = _can_continue_banking(state, choices)
+    prior_outcome = state.get("bank_outcome", "pending")
+    if not draft.submitted_at and plaid_stage != "ready" and manual_statement_count < REQUIRED_BANK_STATEMENTS:
+        if prior_outcome in {"prequalified", "review_needed"}:
+            prior_outcome = "pending"
+            choices = []
+            addresses = []
+            can_continue = False
     return {
-        "bank_outcome": state.get("bank_outcome", "pending"),
+        "bank_outcome": prior_outcome,
+        "can_continue": can_continue,
+        "plaid_stage": plaid_stage,
+        "manual_statement_count": manual_statement_count,
         "documents": await _case_documents(db, draft),
         "review": _display_review(state, await quidity_submissions.latest(db, profile.id), datetime.now(UTC)),
         "soft_pull_confirmed": get_settings().ultraflex_soft_pull_confirmed,
