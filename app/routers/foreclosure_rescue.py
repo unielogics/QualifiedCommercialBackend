@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -31,7 +31,11 @@ from app.models.professional_partner_application import (
     ProfessionalPartnerApplication,
 )
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralPartnerCompany
+from app.models.referral_partner_company import (
+    KIND_HOUSE,
+    KIND_REFERRAL_PARTNER,
+    ReferralPartnerCompany,
+)
 from app.models.user import User
 from app.routers.buckets import _generate_passcode
 from app.routers.dealer_ai_intake import _hash_token, _new_public_token, _record_resume_email
@@ -681,7 +685,7 @@ async def decide_professional_partner_application(
     db: AsyncSession = Depends(get_db),
 ) -> ProfessionalPartnerApplication:
     _require_operator(user)
-    row = await db.get(ProfessionalPartnerApplication, application_id)
+    row = await db.get(ProfessionalPartnerApplication, application_id, with_for_update=True)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Professional partner application not found")
     if row.status != "pending":
@@ -691,9 +695,22 @@ async def decide_professional_partner_application(
     row.reviewed_by_id = user.id
     row.reviewed_at = datetime.now(UTC)
     if payload.decision == "approved":
-        company = (
-            await db.execute(select(ReferralPartnerCompany).where(ReferralPartnerCompany.name.ilike(row.company_name)))
+        # Sign-in and owner signing can already hold the member row. Keep the
+        # same member-then-company lock order when approving or moving an owner.
+        member = (
+            await db.execute(
+                select(User).where(func.lower(User.email) == row.contact_email.lower()).with_for_update()
+            )
         ).scalar_one_or_none()
+        company = (
+            await db.execute(
+                select(ReferralPartnerCompany)
+                .where(func.lower(ReferralPartnerCompany.name) == row.company_name.lower())
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if company is not None and getattr(company, "kind", None) == KIND_HOUSE:
+            raise HTTPException(409, "A professional partner must belong to an external firm")
         if company is None:
             company = ReferralPartnerCompany(
                 name=row.company_name,
@@ -704,7 +721,6 @@ async def decide_professional_partner_application(
             )
             db.add(company)
             await db.flush()
-        member = (await db.execute(select(User).where(User.email == row.contact_email))).scalar_one_or_none()
         if member is not None and member.referral_partner_company_id not in {None, company.id}:
             raise HTTPException(status.HTTP_409_CONFLICT, "This email is already linked to another organization")
         if member is not None and member.role not in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
@@ -732,6 +748,7 @@ async def decide_professional_partner_application(
         await db.flush()
         row.promoted_company_id = company.id
         row.promoted_user_id = member.id
+        row.owner_agreement_required = row.firm_type in ACCOUNTING_FIRM_TYPES
         await db.execute(
             PublicUnderwritingIntake.__table__.update()
             .where(

@@ -35,6 +35,10 @@ from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralP
 from app.models.user import User
 from app.schemas.partner_workspace import LeadRead, ProspectRead
 from app.services import dealer_partner_access, funding_requests
+from app.services.accounting_firm_agreements import (
+    approved_accounting_application,
+    signed_company_agreement,
+)
 
 DESK = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
 PARTNERS = dealer_partner_access.REFERRAL_INTAKE_ROLES
@@ -120,12 +124,15 @@ async def require_workspace(db, user):
     # Existing BROKER standing remains compatible outside this new workspace.
     # Firm administration and earnings require the same two actual agreements.
     if user.role == Role.BROKER:
-        for kind, subject, identity in ((ContractType.PLATFORM_ACCESS, ContractSubjectType.USER, user.id),
-                (ContractType.REFERRAL_PROTECTION, ContractSubjectType.COMPANY, company.id)):
-            if not await db.scalar(select(ContractAgreement.id).where(ContractAgreement.contract_type == kind,
-                    ContractAgreement.subject_type == subject, ContractAgreement.subject_id == identity,
-                    ContractAgreement.signed_at.is_not(None)).limit(1)):
-                raise HTTPException(403, "Complete the firm and individual partner agreements")
+        individual = await db.scalar(select(ContractAgreement.id).where(
+            ContractAgreement.contract_type == ContractType.PLATFORM_ACCESS,
+            ContractAgreement.subject_type == ContractSubjectType.USER,
+            ContractAgreement.subject_id == user.id,
+            ContractAgreement.signed_at.is_not(None),
+        ).limit(1))
+        application = await approved_accounting_application(db, company.id)
+        if not individual or not await signed_company_agreement(db, company.id, application):
+            raise HTTPException(403, "Complete the firm and individual partner agreements")
     return company
 
 

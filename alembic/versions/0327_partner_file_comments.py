@@ -5,7 +5,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "0327_partner_file_comments"
-down_revision = "0325_ultraflex_applicant_role"
+down_revision = "0326_cpa_owner_agreements"
 branch_labels = None
 depends_on = None
 
