@@ -6,7 +6,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
-from app.schemas.middesk_verify_research import VerifyResearchDetails, VerifyUccRead
+from app.schemas.middesk_verify_research import (
+    ProductSelection,
+    SearchProduct,
+    SearchRead,
+    VerifyResearchDetails,
+    VerifyUccRead,
+)
 from app.services.business_profile import clean_address
 
 ADDRESS_FIELDS = {
@@ -64,7 +70,7 @@ class VerifyIdentity(BaseModel):
     address_defaults: dict[str, str] | None = None
 
 
-class VerifyRequest(BaseModel):
+class VerifyRequest(ProductSelection):
     model_config = ConfigDict(extra="forbid")
 
     request_id: UUID
@@ -87,6 +93,8 @@ class VerifyRunRead(BaseModel):
     report_available: bool
     details: VerifyResearchDetails | None = None
     ucc: VerifyUccRead | None = None
+    products: list[SearchRead] = Field(default_factory=list)
+    suggested_products: list[SearchProduct] = Field(default_factory=list)
     business_address_saved: bool | None = None
     business_name_saved: bool | None = None
     created_at: datetime
@@ -95,6 +103,7 @@ class VerifyRunRead(BaseModel):
 
 class VerifyRead(BaseModel):
     enabled: bool = False
+    products_enabled: bool = False
     block_reason: VerifyBlock | None = None
     business: VerifyIdentity | None = None
     identity_revision: str | None = None

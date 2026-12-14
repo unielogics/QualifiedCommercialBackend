@@ -1,8 +1,10 @@
 """Staff-facing fields selected from Middesk Verify and business UCC research."""
 
-from typing import Literal
+from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from app.services.business_profile import normalize_website
 
 
 class VerifyEvidenceAddress(BaseModel):
@@ -101,10 +103,69 @@ class VerifyUccFiling(BaseModel):
     document_count: int = 0
 
 
+SearchStatus = Literal[
+    "not_ordered", "submitting", "pending", "complete", "failed", "submission_unconfirmed", "unavailable"
+]
+SearchProduct = Literal[
+    "web_analysis", "industry_classification", "tax_liens", "ucc_liens", "litigations", "bankruptcies",
+]
+PRODUCTS = get_args(SearchProduct)
+
+
+class ProductSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    products: list[SearchProduct] = Field(default_factory=list, max_length=len(PRODUCTS))
+
+    @field_validator("products")
+    @classmethod
+    def distinct_products(cls, products):
+        if len(set(products)) != len(products):
+            raise ValueError("Select each search only once.")
+        return products
+
+
+class VerifyOrdersRequest(ProductSelection):
+    products: list[SearchProduct] = Field(min_length=1, max_length=len(PRODUCTS))
+    confirmed: bool = Field(strict=True)
+    website: str | None = Field(default=None, max_length=255)
+
+    @field_validator("website")
+    @classmethod
+    def website_for_analysis(cls, value, info):
+        if value is None:
+            return None
+        if "web_analysis" not in info.data.get("products", []):
+            raise ValueError("Only Web Analysis accepts a website.")
+        url, _ = normalize_website(value)
+        if (
+            not url or len(url) > 255 or not url.startswith("https://") or any(char in url[8:] for char in ":/")
+            or url.endswith((".local", ".localhost", ".internal", ".invalid", ".home", ".test", ".example"))
+        ):
+            raise ValueError("Enter a business website domain without a path or port.")
+        return url
+
+
+class SearchField(BaseModel):
+    label: str
+    value: str
+
+
+class SearchRecord(BaseModel):
+    title: str
+    fields: list[SearchField]
+
+
+class SearchRead(BaseModel):
+    product: SearchProduct
+    status: SearchStatus
+    can_request: bool = False
+    count: int | None = None
+    records: list[SearchRecord] = Field(default_factory=list)
+
+
 class VerifyUccRead(BaseModel):
-    status: Literal[
-        "not_ordered", "submitting", "pending", "complete", "failed", "submission_unconfirmed", "unavailable"
-    ]
+    status: SearchStatus
     can_request: bool = False
     filing_count: int | None = None
     filings: list[VerifyUccFiling] = Field(default_factory=list)

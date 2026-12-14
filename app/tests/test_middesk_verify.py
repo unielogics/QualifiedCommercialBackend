@@ -220,7 +220,7 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
             revision = state.json()["identity_revision"]
             assert len(revision) == 64
             assert state.json() == {
-                "enabled": True, "block_reason": None,
+                "enabled": True, "products_enabled": True, "block_reason": None,
                 "business": {
                     "legal_name": None if missing_name else BUSINESS["legal_name"],
                     "address": saved_address,
@@ -273,11 +273,14 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
             if provider_outcome == "rejected":
                 # An older dashboard can still claim a verification during rollout.
                 del request["identity_revision"]
+            if provider_outcome == "accepted":
+                request["products"] = ["ucc_liens", "litigations"]
             create = await client.post(path + "/runs", json=request)
             assert create.status_code == 200, create.text
             run = create.json()
             expected_status = {"accepted": "pending", "timeout": "submission_unconfirmed", "rejected": "failed"}
             assert run["status"] == expected_status[provider_outcome]
+            assert run["suggested_products"] == request.get("products", [])
             assert run["business_address_saved"] is legacy_address
             assert run["business_name_saved"] is missing_name
             assert (await client.post(path + "/runs", json=request)).json()["id"] == run["id"]
