@@ -2,7 +2,9 @@
 
 from sqlalchemy import (
     Integer,
+    Numeric,
     String,
+    and_,
     case,
     cast,
     func,
@@ -32,7 +34,11 @@ from app.models.tax_partner_application import (
 )
 from app.schemas.partner_files import PartnerFileFilter, PartnerFileItem, PartnerFilePage
 from app.services import partner_workspace, tax_partner_applications
-from app.services.intake_lifecycle import TERMINAL_OUTCOME_STATUSES, TERMINAL_UNDERWRITING_STATUSES
+from app.services.intake_lifecycle import (
+    TERMINAL_OUTCOME_STATUSES,
+    TERMINAL_UNDERWRITING_STATUSES,
+    UNDERWRITING_TO_INTAKE_STATUS,
+)
 
 DECIDED = ("approved", "funded", "declined", "closed")
 
@@ -89,22 +95,25 @@ def submitted_files(user):
         )
         .exists()
     )
+    underwriting = ApplicationProfile.underwriting_status
+    fallback = or_(underwriting.is_(None), underwriting.not_in(tuple(UNDERWRITING_TO_INTAKE_STATUS)))
     status = case(
         (
-            or_(funded, ApplicationProfile.underwriting_status == "closed_won", Intake.foreclosure_rescue_status == "funded"),
+            or_(funded, underwriting == "closed_won", Intake.foreclosure_rescue_status == "funded"),
             "funded",
         ),
+        (underwriting.in_(TERMINAL_UNDERWRITING_STATUSES), "declined"),
+        (underwriting == "approved", "approved"),
         (
-            or_(
-                ApplicationProfile.underwriting_status.in_(TERMINAL_UNDERWRITING_STATUSES),
+            and_(fallback, or_(
                 Intake.foreclosure_rescue_status == "declined",
                 Intake.status.in_(("closed_lost", *TERMINAL_OUTCOME_STATUSES)),
                 Intake.outcome_status.in_(TERMINAL_OUTCOME_STATUSES),
-            ),
+            )),
             "declined",
         ),
-        (or_(Intake.status == "closed", Intake.foreclosure_rescue_status == "withdrawn_expired"), "closed"),
-        (or_(ApplicationProfile.underwriting_status == "approved", Intake.status == "approved"), "approved"),
+        (and_(fallback, or_(Intake.status == "closed", Intake.foreclosure_rescue_status == "withdrawn_expired")), "closed"),
+        (and_(fallback, Intake.status == "approved"), "approved"),
         (received_count < required_count, "needs_info"),
         (sent_to_lender, "with_lender"),
         else_="in_review",
@@ -115,6 +124,12 @@ def submitted_files(user):
             func.coalesce(func.nullif(Intake.business_name, ""), Intake.full_name).label("business_name"),
             Intake.created_at, ApplicationProfile.id.label("profile_id"), status.label("status"),
             required_count.label("required_count"), received_count.label("received_count"),
+            # Same canonical field Files shows. A term sheet, request or AI
+            # estimate is not a current approval.
+            case((
+                and_(status.in_(("approved", "funded")), ApplicationProfile.underwriting_approved_amount > 0),
+                ApplicationProfile.underwriting_approved_amount,
+            )).label("approved_amount"),
         )
         .select_from(Intake)
         .join(Bucket, Bucket.id == Intake.bucket_id)
@@ -146,6 +161,7 @@ def active_drafts(user):
         ).label("business_name"),
         Draft.created_at, null().label("profile_id"), literal("draft").label("status"),
         cast(null(), Integer).label("required_count"), cast(null(), Integer).label("received_count"),
+        cast(null(), Numeric(14, 2)).label("approved_amount"),
     ).where(
         tax_partner_applications.scope(user), Draft.status == "draft",
         Draft.submit_key.is_(None), Draft.expires_at > partner_workspace.now(),
@@ -230,6 +246,6 @@ async def list_files(db, user, *, query: str | None, status: PartnerFileFilter, 
         items.append(PartnerFileItem(
             id=row["id"], kind=row["kind"], reference=str(row["id"]),
             business_name=row["business_name"], created_at=row["created_at"],
-            profile_id=row["profile_id"], document_progress=summary, status=row["status"],
+            profile_id=row["profile_id"], document_progress=summary, status=row["status"], approved_amount=row["approved_amount"],
         ))
     return PartnerFilePage(items=items, counts=totals, total=totals[status], offset=offset, limit=limit)

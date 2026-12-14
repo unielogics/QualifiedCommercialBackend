@@ -11,6 +11,7 @@ from app.db import get_db
 from app.deps import CurrentUser
 from app.models.funding_program import FundingProgramCatalog
 from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralPartnerCompany
+from app.schemas.bucket import BucketFileUrl
 from app.schemas.partner_files import (
     PartnerFileDocument,
     PartnerFileFilter,
@@ -100,6 +101,19 @@ async def files(
 @router.get("/files/{intake_id}", response_model=PartnerSubmittedFile)
 async def submitted_file(intake_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)):
     return await partner_submitted_files.detail(db, user, intake_id)
+
+
+@router.get("/files/{intake_id}/documents/{document_id}/preview", response_model=BucketFileUrl)
+async def submitted_file_document_preview(
+    intake_id: UUID,
+    document_id: UUID,
+    request: Request,
+    response: Response,
+    user: CurrentUser,
+    db: AsyncSession = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await partner_submitted_files.preview_document(db, user, intake_id, document_id, request)
 
 
 @router.post("/files/{intake_id}/files/upload-init", response_model=PartnerFileUploadInit)

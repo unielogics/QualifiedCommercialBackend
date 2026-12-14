@@ -16,7 +16,11 @@ from app.models.bucket import BucketFile, BucketNote
 from app.models.partner_client_authority import PartnerClientAuthority
 from app.models.partner_file_comment import PartnerFileComment
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
-from app.models.tax_partner_application import TaxPartnerApplicationDraft, TaxPartnerConsent
+from app.models.tax_partner_application import (
+    TaxPartnerApplicationDraft,
+    TaxPartnerConsent,
+    TaxPartnerStagedFile,
+)
 from app.routers import buckets, dealer_ai_intake
 from app.schemas.bucket import BucketUploadComplete
 from app.schemas.partner_client_authority import AuthorityEvidenceWrite
@@ -111,6 +115,9 @@ async def test_submission_receipt_contains_only_exact_firm_material(db):
         PartnerFileComment(intake_id=intake.id, company_id=outside_company.id, author_user_id=desk.id,
                            author_name="QC review", body="Previously routed to other firm", idempotency_key=uuid4(),
                            created_at=partner_workspace.now()),
+        PartnerFileComment(intake_id=intake.id, company_id=company.id, author_user_id=owner.id, author_kind="partner",
+                           author_name="CPA team", body="The statements are ready", idempotency_key=uuid4(),
+                           created_at=partner_workspace.now()),
     ])
     await db.commit()
 
@@ -125,6 +132,7 @@ async def test_submission_receipt_contains_only_exact_firm_material(db):
     assert body["can_upload_documents"] is True
     assert {item["id"] for item in body["documents"]} == {str(initial.id), str(appended.id)}
     assert [item["body"] for item in body["qc_comments"]] == ["Please provide February"]
+    assert {item["author_kind"] for item in body["notes"]} == {"qc", "partner"}
     assert "private" not in response.text
     assert "profile_id" not in body and "intake_state" not in body
     for denied in (teammate, outsider):
@@ -139,6 +147,117 @@ async def test_submission_receipt_contains_only_exact_firm_material(db):
         assert (await http.get(path)).status_code == 404
         listed = (await http.get("/partner-workspace/files")).json()
         assert not any(item["id"] == str(intake.id) for item in listed["items"])
+
+
+async def test_current_files_approval_is_used_by_directory_and_detail(db):
+    company = await firm(db, "Approved applicant firm")
+    owner = await person(db, company, admin=True)
+    intake, _, profile = await _file(db, owner)
+    profile.underwriting_status = "approved"
+    profile.underwriting_approved_amount = 77500.25
+    intake.outcome_status = "denied"  # Old intake mirrors cannot override the Files decision.
+    await db.commit()
+    path = f"/partner-workspace/files/{intake.id}"
+    async with client(db, owner) as http:
+        directory = (await http.get("/partner-workspace/files")).json()
+        detail = (await http.get(path)).json()
+        assert directory["items"][0]["status"] == detail["status"] == "approved"
+        assert directory["items"][0]["approved_amount"] == detail["approved_amount"] == 77500.25
+        assert detail["submission"]["requested_amount"] == 100000
+
+        profile.underwriting_status = "term_sheet_provided"
+        await db.commit()
+        directory = (await http.get("/partner-workspace/files")).json()
+        detail = (await http.get(path)).json()
+        assert directory["items"][0]["status"] == detail["status"] == "in_review"
+        assert directory["items"][0]["approved_amount"] is detail["approved_amount"] is None
+
+
+async def test_exact_firm_can_preview_every_authorized_submitted_pdf(db, monkeypatch):
+    company, other_company = await firm(db, "PDF submitting firm"), await firm(db, "Other firm")
+    owner = await person(db, company, admin=True)
+    outsider = await person(db, other_company, admin=True)
+    intake, _, profile = await _file(db, owner)
+    sibling, _, _ = await _file(db, owner)
+    await _grant(db, profile, owner, "view_financial_documents")
+    now = partner_workspace.now()
+    draft = TaxPartnerApplicationDraft(
+        id=uuid4(), company_id=company.id, created_by_user_id=owner.id, status="submitted",
+        created_at=now, updated_at=now, expires_at=now,
+        client={}, fields={}, submission={"intake_id": str(intake.id), "profile_id": str(profile.id)},
+        idempotency_key=uuid4(), request_fingerprint="synthetic",
+    )
+    db.add(draft)
+    intake.intake_state = {**intake.intake_state, "partner_application_submission": {"draft_id": str(draft.id)}}
+    initial = _supplement(db, intake, company, name="First PDF.pdf", detail=f"tax_application:{draft.id}")
+    initial.s3_version_id = "initial-version"
+    initial.content_hash = "d" * 64
+    initial.s3_key = "private/first.pdf"
+    appended = _supplement(db, intake, company, name="Supplemental PDF.pdf")
+    appended.s3_key = "private/second.pdf"
+    appended.s3_version_id = "supplement-version"
+    appended.content_type = "application/octet-stream"
+    csv = _supplement(db, intake, company, name="statement.csv")
+    csv.content_type = "text/csv"
+    hidden = _supplement(db, intake, company, kind="internal_upload")
+    foreign = _supplement(db, intake, other_company)
+    other_file = _supplement(db, sibling, company)
+    stage = TaxPartnerStagedFile(
+        draft_id=draft.id, promoted_file_id=initial.id, file_name=initial.file_name, s3_key=initial.s3_key,
+        s3_version_id=initial.s3_version_id, content_hash=initial.content_hash,
+        size_bytes=initial.size_bytes, content_type=initial.content_type, upload_status="received",
+        uploaded_by_user_id=owner.id, created_at=now, received_at=now,
+    )
+    consent = TaxPartnerConsent(
+        draft_id=draft.id, intake_id=intake.id, profile_id=profile.id, company_id=company.id, version=1,
+        identity_digest="d" * 64, profile_identity_digest=await tax_partner_applications.profile_identity(db, profile),
+        recorded_by_user_id=owner.id, recorded_by_role=str(owner.role), created_at=now,
+        snapshot={
+            "consent_version": tax_partner_applications.CONSENT_VERSION, "attested": True,
+            "use_authorized": True, "disclosure_authorized": True, "source_reference": "Synthetic recorded consent",
+            "purpose": "Underwriting review", "recipient": "Qualified Commercial", "data_categories": ["synthetic PDF"],
+            "consent_obtained_at": now.isoformat(), "tax_information_included": True,
+            "tax_consent_reference": "Synthetic held tax consent",
+            "scopes": ["view_financial_documents", "upload_financial_documents", "prepare_financial_forms", "submit_to_qc"],
+        },
+    )
+    db.add_all([stage, consent])
+    await db.commit()
+    signed = []
+
+    def sign(method, *, Params, ExpiresIn):
+        signed.append((method, Params, ExpiresIn))
+        return "https://preview.example.test/document"
+
+    monkeypatch.setattr(buckets, "_s3_client", lambda: SimpleNamespace(generate_presigned_url=sign))
+    monkeypatch.setattr(buckets, "_bucket_storage_config", lambda: ("test-bucket", "test-prefix", ""))
+    path = f"/partner-workspace/files/{intake.id}"
+
+    def preview(file):
+        return f"{path}/documents/{file.id}/preview"
+
+    async with client(db, owner) as http:
+        detail = (await http.get(path)).json()
+        assert {doc["id"] for doc in detail["documents"] if doc["preview_available"]} == {str(initial.id), str(appended.id)}
+        for file in (initial, appended):
+            response = await http.get(preview(file))
+            assert response.status_code == 200, response.text
+            assert response.json() == {"url": "https://preview.example.test/document", "expires_in": 60}
+            assert response.headers["cache-control"] == "private, no-store"
+        for file in (hidden, foreign, other_file, csv):
+            assert (await http.get(preview(file))).status_code == 404
+        consent.revoked_at = partner_workspace.now()
+        await db.commit()
+        assert (await http.get(preview(initial))).status_code == 403
+    async with client(db, outsider) as http:
+        assert (await http.get(preview(appended))).status_code == 404
+    assert [params["Key"] for _, params, _ in signed] == [initial.s3_key, appended.s3_key]
+    assert [params["VersionId"] for _, params, _ in signed] == ["initial-version", "supplement-version"]
+    for method, params, expiry in signed:
+        assert method == "get_object" and expiry == 60
+        assert params["ResponseContentType"] == "application/pdf"
+        assert params["ResponseContentDisposition"].startswith("inline;")
+        assert params["ResponseCacheControl"] == "private, no-store"
 
 
 async def test_append_seals_document_and_retries_without_another_intake(db, monkeypatch):

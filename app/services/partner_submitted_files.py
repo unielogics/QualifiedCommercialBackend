@@ -7,11 +7,12 @@ from fastapi import HTTPException
 from sqlalchemy import or_, select
 
 from app.models.application_profile import ApplicationProfile
-from app.models.bucket import BucketFile
+from app.models.bucket import PROTECTED_RETENTION_CLASSES, BucketFile
 from app.models.partner_workspace import PartnerFileLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.models.referral_partner_company import ReferralPartnerCompany
 from app.models.tax_partner_application import TaxPartnerApplicationDraft
+from app.schemas.bucket import BucketFileUrl
 from app.schemas.partner_files import (
     PartnerFileDocument,
     PartnerFileSubmission,
@@ -20,6 +21,7 @@ from app.schemas.partner_files import (
 )
 from app.services import (
     application_profiles,
+    arf_channel,
     document_versions,
     file_events,
     funding_requests,
@@ -35,6 +37,7 @@ from app.services import (
 UPLOAD_SCOPE = "upload_financial_documents"
 VIEW_SCOPE = "view_financial_documents"
 SUPPLEMENT_EXTENSIONS = tax_application_storage.EXTENSIONS - {".zip"}
+PREVIEW_TTL_SECONDS = 60
 
 
 async def file_row(db, user, intake_id):
@@ -56,6 +59,15 @@ def _tax_source(source):
     return f"{source}:tax"
 
 
+def _is_previewable_pdf(file):
+    content_type = (file.content_type or "").partition(";")[0].strip().casefold()
+    if file.retention_class in PROTECTED_RETENTION_CLASSES or not file.s3_key:
+        return False
+    return content_type == "application/pdf" or (
+        content_type in {"", "application/octet-stream"} and file.file_name.casefold().endswith(".pdf")
+    )
+
+
 def document(file):
     return PartnerFileDocument(
         id=file.id,
@@ -63,6 +75,7 @@ def document(file):
         content_type=file.content_type,
         size_bytes=file.size_bytes,
         received_at=file.updated_at if provenance.is_manual_partner_supplement(file) else file.created_at,
+        preview_available=_is_previewable_pdf(file),
     )
 
 
@@ -97,7 +110,7 @@ def submission_snapshot(intake, fields):
     )
 
 
-async def _submitted_documents(db, intake, company_id, draft):
+def _submitted_document_rows(intake, company_id, draft):
     source = supplement_source(intake.id, company_id)
     provenance = BucketFile.source_detail.in_((source, _tax_source(source)))
     if draft is not None:
@@ -108,13 +121,18 @@ async def _submitted_documents(db, intake, company_id, draft):
             BucketFile.source_detail == draft_source,
             BucketFile.source_detail.startswith(f"{draft_source};archive:", autoescape=True),
         )
-    files = await db.scalars(select(BucketFile).where(
+    return select(BucketFile).where(
         BucketFile.bucket_id == intake.bucket_id,
         BucketFile.source_kind == "dealer_partner",
         BucketFile.status == "uploaded",
         BucketFile.deleted_at.is_(None),
         provenance,
-    ).order_by(BucketFile.created_at, BucketFile.id))
+    )
+
+
+async def _submitted_documents(db, intake, company_id, draft):
+    rows = _submitted_document_rows(intake, company_id, draft)
+    files = await db.scalars(rows.order_by(BucketFile.created_at, BucketFile.id))
     return [document(file) for file in files]
 
 
@@ -145,18 +163,56 @@ async def detail(db, user, intake_id):
         else:
             scopes = set((await partner_client_authority.state(db, profile, user))["active_scopes"])
     documents = await _submitted_documents(db, intake, row["company_id"], draft) if VIEW_SCOPE in scopes else []
+    notes = await partner_file_comments.read_for_company(db, intake.id, row["company_id"])
     return PartnerSubmittedFile(
         id=intake.id,
         reference=str(intake.id),
         business_name=receipt.get("submitted_business_name") or draft_values.get("business_name") or row["business_name"],
         company_name=row["company_name"],
         status=row["status"],
+        approved_amount=row["approved_amount"],
         submitted_at=(draft.submission or {}).get("submitted_at", intake.created_at) if draft else intake.created_at,
         submission=submission,
         documents=documents,
-        qc_comments=await partner_file_comments.read_for_company(db, intake.id, row["company_id"]),
+        qc_comments=[note for note in notes if note.author_kind == "qc"],
+        notes=notes,
         can_upload_documents=UPLOAD_SCOPE in scopes,
     )
+
+
+async def preview_document(db, user, intake_id, file_id, request):
+    from app.routers.buckets import _download_url, _log
+
+    await partner_workspace.require_workspace(db, user)
+    row = await file_row(db, user, intake_id)
+    intake = await db.get(Intake, intake_id)
+    profile = await _exact_profile(db, row, intake)
+    if profile is None:
+        raise HTTPException(404, "Submitted document not found")
+    if user.role not in partner_workspace.DESK:
+        await partner_client_authority.require_scope(db, profile, user, VIEW_SCOPE)
+    elif not await application_profiles._profile_is_visible(db, profile, user):
+        raise HTTPException(404, "Submitted document not found")
+    await arf_channel.require_profile_hosted_permission(db, profile, capability="document_sharing")
+    company_id = row["company_id"]
+    draft = await _receipt_draft(db, intake, company_id)
+    file = await db.scalar(_submitted_document_rows(intake, company_id, draft).where(BucketFile.id == file_id))
+    if file is None or not _is_previewable_pdf(file):
+        raise HTTPException(404, "Submitted PDF not found")
+    if file.source_detail == _tax_source(supplement_source(intake.id, company_id)):
+        await tax_partner_applications.require_supplement_tax_consent(db, intake, profile, company_id)
+    elif (file.source_detail or "").startswith("tax_application:") and not await tax_partner_applications.staged_promoted_source_authorized(db, file):
+        raise HTTPException(403, "Current client authorization is required to preview this document")
+    url = _download_url(
+        file.s3_key, file_name=file.file_name, content_type="application/pdf", force_content_type=True,
+        version_id=file.s3_version_id, ttl=PREVIEW_TTL_SECONDS,
+    )
+    await _log(
+        db, intake.bucket_id, "file_preview_url_created", request=request, user=user,
+        target_type="file", target_id=str(file.id), detail=file.file_name,
+    )
+    await db.commit()
+    return BucketFileUrl(url=url, expires_in=PREVIEW_TTL_SECONDS)
 
 
 async def _upload_context(db, user, intake_id):
