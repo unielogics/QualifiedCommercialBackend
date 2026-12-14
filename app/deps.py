@@ -411,10 +411,15 @@ async def _resolve_current_user(
             await db.execute(
                 select(User).options(_with_client, _with_broker, _with_product_access).where(
                     func.lower(User.email) == (email or "").lower(), User.clerk_id.is_(None)
-                )
+                ).with_for_update(of=User)
             )
         ).scalar_one_or_none()
         if invited is not None:
+            if invited.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
+                from app.services.clerk import verified_primary_email
+
+                if verified_primary_email(clerk_user) != invited.email.strip().casefold():
+                    raise HTTPException(403, "Verify the primary email address listed on your firm invitation")
             invited.clerk_id = clerk_id
             if name and not invited.name:
                 invited.name = name

@@ -9,7 +9,7 @@ from app.models.referral_partner_company import KIND_REFERRAL_PARTNER, ReferralP
 from app.models.user import User
 from app.services import partner_workspace
 from app.services.accounting_firm_agreements import (
-    approved_accounting_application,
+    approved_firm_owner_application,
     signed_company_agreement,
 )
 
@@ -34,7 +34,7 @@ async def require_company(db, user, company_id, *, ready=False):
 async def firm_ready(db, company_id, portal_type):
     if portal_type not in {"accountant", "broker"}:
         return False
-    application = await approved_accounting_application(db, company_id)
+    application = await approved_firm_owner_application(db, company_id)
     if not await signed_company_agreement(db, company_id, application):
         return False
     return bool(await db.scalar(select(User.id).where(

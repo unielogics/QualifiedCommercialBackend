@@ -91,6 +91,7 @@ class MeResponse(ORMModel):
     # Agreement AND the company's Referral Protection Agreement status.
     referral_partner_company_id: UUID | None = None
     referral_partner_company_admin: bool = False
+    partner_portal_type: Literal["accountant", "broker"] | None = None
     account_types: list[str]
     account_status: str
     # An operator's own contact details. The Production Package names the
@@ -121,12 +122,18 @@ class MeResponse(ORMModel):
 @router.get("/me", response_model=MeResponse)
 async def me(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> MeResponse:
     from app.dealer_os.services.prospects import pipeline_effective_enabled
+    from app.services import partner_team
 
     products = account_types(user)
     effective_account_types = sorted(
         {*console_keys(user), *(product.value for product in products)}
     )
     latest = await ack.latest_acceptance(db, user.id)
+    portal = None
+    if user.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
+        firm_type = await partner_team.portal_type(db, user.referral_partner_company_id)
+        if firm_type in partner_team.TEAM_PORTALS:
+            portal = firm_type
     return MeResponse(
         id=str(user.id),
         clerk_id=user.clerk_id,
@@ -136,6 +143,7 @@ async def me(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> MeRespons
         ui_locale=getattr(user, "ui_locale", "en") or "en",
         referral_partner_company_id=user.referral_partner_company_id,
         referral_partner_company_admin=bool(getattr(user, "referral_partner_company_admin", False)),
+        partner_portal_type=portal,
         account_types=effective_account_types,
         account_status=user.account_status,
         phone=user.phone,
