@@ -15,6 +15,7 @@ The dashboard mirrors the website rule in `src/lib/businessProfile.ts`. Change b
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -144,6 +145,26 @@ def clean_address(field: str, raw: Any) -> str | None:
     elif field == "business_zip" and not re.fullmatch(r"[0-9]{5}(?:-[0-9]{4})?", text):
         raise ValueError("Enter a five-digit ZIP code or ZIP+4.")
     return text
+
+
+def save_desk_address(intake: Any, address: Mapping[str, str | None]) -> None:
+    """Keep operator address edits with the file without rewriting client answers."""
+    if not address:
+        return
+    state = dict(intake.intake_state or {})
+    facts = dict(state["desk_facts"]) if isinstance(state.get("desk_facts"), dict) else {}
+    for field in ADDRESS_FIELDS:
+        if field in address:
+            facts[field] = clean_address(field, address[field])
+    state["desk_facts"] = facts
+    intake.intake_state = state
+
+
+def sync_linked_bucket_name(intake: Any, bucket: Any) -> None:
+    if bucket is not None and bucket.name_sync_mode == "linked":
+        linked_name = (intake.business_name or intake.full_name or "Application").strip()[:180]
+        bucket.name = linked_name
+        bucket.client_name = linked_name
 
 
 def clean_industry(raw: Any) -> str | None:
