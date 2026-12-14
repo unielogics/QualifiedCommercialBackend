@@ -1090,7 +1090,9 @@ async def update_lead_contact(
     because one client can own multiple files with different entity contacts.
     """
     core._require_governance_admin(user)
-    intake = await core._load_admin_dealer_lead(db, intake_id)
+    # Verify can fill missing address fields on this intake. Read the current
+    # desk facts under the same row lock before merging contact edits.
+    intake = await core._load_admin_dealer_lead(db, intake_id, lock=True)
     values = payload.model_dump(exclude_unset=True)
     if "requested_loan_amount" in values:
         current = core.funding_requests.intake_requested_amount(intake)
@@ -1143,13 +1145,12 @@ async def update_lead_contact(
             facts["business_website_none"] = none
         if "business_description" in values:
             facts["business_description"] = core.business_profile.clean_description(values.pop("business_description"))
-        for key in core.business_profile.ADDRESS_FIELDS:
-            if key in values:
-                facts[key] = core.business_profile.clean_address(key, values.pop(key))
+        address = {key: values.pop(key) for key in core.business_profile.ADDRESS_FIELDS if key in values}
         if "industry" in values:
             facts["industry"] = core.business_profile.clean_industry(values.pop("industry"))
         state["desk_facts"] = facts
         intake.intake_state = state
+        core.business_profile.save_desk_address(intake, address)
         values_logged = [*values_logged, *business_keys]
         if {"industry", "business_description"}.intersection(business_keys):
             await core.business_profile.rearm_unclassified_suggestion(db, intake)
@@ -1161,10 +1162,7 @@ async def update_lead_contact(
         setattr(intake, field, str(value) if field == "email" and value is not None else value)
     if {"business_name", "full_name"}.intersection(values):
         bucket = await db.get(core.Bucket, intake.bucket_id)
-        if bucket is not None and bucket.name_sync_mode == "linked":
-            linked_name = (intake.business_name or intake.full_name or "Application").strip()[:180]
-            bucket.name = linked_name
-            bucket.client_name = linked_name
+        core.business_profile.sync_linked_bucket_name(intake, bucket)
     changed = ", ".join(sorted([*values, *values_logged])) or "No fields changed"
     await core._log(
         db,

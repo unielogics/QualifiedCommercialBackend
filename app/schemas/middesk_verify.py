@@ -4,10 +4,20 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+
+from app.services.business_profile import clean_address
+
+ADDRESS_FIELDS = {
+    "address_line1": "business_street",
+    "city": "business_city",
+    "state": "business_state",
+    "postal_code": "business_zip",
+}
 
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180, pattern=r"^[^\x00-\x1f\x7f]+$")]
 Street = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255, pattern=r"^[^\x00-\x1f\x7f]+$")]
+City = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120, pattern=r"^[^\x00-\x1f\x7f]+$")]
 State = Annotated[str, StringConstraints(pattern=r"^[A-Z]{2}$")]
 ZipCode = Annotated[str, StringConstraints(pattern=r"^[0-9]{5}(?:-[0-9]{4})?$")]
 
@@ -19,11 +29,23 @@ VerifyBlock = Literal[
 ]
 
 
-class VerifyAddress(BaseModel):
+class VerifyAddressDefaults(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    address_line1: Street | None = None
+    city: City | None = None
+    state: State | None = None
+    postal_code: ZipCode | None = None
+
+    @field_validator(*ADDRESS_FIELDS)
+    @classmethod
+    def normalize_address_field(cls, value, info):
+        return clean_address(ADDRESS_FIELDS[info.field_name], value)
+
+
+class VerifyAddress(VerifyAddressDefaults):
     address_line1: Street
-    city: ShortText
+    city: City
     state: State
     postal_code: ZipCode
 
@@ -36,8 +58,9 @@ class VerifyBusiness(BaseModel):
 
 
 class VerifyIdentity(BaseModel):
-    legal_name: ShortText
+    legal_name: ShortText | None = None
     address: VerifyAddress | None = None
+    address_defaults: dict[str, str] | None = None
 
 
 class VerifyRequest(BaseModel):
@@ -46,6 +69,7 @@ class VerifyRequest(BaseModel):
     request_id: UUID
     confirmed: bool = Field(strict=True)
     business: VerifyBusiness
+    identity_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class VerifyFinding(BaseModel):
@@ -59,6 +83,8 @@ class VerifyRunRead(BaseModel):
     status: VerifyStatus
     findings: list[VerifyFinding]
     report_available: bool
+    business_address_saved: bool | None = None
+    business_name_saved: bool | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -67,4 +93,5 @@ class VerifyRead(BaseModel):
     enabled: bool = False
     block_reason: VerifyBlock | None = None
     business: VerifyIdentity | None = None
+    identity_revision: str | None = None
     run: VerifyRunRead | None = None

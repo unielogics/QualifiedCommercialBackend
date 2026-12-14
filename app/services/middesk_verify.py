@@ -12,10 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models.application_profile import ApplicationProfile
+from app.models.bucket import Bucket
 from app.models.middesk_verify import MiddeskVerifyRun
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.schemas.middesk_verify import (
+    ADDRESS_FIELDS,
     VerifyAddress,
+    VerifyAddressDefaults,
     VerifyBlock,
     VerifyBusiness,
     VerifyIdentity,
@@ -23,7 +26,7 @@ from app.schemas.middesk_verify import (
     VerifyRequest,
     VerifyRunRead,
 )
-from app.services.business_profile import of_intake
+from app.services.business_profile import of_intake, save_desk_address, sync_linked_bucket_name
 from app.services.middesk_verify_client import (
     PRODUCT,
     MiddeskVerifyClient,
@@ -54,34 +57,38 @@ def configuration_issue(profile_id: UUID) -> VerifyBlock | None:
     return None
 
 
-async def saved_business(
+async def _load_intake(
     db: AsyncSession, profile: ApplicationProfile, *, lock: bool = False,
-) -> VerifyIdentity | None:
+) -> PublicUnderwritingIntake | None:
     if profile.intake_id is None:
         return None
     query = select(PublicUnderwritingIntake).where(PublicUnderwritingIntake.id == profile.intake_id)
     if lock:
         query = query.with_for_update().execution_options(populate_existing=True)
-    intake = await db.scalar(query)
+    return await db.scalar(query)
+
+
+def _read_identity(intake: PublicUnderwritingIntake | None) -> VerifyIdentity | None:
     if intake is None:
         return None
     address = of_intake(intake)
+    values = {}
+    for field, key in ADDRESS_FIELDS.items():
+        try:
+            part = VerifyAddressDefaults.model_validate({field: address[key.removeprefix("business_")]})
+        except ValidationError:
+            continue
+        values.update(part.model_dump(exclude_none=True))
+    legal_name = (intake.business_name or "").strip() or None
     try:
-        structured_address = VerifyAddress(
-            address_line1=address["street"],
-            city=address["city"],
-            state=address["state"],
-            postal_code=address["zip"],
-        )
-    except ValidationError:
-        structured_address = None
-    try:
-        return VerifyIdentity(legal_name=intake.business_name, address=structured_address)
+        if len(values) == len(ADDRESS_FIELDS):
+            return VerifyIdentity(legal_name=legal_name, address=VerifyAddress.model_validate(values))
+        return VerifyIdentity(legal_name=legal_name, address_defaults=values or None)
     except ValidationError:
         return None
 
 
-def digest(business: VerifyBusiness) -> str:
+def digest(business: VerifyBusiness | VerifyIdentity) -> str:
     return hashlib.sha256(business.model_dump_json().encode()).hexdigest()
 
 
@@ -89,7 +96,9 @@ def _aware(value: datetime) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=UTC)
 
 
-def read_run(run: MiddeskVerifyRun) -> VerifyRunRead:
+def read_run(
+    run: MiddeskVerifyRun, *, business_address_saved: bool | None = None, business_name_saved: bool | None = None,
+) -> VerifyRunRead:
     status = run.status
     # A process can stop after persisting the one order attempt and before binding
     # the response. Keep the claim and expose the uncertain outcome.
@@ -100,19 +109,21 @@ def read_run(run: MiddeskVerifyRun) -> VerifyRunRead:
         status=status,
         findings=run.findings,
         report_available=bool(run.provider_business_id and status in FINAL),
+        business_address_saved=business_address_saved,
+        business_name_saved=business_name_saved,
         created_at=run.created_at,
         updated_at=run.updated_at,
     )
 
 
-async def read(db: AsyncSession, profile: ApplicationProfile) -> VerifyRead:
+async def read(db: AsyncSession, profile: ApplicationProfile, *, can_save_name: bool) -> VerifyRead:
     run = await db.scalar(select(MiddeskVerifyRun).where(MiddeskVerifyRun.profile_id == profile.id))
     if run is not None:
         return VerifyRead(enabled=True, run=read_run(run))
-    business = await saved_business(db, profile)
-    if business is None:
+    business = _read_identity(await _load_intake(db, profile))
+    if business is None or (business.legal_name is None and not can_save_name):
         return VerifyRead(enabled=False, block_reason="business_identity_required")
-    return VerifyRead(enabled=True, business=business)
+    return VerifyRead(enabled=True, business=business, identity_revision=digest(business))
 
 
 def _association(run: MiddeskVerifyRun, data: dict) -> UUID:
@@ -200,7 +211,7 @@ def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
 
 
 async def start(
-    db: AsyncSession, profile: ApplicationProfile, user_id: UUID, payload: VerifyRequest,
+    db: AsyncSession, profile: ApplicationProfile, user_id: UUID, payload: VerifyRequest, *, can_save_name: bool,
 ) -> VerifyRunRead:
     if not payload.confirmed:
         raise HTTPException(422, "Confirm the saved business name and reviewed address before requesting verification.")
@@ -210,20 +221,33 @@ async def start(
         if existing.request_id == payload.request_id and existing.reviewed_digest == reviewed_digest:
             return read_run(existing)
         raise HTTPException(409, "This file already has a Middesk verification request.")
-    saved = await saved_business(db, profile, lock=True)
-    if (
-        saved is None
-        or saved.legal_name != payload.business.legal_name
-        or (saved.address is not None and saved.address != payload.business.address)
-    ):
+    intake = await _load_intake(db, profile, lock=True)
+    saved = _read_identity(intake)
+    if intake is None or saved is None:
         raise HTTPException(409, "The saved business details changed or are incomplete. Reopen the review.")
-    business = VerifyBusiness(legal_name=saved.legal_name, address=saved.address or payload.business.address)
+    if payload.identity_revision is not None and payload.identity_revision != digest(saved):
+        raise HTTPException(409, "The saved business details changed. Reopen the review.")
+    save_name = saved.legal_name is None
+    if save_name and not can_save_name:
+        raise HTTPException(403, "A Super Admin must save the legal business name before requesting verification.")
+    if not save_name and saved.legal_name != payload.business.legal_name:
+        raise HTTPException(409, "The saved legal business name changed. Reopen the review.")
+    confirmed_address = payload.business.address.model_dump()
+    saved_address = saved.address.model_dump() if saved.address is not None else saved.address_defaults or {}
+    if any(confirmed_address[field] != value for field, value in saved_address.items()):
+        raise HTTPException(409, "The saved business address changed. Reopen the review.")
+    manual_address = {key: confirmed_address[field] for field, key in ADDRESS_FIELDS.items() if field not in saved_address}
+    business = VerifyBusiness(legal_name=saved.legal_name or payload.business.legal_name, address=payload.business.address)
     run = MiddeskVerifyRun(
         id=uuid4(), profile_id=profile.id, requested_by_user_id=user_id, request_id=payload.request_id,
         reviewed_digest=reviewed_digest, status="submitting", findings=[],
     )
     try:
         async with db.begin_nested():
+            if save_name:
+                intake.business_name = business.legal_name
+                sync_linked_bucket_name(intake, await db.get(Bucket, intake.bucket_id))
+            save_desk_address(intake, manual_address)
             db.add(run)
             await db.flush()
     except IntegrityError:
@@ -241,7 +265,7 @@ async def start(
         run.status = "failed" if exc.rejected else "submission_unconfirmed"
     await db.commit()
     await db.refresh(run)
-    return read_run(run)
+    return read_run(run, business_address_saved=bool(manual_address), business_name_saved=save_name)
 
 
 async def _load_run(

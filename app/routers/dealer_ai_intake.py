@@ -9604,13 +9604,19 @@ async def _profile_hold_intake_ids(
     return {row for row in rows if row is not None}
 
 
-async def _load_admin_dealer_lead(db: AsyncSession, intake_id: UUID, *, refresh: bool = False) -> PublicUnderwritingIntake:
+async def _load_admin_dealer_lead(
+    db: AsyncSession, intake_id: UUID, *, refresh: bool = False, lock: bool = False,
+) -> PublicUnderwritingIntake:
+    query = (
+        select(PublicUnderwritingIntake)
+        .where(PublicUnderwritingIntake.id == intake_id)
+        .execution_options(populate_existing=refresh or lock)
+    )
+    if lock:
+        query = query.with_for_update(of=PublicUnderwritingIntake)
     intake = (
         await db.execute(
-            select(PublicUnderwritingIntake)
-            .where(PublicUnderwritingIntake.id == intake_id)
-            .execution_options(populate_existing=refresh)
-            .options(
+            query.options(
                 selectinload(PublicUnderwritingIntake.bucket).selectinload(Bucket.requested_documents).selectinload(BucketRequestedDocument.template_file),
                 selectinload(PublicUnderwritingIntake.bucket).selectinload(Bucket.files),
                 selectinload(PublicUnderwritingIntake.bucket).selectinload(Bucket.notes),

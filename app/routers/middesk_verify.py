@@ -38,13 +38,13 @@ async def read_verify(profile_id: UUID, user: CurrentUser, db: Db, response: Res
     if issue := service.configuration_issue(profile_id):
         return VerifyRead(enabled=False, block_reason=issue)
     profile = await profiles.load_profile(db, profile_id, user)
-    return await service.read(db, profile)
+    return await service.read(db, profile, can_save_name=user.role == Role.SUPER_ADMIN)
 
 
 @router.post("/{profile_id}/middesk/production/runs", response_model=VerifyRunRead)
 async def start_verify(profile_id: UUID, payload: VerifyRequest, user: CurrentUser, db: Db):
     profile = await _scoped(db, profile_id, user)
-    return await service.start(db, profile, user.id, payload)
+    return await service.start(db, profile, user.id, payload, can_save_name=user.role == Role.SUPER_ADMIN)
 
 
 @router.post("/{profile_id}/middesk/production/runs/{run_id}/refresh", response_model=VerifyRunRead)
