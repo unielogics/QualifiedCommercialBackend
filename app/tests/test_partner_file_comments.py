@@ -50,7 +50,8 @@ async def test_staff_posts_one_explicit_comment_and_reads_exact_firm_history(db)
         reply = await api.post(path_for(intake.id), json=request)
         assert reply.status_code == 201
         comment = reply.json()
-        assert set(comment) == {"id", "author_name", "body", "created_at"}
+        assert set(comment) == {"id", "author_kind", "author_name", "body", "created_at"}
+        assert comment["author_kind"] == "qc"
         assert comment["body"] == request["body"].strip()
         assert comment["author_name"] == staff.name
         assert (await api.post(path_for(intake.id), json=request)).json() == comment
@@ -98,3 +99,35 @@ async def test_unassigned_intake_has_no_partner_audience(db):
         })
         assert response.status_code == 404
     assert await db.scalar(select(func.count()).select_from(PartnerFileComment)) == 0
+
+
+async def test_partner_note_appears_in_same_staff_channel_and_stays_in_its_firm(db):
+    company, member, staff, intake, link = await setup(db)
+    same_firm_unassigned = await person(db, company)
+    other_firm = await firm(db, "Another CPA firm")
+    outsider = await person(db, other_firm, admin=True)
+    await db.commit()
+    notes = f"/partner-workspace/files/{intake.id}/notes"
+    payload = {"body": "The updated bank statement is attached.", "idempotency_key": str(uuid4())}
+    async with api_for(db, member) as api:
+        reply = await api.post(notes, json=payload)
+        assert reply.status_code == 201, reply.text
+        note = reply.json()
+        assert note["author_kind"] == "partner"
+        assert note["author_name"] == member.name
+        assert (await api.post(notes, json=payload)).json() == note
+        assert (await api.post(notes, json={**payload, "body": "Changed"})).status_code == 409
+        assert (await api.post(notes, json={**payload, "author_kind": "qc"})).status_code == 422
+        assert (await api.get(notes)).json() == {"items": [note]}
+    async with api_for(db, staff) as api:
+        assert (await api.get(path_for(intake.id))).json()["items"] == [note]
+        assert (await api.post(notes, json=payload)).status_code == 403
+    for denied in (same_firm_unassigned, outsider):
+        async with api_for(db, denied) as api:
+            assert (await api.get(notes)).status_code == 404
+            assert (await api.post(notes, json=payload)).status_code == 404
+    link.company_id = other_firm.id
+    await db.commit()
+    async with api_for(db, outsider) as api:
+        assert (await api.get(notes)).json() == {"items": []}
+    assert await db.scalar(select(func.count()).select_from(PartnerFileComment)) == 1

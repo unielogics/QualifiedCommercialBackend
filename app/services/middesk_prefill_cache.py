@@ -1,4 +1,4 @@
-"""Reuse public UltraFlex results without keeping raw EINs or provider payloads."""
+"""Reuse Smart Populate results without keeping raw EINs or provider payloads."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import logging
 import re
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 from weakref import WeakValueDictionary
 
 from pydantic import ValidationError
@@ -33,10 +34,12 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _fingerprint(ein: str, key: str) -> str:
-    # Scope to this public form and this production credential.
-    message = ("qc-ultraflex-public-middesk-prefill-v1:" + ein).encode()
-    return hmac.digest(key.encode(), message, "sha256").hex()
+def _fingerprint(ein: str, key: str, *, firm_id: UUID | None) -> str:
+    if firm_id is None:
+        namespace = "qc-ultraflex-public-middesk-prefill-v1"
+    else:
+        namespace = f"qc-partner-middesk-prefill-v1:{firm_id}"
+    return hmac.digest(key.encode(), f"{namespace}:{ein}".encode(), "sha256").hex()
 
 
 @asynccontextmanager
@@ -52,6 +55,18 @@ async def _serialized_lookup(db: AsyncSession, fingerprint: str):
         yield
 
 
+@asynccontextmanager
+async def _cache_transaction(db: AsyncSession, fingerprint: str, *, caller_transaction: bool):
+    if caller_transaction:
+        # Use a savepoint so cache errors leave the draft request usable.
+        async with db.begin_nested(), _serialized_lookup(db, fingerprint):
+            yield
+        return
+    async with _serialized_lookup(db, fingerprint):
+        yield
+        await db.commit()
+
+
 async def _prune_expired(db: AsyncSession, now: datetime) -> None:
     entry = MiddeskPrefillCacheEntry
     expired = select(entry.fingerprint).where(entry.expires_at <= now).order_by(entry.expires_at).limit(_PURGE_BATCH)
@@ -62,14 +77,17 @@ async def _prune_expired(db: AsyncSession, now: datetime) -> None:
     )
 
 
-async def lookup_cached(db: AsyncSession, ein: str, key: str) -> PrefillResult:
-    """Look up a normalized EIN at most once while its cached result is fresh."""
-    fingerprint = _fingerprint(ein, key)
+async def lookup_cached(
+    db: AsyncSession, ein: str, key: str, *, firm_id: UUID | None = None,
+) -> PrefillResult:
+    """Reuse a normalized EIN's result within the calling workspace until it expires."""
+    fingerprint = _fingerprint(ein, key, firm_id=firm_id)
+    scope = "Partner" if firm_id is not None else "Public"
     trace = request_context.request_id()
     if not re.fullmatch(r"[0-9a-f]{32}", trace):
         trace = "-"
     try:
-        async with _serialized_lookup(db, fingerprint):
+        async with _cache_transaction(db, fingerprint, caller_transaction=firm_id is not None):
             # Keep concurrent pruning on other EINs from deleting this row while it refreshes.
             entry = await db.get(
                 MiddeskPrefillCacheEntry, fingerprint, populate_existing=True, with_for_update=True
@@ -79,12 +97,11 @@ async def lookup_cached(db: AsyncSession, ein: str, key: str) -> PrefillResult:
                 expires = entry.expires_at
                 if expires.replace(tzinfo=expires.tzinfo or UTC) > now:
                     result = PrefillResult.model_validate(entry.result)
-                    await db.commit()
-                    log.info("Public Middesk prefill cache hit request_id=%s status=%s", trace, result.status)
+                    log.info("%s Middesk prefill cache hit request_id=%s status=%s", scope, trace, result.status)
                     return result
 
             result = await middesk_prefill.lookup(ein, key)
-            log.info("Public Middesk prefill upstream result request_id=%s status=%s", trace, result.status)
+            log.info("%s Middesk prefill upstream result request_id=%s status=%s", scope, trace, result.status)
             now = _now()
             if entry is None:
                 entry = MiddeskPrefillCacheEntry(fingerprint=fingerprint)
@@ -93,9 +110,9 @@ async def lookup_cached(db: AsyncSession, ein: str, key: str) -> PrefillResult:
             entry.expires_at = now + _TTL[result.status]
             await db.flush()
             await _prune_expired(db, now)
-            await db.commit()
             return result
     except (SQLAlchemyError, ValidationError):
-        await db.rollback()
-        log.warning("Public Middesk prefill cache unavailable request_id=%s", trace)
+        if firm_id is None:
+            await db.rollback()
+        log.warning("%s Middesk prefill cache unavailable request_id=%s", scope, trace)
         return PrefillResult(status="unavailable")

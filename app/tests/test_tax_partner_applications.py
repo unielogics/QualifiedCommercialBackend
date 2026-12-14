@@ -48,7 +48,7 @@ from app.schemas.tax_partner_application import (
     ProfileConsent,
     SourceReview,
 )
-from app.services import middesk_prefill
+from app.services import middesk_prefill, middesk_prefill_cache
 from app.services import tax_partner_applications as service
 from app.services.main_street_programs import (
     MAIN_STREET_INDUSTRIES,
@@ -77,8 +77,9 @@ def fields():
         "requested_amount": 50000, "loan_purpose": "Working capital"}
 
 
-async def setup_draft(db, *, complete_fields=True):
-    company = await firm(db, "Synthetic migration firm " + uuid4().hex)
+async def setup_draft(db, *, complete_fields=True, company=None):
+    if company is None:
+        company = await firm(db, "Synthetic migration firm " + uuid4().hex)
     partner = await person(db, company, admin=True)
     body = DraftCreate(idempotency_key=uuid4(), client={"full_name": "Synthetic Client", "email": f"{uuid4().hex}@example.com",
         "phone": "+14075551212", "business_name": "Synthetic Client Business"}, authority=authority(), fields=fields() if complete_fields else {})
@@ -381,6 +382,52 @@ async def test_business_prefill_route_is_opt_in_scoped_and_returns_suggestions_o
         consent.revoked_at = service.now()
         await db.flush()
         assert (await api.get(ein_path)).status_code == 403
+
+
+async def test_business_prefill_cache_reuses_matches_within_each_authorized_firm(db, monkeypatch):
+    first = await setup_draft(db, complete_fields=False)
+    colleague = await setup_draft(db, complete_fields=False, company=first.company)
+    another_firm = await setup_draft(db, complete_fields=False)
+    settings = partner_prefill_settings()
+    monkeypatch.setattr(service, "get_settings", lambda: settings)
+    monkeypatch.setattr(middesk_prefill, "allow_partner_lookup", lambda *_: True)
+    checked_at = service.now()
+    monkeypatch.setattr(middesk_prefill_cache, "_now", lambda: checked_at)
+    statuses = [
+        middesk_prefill.PrefillResult(status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name=name))
+        for name in ("First firm match", "Other firm match", "Public match", "Refreshed firm match")
+    ]
+    lookup = AsyncMock(side_effect=statuses)
+    monkeypatch.setattr(middesk_prefill, "lookup", lookup)
+
+    async def search(setup, ein="29-5010382"):
+        payload = DraftBusinessPrefill(ein=ein, expected_revision=setup.read["revision"], authorized=True)
+        result = await service.business_prefill(db, setup.partner, setup.id, payload)
+        await db.commit()
+        return result
+
+    assert (await search(first)).suggestions.legal_name == "First firm match"
+    checked_at += timedelta(days=29, hours=23)
+    assert (await search(colleague, "295010382")).suggestions.legal_name == "First firm match"
+    lookup.assert_awaited_once()
+
+    record = await db.scalar(select(Consent).where(Consent.draft_id == colleague.id))
+    record.revoked_at = service.now()
+    await db.commit()
+    with pytest.raises(HTTPException, match="403"):
+        await search(colleague)
+    lookup.assert_awaited_once()
+
+    assert (await search(another_firm)).suggestions.legal_name == "Other firm match"
+    async with AsyncSession(db.bind, expire_on_commit=False) as cache_db:
+        key = middesk_prefill.partner_configured_key(settings)
+        assert key is not None
+        result = await middesk_prefill_cache.lookup_cached(cache_db, "295010382", key)
+    assert result.suggestions.legal_name == "Public match"
+
+    checked_at += timedelta(hours=1)
+    assert (await search(first)).suggestions.legal_name == "Refreshed firm match"
+    assert lookup.await_count == 4
 
 
 async def test_business_prefill_discards_result_when_draft_authority_changes(db, monkeypatch):
