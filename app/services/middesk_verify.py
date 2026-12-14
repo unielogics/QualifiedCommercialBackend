@@ -1,12 +1,13 @@
 """A reviewed production Verify order and its informational receipt."""
 
+import asyncio
 import hashlib
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,8 +27,9 @@ from app.schemas.middesk_verify import (
     VerifyRequest,
     VerifyRunRead,
 )
-from app.schemas.middesk_verify_research import VerifyUccRead, VerifyUccRequest
+from app.schemas.middesk_verify_research import VerifyOrdersRequest
 from app.services import middesk_verify_evidence as evidence
+from app.services import middesk_verify_orders as orders
 from app.services.business_profile import of_intake, save_desk_address, sync_linked_bucket_name
 from app.services.middesk_verify_client import (
     PRODUCT,
@@ -116,6 +118,8 @@ def read_run(
         provider_business_id=run.provider_business_id,
         details=research.get("details"),
         ucc=ucc,
+        products=orders.read_products(research),
+        suggested_products=research.get("suggested_products", []),
         status=status,
         findings=run.findings,
         report_available=bool(run.provider_business_id and status in FINAL),
@@ -129,11 +133,11 @@ def read_run(
 async def read(db: AsyncSession, profile: ApplicationProfile, *, can_save_name: bool) -> VerifyRead:
     run = await db.scalar(select(MiddeskVerifyRun).where(MiddeskVerifyRun.profile_id == profile.id))
     if run is not None:
-        return VerifyRead(enabled=True, run=read_run(run))
+        return VerifyRead(enabled=True, products_enabled=True, run=read_run(run))
     business = _read_identity(await _load_intake(db, profile))
     if business is None or (business.legal_name is None and not can_save_name):
         return VerifyRead(enabled=False, block_reason="business_identity_required")
-    return VerifyRead(enabled=True, business=business, identity_revision=digest(business))
+    return VerifyRead(enabled=True, products_enabled=True, business=business, identity_revision=digest(business))
 
 
 def _association(run: MiddeskVerifyRun, data: dict) -> UUID:
@@ -192,36 +196,12 @@ def _verify_order_status(data: dict, business_id: UUID) -> tuple[bool, bool]:
         order for order in orders[:50]
         if isinstance(order, dict)
         and order.get("product", order.get("package")) == PRODUCT
-        and order.get("business_id") == str(business_id)
+        and order.get("business_id", str(business_id)) == str(business_id)
     ] if isinstance(orders, list) else []
     terminal = data.get("status") in ("in_review", "approved", "rejected") and bool(verify_orders)
     terminal = terminal and all(order.get("status") in ORDER_FINAL for order in verify_orders)
     verified = terminal and data.get("status") != "rejected" and all(order.get("status") != "rejected" for order in verify_orders)
     return terminal, verified
-
-
-def _ucc_observation(run: MiddeskVerifyRun, data: dict, business_id: UUID, *, ready: bool) -> dict:
-    research = run.research or {}
-    previous = research.get("ucc") or {}
-    bound_order = research.get("ucc_order_id")
-    orders, certain = evidence.business_ucc_orders(data, business_id)
-    if bound_order:
-        order = next((row for row in orders if evidence.provider_order_id(row) == bound_order), None)
-    else:
-        # Reuse a prior search from the Middesk account, including the broader liens product.
-        order = next((row for row in orders if row.get("status") in ("completed", "approved")), None)
-        order = order or next(iter(orders), None)
-    if order is not None:
-        result = evidence.ucc_result(order, data.get("liens"))
-        if previous.get("status") == "complete" and result["status"] not in ("complete", "failed"):
-            return research
-        if result["status"] == "complete" and result["filing_count"] is None and previous.get("filing_count") is not None:
-            return research
-        return {**research, "ucc_order_id": evidence.provider_order_id(order), "ucc": result}
-    if bound_order or run.ucc_requested_at:
-        return research
-    ucc = VerifyUccRead(status="not_ordered" if certain else "unavailable", can_request=certain and ready)
-    return {**research, "ucc": ucc.model_dump(mode="json")}
 
 
 def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
@@ -235,7 +215,7 @@ def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
     if run.status in FINAL and not terminal:
         # A separate Middesk order can make the business temporarily pending
         # without undoing Verify or preventing us from observing the UCC order.
-        run.research = _ucc_observation(run, data, business_id, ready=False)
+        run.research = orders.observe(run, data, business_id, ready=False)
         return
 
     run.provider_business_id = business_id
@@ -252,7 +232,7 @@ def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
     for field in ("connections", "connections_count"):
         if field in previous_details:
             details[field] = previous_details[field]
-    run.research = {**_ucc_observation(run, data, business_id, ready=verified), "details": details}
+    run.research = {**orders.observe(run, data, business_id, ready=verified), "details": details}
 
 
 async def start(
@@ -286,6 +266,7 @@ async def start(
     run = MiddeskVerifyRun(
         id=uuid4(), profile_id=profile.id, requested_by_user_id=user_id, request_id=payload.request_id,
         reviewed_digest=reviewed_digest, status="submitting", findings=[],
+        research={"suggested_products": payload.products},
     )
     try:
         async with db.begin_nested():
@@ -334,6 +315,8 @@ async def refresh(db: AsyncSession, profile_id: UUID, run_id: UUID) -> VerifyRun
     try:
         client = MiddeskVerifyClient()
         data = await client.retrieve(run.provider_business_id)
+        _association(run, data)
+        data = await orders.enrich(client, run.provider_business_id, data)
         apply_result(run, data)
     except VerifyProviderError:
         raise HTTPException(502, "Middesk could not refresh this verification. Try again shortly.") from None
@@ -353,66 +336,80 @@ async def refresh(db: AsyncSession, profile_id: UUID, run_id: UUID) -> VerifyRun
     return read_run(run)
 
 
-async def start_ucc(
-    db: AsyncSession, profile_id: UUID, run_id: UUID, user_id: UUID, payload: VerifyUccRequest,
+async def start_orders(
+    db: AsyncSession, profile_id: UUID, run_id: UUID, user_id: UUID, payload: VerifyOrdersRequest,
 ) -> VerifyRunRead:
     if not payload.confirmed:
-        raise HTTPException(422, "Confirm the separate UCC search before placing an order.")
+        raise HTTPException(422, "Confirm the additional searches and possible fees before placing an order.")
     run = await _load_run(db, profile_id, run_id, lock=True)
-    if run.ucc_requested_at or (run.research or {}).get("ucc_order_id"):
-        return read_run(run)
     if run.provider_business_id is None or run.status not in FINAL:
-        raise HTTPException(409, "Finish Middesk business verification before requesting UCC filings.")
+        raise HTTPException(409, "Finish Middesk business verification before ordering additional searches.")
     business_id = run.provider_business_id
+    prior_website = ((run.research or {}).get("details") or {}).get("website")
+    requested = [key for key in payload.products if not orders.claimed(run, key)]
+    if not requested:
+        return read_run(run)
+
     try:
         client = MiddeskVerifyClient()
         data = await client.retrieve(business_id)
+        _association(run, data)
         updated = _provider_timestamp(data)
         if run.provider_updated_at and updated and _aware(run.provider_updated_at) > updated:
             raise VerifyProviderError()
+        data = await orders.enrich(client, business_id, data, checking_web=any(key in orders.WEB for key in requested))
         apply_result(run, data)
     except VerifyProviderError:
         raise HTTPException(502, "Middesk could not confirm the current orders. Refresh and try again.") from None
-    research = run.research or {}
-    orders, certain = evidence.business_ucc_orders(data, business_id)
-    terminal, _ = _verify_order_status(data, business_id)
-    if not terminal and not orders:
-        raise HTTPException(409, "Middesk is still processing this business verification. Refresh before requesting UCC filings.")
-    if orders or not certain or not (research.get("ucc") or {}).get("can_request"):
+
+    terminal, verified = _verify_order_status(data, business_id)
+    if not terminal:
+        raise HTTPException(409, "Middesk is still processing this business. Refresh before ordering searches.")
+    states = run.research["product_states"]
+    eligible = [key for key in requested if verified and states[key]["can_request"] and not orders.claimed(run, key)]
+    if "web_analysis" in eligible:
+        website = evidence.website_host(data)
+        if website:
+            if website != prior_website or (payload.website and payload.website[8:] != website):
+                raise HTTPException(409, "The website changed. Refresh before ordering Web Analysis.")
+        else:
+            if not payload.website:
+                raise HTTPException(422, "Enter the business website to request Web Analysis.")
+            # Existing businesses require a submitted website for Web Analysis.
+            # Never overwrite a different website or silently order an extra report.
+            submitted = data.get("submitted") or {}
+            if prior_website or not isinstance(submitted, dict) or submitted.get("website") or data.get("website"):
+                raise HTTPException(409, "Review the existing website in Middesk before ordering Web Analysis.")
+            try:
+                updated_data = await client.add_website(business_id, payload.website)
+                _association(run, updated_data)
+                if evidence.website_host(updated_data) != payload.website[8:]:
+                    raise VerifyProviderError()
+                updated_data = await orders.enrich(client, business_id, updated_data, checking_web=True)
+                if not _verify_order_status(updated_data, business_id)[1]:
+                    raise VerifyProviderError()
+                timestamp = _provider_timestamp(updated_data)
+                if run.provider_updated_at and timestamp and _aware(run.provider_updated_at) > timestamp:
+                    raise VerifyProviderError()
+                apply_result(run, updated_data)
+                # A provider-side rule might have created an order on update.
+                states = run.research["product_states"]
+                eligible = [key for key in eligible if states[key]["can_request"] and not orders.claimed(run, key)]
+            except VerifyProviderError:
+                raise HTTPException(502, "Could not confirm the website update. Refresh before ordering.") from None
+    if not eligible:
         await db.commit()
         await db.refresh(run)
         return read_run(run)
 
-    # Commit the claim before spending. A timeout, process stop, double-click,
-    # or replay can only refresh or reconcile the attempt on this same business.
-    submitting = VerifyUccRead(status="submitting").model_dump(mode="json")
-    claimed = await db.scalar(
-        update(MiddeskVerifyRun)
-        .where(MiddeskVerifyRun.id == run_id, MiddeskVerifyRun.ucc_requested_at.is_(None))
-        .values(research={**research, "ucc": submitting}, ucc_requested_at=datetime.now(UTC), ucc_requested_by_user_id=user_id)
-        .returning(MiddeskVerifyRun.id)
-    )
+    # Serialize all order paths on the same PostgreSQL row. Persist the entire
+    # selection before dispatch so even a lost response cannot repeat a charge.
+    orders.reserve(run, eligible, user_id)
     await db.commit()
-    if claimed is None:
-        await db.refresh(run)
-        return read_run(run)
-
-    order_id = None
-    try:
-        order = await client.request_ucc(business_id)
-        if order.get("business_id") != str(business_id) or order.get("product", order.get("package")) != evidence.UCC_PRODUCT:
-            raise VerifyProviderError()
-        if not (order_id := evidence.provider_order_id(order)):
-            raise VerifyProviderError()
-        result = evidence.ucc_result(order, None)
-    except VerifyProviderError as error:
-        status = "failed" if error.rejected else "submission_unconfirmed"
-        result = VerifyUccRead(status=status).model_dump(mode="json")
-
+    groups = orders.groups(eligible)
+    results = await asyncio.gather(*(orders.place(client, business_id, group) for group in groups))
     run = await _load_run(db, profile_id, run_id, lock=True)
-    research = run.research or {}
-    if not research.get("ucc_order_id"):
-        run.research = {**research, "ucc_order_id": order_id, "ucc": result}
+    orders.reconcile(run, dict(zip(groups, results, strict=True)))
     await db.commit()
     await db.refresh(run)
     return read_run(run)

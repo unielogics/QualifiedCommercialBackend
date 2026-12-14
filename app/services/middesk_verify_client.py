@@ -9,7 +9,8 @@ import httpx
 
 from app.config import Settings, get_settings
 from app.schemas.middesk_verify import VerifyBusiness
-from app.services.middesk_verify_evidence import UCC_PRODUCT
+from app.schemas.middesk_verify_research import PRODUCTS
+from app.services.middesk_verify_evidence import provider_order_id
 
 BASE_URL = "https://api.middesk.com/v1"
 PRODUCT = "business_verification_verify"
@@ -114,9 +115,57 @@ class MiddeskVerifyClient:
             raise VerifyProviderError()
         return response
 
-    async def request_ucc(self, business_id: UUID) -> dict:
+    async def add_website(self, business_id: UUID, website: str) -> dict:
         return await self._json_object(
-            "POST", f"/businesses/{business_id}/orders", "order", payload={"product": UCC_PRODUCT},
+            "PATCH", f"/businesses/{business_id}", "business", payload={"website": {"url": website}},
+        )
+
+    async def website(self, business_id: UUID) -> dict:
+        result = await self._json_object("GET", f"/businesses/{business_id}/website", "website")
+        if result.get("business_id") != str(business_id):
+            raise VerifyProviderError()
+        return result
+
+    async def order_history(self, business_id: UUID) -> list[dict]:
+        # The Business only embeds the latest order per product. Two website
+        # orders may cover different subproducts. Never guess on a partial list.
+        history = []
+        seen = set()
+        for page in range(1, 4):
+            result = await self._json_object(
+                "GET", f"/businesses/{business_id}/orders?per_page=50&page={page}", "list",
+            )
+            rows = result.get("data")
+            if not isinstance(rows, list) or len(rows) > 50 or any(
+                not isinstance(row, dict) or row.get("business_id") != str(business_id) for row in rows
+            ):
+                raise VerifyProviderError()
+            for row in rows:
+                identity = provider_order_id(row)
+                product = row.get("product", row.get("package"))
+                if not identity or identity in seen or not isinstance(product, str) or not product:
+                    raise VerifyProviderError()
+                seen.add(identity)
+            history.extend(rows)
+            if result.get("has_more") is False:
+                if result.get("total_count", len(history)) != len(history):
+                    raise VerifyProviderError()
+                return history
+            if result.get("has_more") is not True or not rows:
+                raise VerifyProviderError()
+        raise VerifyProviderError()
+
+    async def request_order(self, business_id: UUID, searches: tuple[str, ...]) -> dict:
+        if not searches or not set(searches).issubset(PRODUCTS):
+            raise VerifyProviderError(rejected=True)
+        if set(searches).issubset({"web_analysis", "industry_classification"}):
+            payload = {"product": "website", "subproducts": list(searches)}
+        elif len(searches) == 1:
+            payload = {"product": searches[0]}
+        else:
+            raise VerifyProviderError(rejected=True)
+        return await self._json_object(
+            "POST", f"/businesses/{business_id}/orders", "order", payload=payload,
         )
 
     async def retrieve_pdf(self, business_id: UUID) -> bytes:

@@ -11,7 +11,6 @@ VERIFY_CHECK_STATUS = {
     "success": "match", "warning": "review", "failure": "no_match", "pending": "pending",
 }
 UCC_PRODUCT = "ucc_liens"
-UCC_SEARCH_PRODUCTS = {UCC_PRODUCT, "liens"}
 UCC_ORDER_STATUS = {
     "created": "pending", "pending": "pending", "audited": "pending", "rejected": "failed",
     "completed": "complete", "approved": "complete",
@@ -118,6 +117,10 @@ def _check(row):
     return {"category": category, "label": label, "sub_label": _check_label(row.get("sub_label")), "status": result}
 
 
+def website_host(data: dict) -> str | None:
+    return _website(_object(data.get("submitted")).get("website")) or _website(data.get("website"))
+
+
 def details_for(data: dict) -> dict:
     names = [
         {"name": name, "type": _key(row.get("type")),
@@ -153,7 +156,7 @@ def details_for(data: dict) -> dict:
     ]
     formation = _object(data.get("formation"))
     return VerifyResearchDetails(
-        name=_text(data.get("name")), website=_website(data.get("website")), names=names,
+        name=_text(data.get("name")), website=website_host(data), names=names,
         addresses=addresses, people=people, registrations=[row for row in registrations if any(row.values())],
         formation={"date": _date(formation.get("formation_date")), "state": _state(formation.get("formation_state")),
                    "entity_type": _text(formation.get("entity_type"), 80), "status": _text(formation.get("status"), 80)}
@@ -194,19 +197,6 @@ def provider_order_id(order: dict) -> str | None:
     return None
 
 
-def business_ucc_orders(data: dict, business_id: UUID) -> tuple[list[dict], bool]:
-    orders = data.get("orders")
-    if not isinstance(orders, list) or len(orders) > 100:
-        return [], False
-    possible_orders = [
-        order for order in _rows(orders, 100)
-        if isinstance(product := order.get("product", order.get("package")), str) and product in UCC_SEARCH_PRODUCTS
-    ]
-    associated = [order for order in possible_orders if order.get("business_id") == str(business_id)
-                  and provider_order_id(order) is not None]
-    return associated, len(associated) == len(possible_orders)
-
-
 def _filing(row):
     documents = row.get("documents")
     return {
@@ -218,13 +208,24 @@ def _filing(row):
     }
 
 
-def ucc_result(order: dict, liens) -> dict:
+def _belongs_to_business(row: dict, business: dict) -> bool:
+    # Some embedded records omit the redundant parent ID. When present it
+    # must agree with the business and must never be a people search result.
+    return (
+        row.get("owner_type") in (None, "Business", "business")
+        and row.get("business_id", business.get("id")) == business.get("id")
+        and row.get("owner_id", business.get("id")) == business.get("id")
+    )
+
+
+def ucc_result(order: dict, business: dict) -> dict:
+    liens = business.get("liens")
     status = order.get("status")
     state = UCC_ORDER_STATUS.get(status, "unavailable") if isinstance(status, str) else "unavailable"
     if state != "complete" or not isinstance(liens, list):
         return VerifyUccRead(status=state).model_dump(mode="json")
-    business_liens = [row for row in liens if isinstance(row, dict) and row.get("type") == "ucc"]
-    typed = all(isinstance(row, dict) and row.get("type") in ("ucc", "state", "federal") for row in liens)
+    business_liens = [row for row in liens if isinstance(row, dict) and row.get("type") == "ucc" and _belongs_to_business(row, business)]
+    typed = all(isinstance(row, dict) and _belongs_to_business(row, business) and row.get("type") in ("ucc", "state", "federal") for row in liens)
     return VerifyUccRead(
         status=state, filing_count=len(business_liens) if typed else None,
         filings=[_filing(row) for row in business_liens[:MAX_ITEMS]],
