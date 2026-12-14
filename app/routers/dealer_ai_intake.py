@@ -4596,6 +4596,8 @@ def _merge_main_street_details(
         accepted["intent"] = "merchant_cash_advance"
     if state.get("funding_goal") == "term_loan":
         accepted["intent"] = "working_capital"
+    if isinstance(state.get("merchant_application"), dict):
+        accepted["intent"] = "merchant_services"
     existing.update(accepted)
     state["main_street_details"] = existing
     intake.intake_state = state
@@ -4663,14 +4665,18 @@ def _main_street_context(intake: PublicUnderwritingIntake) -> dict[str, Any]:
         return {**context, **term_context()}
 
     if kind == "non_lending":
+        from app.services.merchant_public_intake import report_policy
+
+        merchant_application = state.get("merchant_application") or {}
+        merchant_policy = report_policy(merchant_application)
         # No lending package, no program fit, no fundability verdict. Asking a
         # point-of-sale enquiry for two years of tax returns loses the lead, and
         # scoring it for fundability would be meaningless.
         context["baseline_document_policy"] = {
             "stage": "non_lending_enquiry",
             "allowed_document_categories": (
-                ["merchant processing statements — last 3 months"]
-                if intent == "merchant_services"
+                [merchant_policy["description"]]
+                if intent == "merchant_services" and merchant_policy["required"]
                 else []
             ),
             "do_not_request_other_document_categories": True,
@@ -4682,12 +4688,25 @@ def _main_street_context(intake: PublicUnderwritingIntake) -> dict[str, Any]:
             "imply a fundability verdict."
         )
         context["custom_instructions"] = (
-            "Non-lending enquiry. For merchant services, ask only for the last three "
-            "monthly processing statements and read the current effective rate and "
-            "monthly volume off them. For a business-systems enquiry, ask for nothing "
+            "Non-lending enquiry. For merchant services, ask only for the prior calendar-year "
+            "merchant processing report or the latest two completed monthly reports. "
+            "A combined report can cover both months. New businesses need no prior reports. "
+            "Read the current effective rate and monthly volume from existing-business reports. "
+            "Never ask for a third statement month, tax returns, bank statements, an EIN or a credit pull. "
+            "Applicant-declared report coverage is not staff-verified content. "
+            "For a business-systems enquiry, ask for nothing "
             "at all — it is a qualification conversation. Booking a call is the goal "
             "state, not a review."
         )
+        if intent == "merchant_services":
+            context["merchant_report_policy"] = merchant_policy
+            context["merchant_application"] = {
+                key: merchant_application[key] for key in (
+                    "business_status", "report_basis", "required_periods", "monthly_volume", "industry",
+                    "pos_software_or_terminals", "pos_software_name", "number_of_terminals", "terminal_brand_model",
+                    "report_coverage", "report_verification", "status",
+                ) if key in merchant_application
+            }
         return context
 
     context["loan_program_fit"] = _loan_program_fit(intake) or None
@@ -7720,6 +7739,12 @@ def _client_safe_intake_state(state: Any) -> dict[str, Any] | None:
 
 def _staff_intake_state(state: Any) -> dict[str, Any] | None:
     safe = _client_safe_intake_state(state)
+    if isinstance(state, dict):
+        from app.services.merchant_public_intake import staff_projection
+
+        merchant = staff_projection(state.get("merchant_application"))
+        if merchant:
+            safe = {**(safe or {}), "merchant_application": merchant}
     progress = state.get("ultraflex_draft_progress") if isinstance(state, dict) else None
     if not isinstance(progress, dict):
         return safe

@@ -937,7 +937,8 @@ def _split_name(name: str) -> tuple[str, str]:
 
 
 async def provision_profile_for_intake(
-    db: AsyncSession, intake: PublicUnderwritingIntake, *, seed_primary_owner: bool = True
+    db: AsyncSession, intake: PublicUnderwritingIntake, *, seed_primary_owner: bool = True,
+    seed_origination_fee: bool = True,
 ) -> ApplicationProfile:
     """The application profile for an AI-intake file, created if missing.
 
@@ -1031,7 +1032,8 @@ async def provision_profile_for_intake(
     if seed_primary_owner:
         await _seed_primary_owner(db, profile, intake=intake)
     from app.services.fee_pricing_policy import seed_default_origination
-    seed_default_origination(profile)
+    if seed_origination_fee:
+        seed_default_origination(profile)
     await ensure_supporting_document_group(db, profile)
     await db.flush()
     return profile
@@ -1048,6 +1050,8 @@ async def _seed_primary_owner(
     The credit flow needs an owner row to authorize against; this is a starting
     point the client corrects, not an assertion that they own all of it.
     """
+    if profile.funding_category == "merchant_services":
+        return
     if profile.dealer_id is not None or (intake is not None and getattr(intake, "client_contact_suppressed", False)):
         return
     count = int(

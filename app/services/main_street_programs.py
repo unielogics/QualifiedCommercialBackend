@@ -257,12 +257,12 @@ MAIN_STREET_REQUIRED_DOCUMENTS: list[dict[str, Any]] = [
 
 _MERCHANT_SERVICES_DOCUMENTS: list[dict[str, Any]] = [
     {
-        "name": "Merchant processing statements — last 3 months",
+        "name": "Merchant processing reports — prior year or latest 2 months",
         "category": "Merchant Processing",
         "description": (
-            "Upload the last three monthly statements from your current card "
-            "processor. They show your effective rate and monthly volume, which is "
-            "all we need to tell you whether we can beat it."
+            "Upload your prior calendar-year merchant processing report or the latest "
+            "two completed monthly reports from your current card processor. A combined "
+            "report may cover both months. New businesses do not need prior reports."
         ),
         "allow_multiple_files": True,
         "required": True,
@@ -684,11 +684,15 @@ def compute_main_street_program_fit(
     # statements, so the question is answered from the processing statements
     # themselves: what is the current effective rate and monthly volume.
     if slug == "merchant_services":
+        if det.get("merchant_business_status") == "new":
+            # A new processor setup has no historical statements or volume to
+            # screen. Staff reviews the setup without asking for prior reports.
+            return {}
         volume = _num(km.get("annualized_card_volume"))
         has_statements = _has(docs, "merchant processing")
         needs: list[str] = []
         if not has_statements:
-            needs.append("Your last 3 monthly processing statements")
+            needs.append("Your prior-year merchant processing report or latest 2 completed monthly processing statements")
         elif volume is None:
             needs.append("A processing statement that shows monthly volume and effective rate")
         return {
