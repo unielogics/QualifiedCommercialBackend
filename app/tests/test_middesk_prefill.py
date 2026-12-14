@@ -214,7 +214,7 @@ def test_concurrent_requests_for_the_same_ein_share_one_pull(route, monkeypatch)
 @pytest.mark.parametrize(
     ("status", "ttl"),
     [
-        ("matched", timedelta(days=7)),
+        ("matched", timedelta(days=30)),
         ("no_match", timedelta(hours=1)),
         ("unavailable", timedelta(seconds=30)),
     ],

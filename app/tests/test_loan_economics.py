@@ -494,7 +494,11 @@ def test_new_economics_models_use_a_single_following_migration():
 
     migrations = ScriptDirectory.from_config(Config("alembic.ini"))
     assert migrations.get_revision("0302_loan_economics").down_revision == "0301_loan_collection"
-    assert migrations.get_heads() == ["0328_middesk_prefill_cache"]
+    assert migrations.get_heads() == ["0329_middesk_prefill_cache_ttl"]
+    assert (
+        migrations.get_revision("0329_middesk_prefill_cache_ttl").down_revision
+        == "0328_middesk_prefill_cache"
+    )
     assert (
         migrations.get_revision("0328_middesk_prefill_cache").down_revision
         == "0327_partner_file_comments"
