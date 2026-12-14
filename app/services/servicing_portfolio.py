@@ -211,13 +211,24 @@ def portfolio_page(rows: list[dict], today: date, status: str, offset: int, limi
     }
 
 
+async def portfolio_rows(
+    db: AsyncSession, user: User, today: date, *, q: str = "", profile_id: UUID | None = None
+) -> list[dict]:
+    stmt = _facilities(user, q)
+    if profile_id is not None:
+        stmt = stmt.where(CoverageClosing.profile_id == profile_id)
+    identities = (await db.execute(stmt)).all()
+    if not identities:
+        return []
+    summaries = await servicing_summaries(db, [r[0] for r in identities], as_of=today)
+    return [_row(r, summaries[r[0].id], today) for r in identities]
+
+
 async def list_loans(
     db: AsyncSession, user: User, q: str, status: str, offset: int, limit: int
 ) -> dict:
     today = firm_today()
-    identities = (await db.execute(_facilities(user, q))).all()
-    summaries = await servicing_summaries(db, [r[0] for r in identities], as_of=today)
-    rows = [_row(r, summaries[r[0].id], today) for r in identities]
+    rows = await portfolio_rows(db, user, today, q=q)
     return portfolio_page(rows, today, status, offset, limit)
 
 
