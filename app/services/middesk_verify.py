@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +26,8 @@ from app.schemas.middesk_verify import (
     VerifyRequest,
     VerifyRunRead,
 )
+from app.schemas.middesk_verify_research import VerifyUccRead, VerifyUccRequest
+from app.services import middesk_verify_evidence as evidence
 from app.services.business_profile import of_intake, save_desk_address, sync_linked_bucket_name
 from app.services.middesk_verify_client import (
     PRODUCT,
@@ -104,8 +106,16 @@ def read_run(
     # the response. Keep the claim and expose the uncertain outcome.
     if status == "submitting" and _aware(run.created_at) < datetime.now(UTC) - timedelta(minutes=2):
         status = "submission_unconfirmed"
+    research = run.research or {}
+    ucc = research.get("ucc")
+    if ucc and ucc["status"] == "submitting" and run.ucc_requested_at:
+        if _aware(run.ucc_requested_at) < datetime.now(UTC) - timedelta(minutes=2):
+            ucc = {**ucc, "status": "submission_unconfirmed"}
     return VerifyRunRead(
         id=run.id,
+        provider_business_id=run.provider_business_id,
+        details=research.get("details"),
+        ucc=ucc,
         status=status,
         findings=run.findings,
         report_available=bool(run.provider_business_id and status in FINAL),
@@ -176,13 +186,7 @@ def _provider_timestamp(data: dict) -> datetime | None:
         return None
 
 
-def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
-    business_id = _association(run, data)
-    previous = run.provider_updated_at
-    updated = _provider_timestamp(data)
-    if previous and updated and _aware(previous) > updated:
-        return
-
+def _verify_order_status(data: dict, business_id: UUID) -> tuple[bool, bool]:
     orders = data.get("orders")
     verify_orders = [
         order for order in orders[:50]
@@ -192,7 +196,46 @@ def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
     ] if isinstance(orders, list) else []
     terminal = data.get("status") in ("in_review", "approved", "rejected") and bool(verify_orders)
     terminal = terminal and all(order.get("status") in ORDER_FINAL for order in verify_orders)
+    verified = terminal and data.get("status") != "rejected" and all(order.get("status") != "rejected" for order in verify_orders)
+    return terminal, verified
+
+
+def _ucc_observation(run: MiddeskVerifyRun, data: dict, business_id: UUID, *, ready: bool) -> dict:
+    research = run.research or {}
+    previous = research.get("ucc") or {}
+    bound_order = research.get("ucc_order_id")
+    orders, certain = evidence.business_ucc_orders(data, business_id)
+    if bound_order:
+        order = next((row for row in orders if evidence.provider_order_id(row) == bound_order), None)
+    else:
+        # Reuse a prior search from the Middesk account, including the broader liens product.
+        order = next((row for row in orders if row.get("status") in ("completed", "approved")), None)
+        order = order or next(iter(orders), None)
+    if order is not None:
+        result = evidence.ucc_result(order, data.get("liens"))
+        if previous.get("status") == "complete" and result["status"] not in ("complete", "failed"):
+            return research
+        if result["status"] == "complete" and result["filing_count"] is None and previous.get("filing_count") is not None:
+            return research
+        return {**research, "ucc_order_id": evidence.provider_order_id(order), "ucc": result}
+    if bound_order or run.ucc_requested_at:
+        return research
+    ucc = VerifyUccRead(status="not_ordered" if certain else "unavailable", can_request=certain and ready)
+    return {**research, "ucc": ucc.model_dump(mode="json")}
+
+
+def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
+    business_id = _association(run, data)
+    previous = run.provider_updated_at
+    updated = _provider_timestamp(data)
+    if previous and updated and _aware(previous) > updated:
+        return
+
+    terminal, verified = _verify_order_status(data, business_id)
     if run.status in FINAL and not terminal:
+        # A separate Middesk order can make the business temporarily pending
+        # without undoing Verify or preventing us from observing the UCC order.
+        run.research = _ucc_observation(run, data, business_id, ready=False)
         return
 
     run.provider_business_id = business_id
@@ -202,12 +245,14 @@ def apply_result(run: MiddeskVerifyRun, data: dict) -> None:
         return
 
     run.findings = _findings(data)
-    clean = (
-        data.get("status") != "rejected"
-        and all(order.get("status") != "rejected" for order in verify_orders)
-        and all(finding["status"] == "match" for finding in run.findings)
-    )
+    clean = verified and all(finding["status"] == "match" for finding in run.findings)
     run.status = "complete" if clean else "needs_review"
+    previous_details = (run.research or {}).get("details", {})
+    details = evidence.details_for(data)
+    for field in ("connections", "connections_count"):
+        if field in previous_details:
+            details[field] = previous_details[field]
+    run.research = {**_ucc_observation(run, data, business_id, ready=verified), "details": details}
 
 
 async def start(
@@ -287,10 +332,87 @@ async def refresh(db: AsyncSession, profile_id: UUID, run_id: UUID) -> VerifyRun
     if run.provider_business_id is None:
         return read_run(run)
     try:
-        data = await MiddeskVerifyClient().retrieve(run.provider_business_id)
+        client = MiddeskVerifyClient()
+        data = await client.retrieve(run.provider_business_id)
         apply_result(run, data)
     except VerifyProviderError:
         raise HTTPException(502, "Middesk could not refresh this verification. Try again shortly.") from None
+    research = run.research or {}
+    if run.status in FINAL and research.get("details") is not None:
+        try:
+            connections = await client.connections(run.provider_business_id)
+        except VerifyProviderError:
+            # Account permissions or a provider error can limit connections independently of Verify.
+            pass
+        else:
+            run.research = {
+                **research, "details": {**research["details"], **evidence.connections_for(connections)},
+            }
+    await db.commit()
+    await db.refresh(run)
+    return read_run(run)
+
+
+async def start_ucc(
+    db: AsyncSession, profile_id: UUID, run_id: UUID, user_id: UUID, payload: VerifyUccRequest,
+) -> VerifyRunRead:
+    if not payload.confirmed:
+        raise HTTPException(422, "Confirm the separate UCC search before placing an order.")
+    run = await _load_run(db, profile_id, run_id, lock=True)
+    if run.ucc_requested_at or (run.research or {}).get("ucc_order_id"):
+        return read_run(run)
+    if run.provider_business_id is None or run.status not in FINAL:
+        raise HTTPException(409, "Finish Middesk business verification before requesting UCC filings.")
+    business_id = run.provider_business_id
+    try:
+        client = MiddeskVerifyClient()
+        data = await client.retrieve(business_id)
+        updated = _provider_timestamp(data)
+        if run.provider_updated_at and updated and _aware(run.provider_updated_at) > updated:
+            raise VerifyProviderError()
+        apply_result(run, data)
+    except VerifyProviderError:
+        raise HTTPException(502, "Middesk could not confirm the current orders. Refresh and try again.") from None
+    research = run.research or {}
+    orders, certain = evidence.business_ucc_orders(data, business_id)
+    terminal, _ = _verify_order_status(data, business_id)
+    if not terminal and not orders:
+        raise HTTPException(409, "Middesk is still processing this business verification. Refresh before requesting UCC filings.")
+    if orders or not certain or not (research.get("ucc") or {}).get("can_request"):
+        await db.commit()
+        await db.refresh(run)
+        return read_run(run)
+
+    # Commit the claim before spending. A timeout, process stop, double-click,
+    # or replay can only refresh or reconcile the attempt on this same business.
+    submitting = VerifyUccRead(status="submitting").model_dump(mode="json")
+    claimed = await db.scalar(
+        update(MiddeskVerifyRun)
+        .where(MiddeskVerifyRun.id == run_id, MiddeskVerifyRun.ucc_requested_at.is_(None))
+        .values(research={**research, "ucc": submitting}, ucc_requested_at=datetime.now(UTC), ucc_requested_by_user_id=user_id)
+        .returning(MiddeskVerifyRun.id)
+    )
+    await db.commit()
+    if claimed is None:
+        await db.refresh(run)
+        return read_run(run)
+
+    order_id = None
+    try:
+        order = await client.request_ucc(business_id)
+        if order.get("business_id") != str(business_id) or order.get("product", order.get("package")) != evidence.UCC_PRODUCT:
+            raise VerifyProviderError()
+        if not (order_id := evidence.provider_order_id(order)):
+            raise VerifyProviderError()
+        result = evidence.ucc_result(order, None)
+    except VerifyProviderError as error:
+        status = "failed" if error.rejected else "submission_unconfirmed"
+        result = VerifyUccRead(status=status).model_dump(mode="json")
+
+    run = await _load_run(db, profile_id, run_id, lock=True)
+    research = run.research or {}
+    if not research.get("ucc_order_id"):
+        run.research = {**research, "ucc_order_id": order_id, "ucc": result}
     await db.commit()
     await db.refresh(run)
     return read_run(run)

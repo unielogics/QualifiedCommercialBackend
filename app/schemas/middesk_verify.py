@@ -6,6 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
+from app.schemas.middesk_verify_research import VerifyResearchDetails, VerifyUccRead
 from app.services.business_profile import clean_address
 
 ADDRESS_FIELDS = {
@@ -80,9 +81,12 @@ class VerifyFinding(BaseModel):
 
 class VerifyRunRead(BaseModel):
     id: UUID
+    provider_business_id: UUID | None = None
     status: VerifyStatus
     findings: list[VerifyFinding]
     report_available: bool
+    details: VerifyResearchDetails | None = None
+    ucc: VerifyUccRead | None = None
     business_address_saved: bool | None = None
     business_name_saved: bool | None = None
     created_at: datetime

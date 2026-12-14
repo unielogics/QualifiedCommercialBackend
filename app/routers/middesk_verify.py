@@ -10,6 +10,7 @@ from app.db import get_db
 from app.deps import CurrentUser
 from app.enums import Role
 from app.schemas.middesk_verify import VerifyRead, VerifyRequest, VerifyRunRead
+from app.schemas.middesk_verify_research import VerifyUccRequest
 from app.services import application_profiles as profiles
 from app.services import middesk_verify as service
 
@@ -48,9 +49,19 @@ async def start_verify(profile_id: UUID, payload: VerifyRequest, user: CurrentUs
 
 
 @router.post("/{profile_id}/middesk/production/runs/{run_id}/refresh", response_model=VerifyRunRead)
-async def refresh_verify(profile_id: UUID, run_id: UUID, user: CurrentUser, db: Db):
+async def refresh_verify(profile_id: UUID, run_id: UUID, user: CurrentUser, db: Db, response: Response):
     await _scoped(db, profile_id, user)
+    response.headers["Cache-Control"] = "private, no-store"
     return await service.refresh(db, profile_id, run_id)
+
+
+@router.post("/{profile_id}/middesk/production/runs/{run_id}/ucc", response_model=VerifyRunRead)
+async def start_ucc(
+    profile_id: UUID, run_id: UUID, payload: VerifyUccRequest, user: CurrentUser, db: Db, response: Response,
+):
+    await _scoped(db, profile_id, user)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.start_ucc(db, profile_id, run_id, user.id, payload)
 
 
 @router.get(

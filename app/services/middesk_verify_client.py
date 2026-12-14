@@ -9,6 +9,7 @@ import httpx
 
 from app.config import Settings, get_settings
 from app.schemas.middesk_verify import VerifyBusiness
+from app.services.middesk_verify_evidence import UCC_PRODUCT
 
 BASE_URL = "https://api.middesk.com/v1"
 PRODUCT = "business_verification_verify"
@@ -80,20 +81,21 @@ class MiddeskVerifyClient:
             raise VerifyProviderError() from None
         return bytes(data)
 
-    async def _business(self, method: str, path: str, *, payload: dict | None = None) -> dict:
+    async def _json_object(self, method: str, path: str, kind: str, *, payload: dict | None = None) -> dict:
         data = await self._fetch(method, path, payload=payload)
         try:
             result = json.loads(data)
         except (ValueError, RecursionError):
             raise VerifyProviderError() from None
-        if not isinstance(result, dict) or result.get("object") != "business":
+        if not isinstance(result, dict) or result.get("object") != kind:
             raise VerifyProviderError()
         return result
 
     async def create(self, business: VerifyBusiness, external_id: str) -> dict:
-        return await self._business(
+        return await self._json_object(
             "POST",
             "/businesses",
+            "business",
             payload={
                 "name": business.legal_name,
                 "addresses": [business.address.model_dump()],
@@ -104,7 +106,18 @@ class MiddeskVerifyClient:
         )
 
     async def retrieve(self, business_id: UUID) -> dict:
-        return await self._business("GET", f"/businesses/{business_id}")
+        return await self._json_object("GET", f"/businesses/{business_id}", "business")
+
+    async def connections(self, business_id: UUID) -> dict:
+        response = await self._json_object("GET", f"/businesses/{business_id}/connections?per_page=50", "list")
+        if not isinstance(response.get("data"), list):
+            raise VerifyProviderError()
+        return response
+
+    async def request_ucc(self, business_id: UUID) -> dict:
+        return await self._json_object(
+            "POST", f"/businesses/{business_id}/orders", "order", payload={"product": UCC_PRODUCT},
+        )
 
     async def retrieve_pdf(self, business_id: UUID) -> bytes:
         data = await self._fetch("GET", f"/businesses/{business_id}/pdf", pdf=True)
