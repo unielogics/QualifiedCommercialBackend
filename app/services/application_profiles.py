@@ -1050,7 +1050,7 @@ async def _seed_primary_owner(
     The credit flow needs an owner row to authorize against; this is a starting
     point the client corrects, not an assertion that they own all of it.
     """
-    if profile.funding_category == "merchant_services":
+    if getattr(profile, "funding_category", None) == "merchant_services":
         return
     if profile.dealer_id is not None or (intake is not None and getattr(intake, "client_contact_suppressed", False)):
         return
