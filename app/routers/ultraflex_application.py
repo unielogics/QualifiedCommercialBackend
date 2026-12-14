@@ -52,6 +52,7 @@ from app.services import (
     quidity_client,
     quidity_documents,
     quidity_submissions,
+    ultraflex_business_source,
     ultraflex_policy,
 )
 from app.services.ultraflex_bank_screen import evaluate_profile_bank_screen
@@ -735,8 +736,9 @@ async def submit_application(payload: FinalApplication, request: Request, respon
         raise HTTPException(422, "UltraFlex loan requests must be between $50,000 and $250,000.")
     tax_id = payload.application.business.tax_id.get_secret_value()
     confirmed_tax_id = await read_tax_id(db, draft)
-    if confirmed_tax_id and confirmed_tax_id != tax_id:
+    if confirmed_tax_id != tax_id and (confirmed_tax_id or draft.middesk_prefill_id):
         raise HTTPException(409, "Return to your business details to review the saved EIN before submitting.")
+    source_identity = ultraflex_business_source.require_submittable_source(draft, payload.application.business)
     uploaded_owners = {
         item["owner_id"] for item in await _case_documents(db, draft)
         if item["kind"] == "drivers_license" and item["status"] == "uploaded"
@@ -759,6 +761,8 @@ async def submit_application(payload: FinalApplication, request: Request, respon
     if any(owner.ssn_ref for owner in payload.application.owners):
         raise HTTPException(422, "Supply the primary owner's identity in this application.")
     application = await _with_owner_authorizations(db, draft, payload.application)
+    if source_identity:
+        application = application.model_copy(update={"business": application.business.model_copy(update=source_identity)})
     await _persist_application(db, draft, intake, profile, application, payload.owner_ids)
     outcome, evidence = await _check_bank(db, profile, previous.get("operating_account_key"))
     if outcome == "not_matched":

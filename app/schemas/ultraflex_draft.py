@@ -63,8 +63,8 @@ class DraftContact(StrictModel):
 
 
 class DraftBusiness(StrictModel):
-    legal_name: str | None = Field(default=None, max_length=50)
-    dba_name: str | None = Field(default=None, max_length=50)
+    legal_name: str | None = Field(default=None, max_length=240)
+    dba_name: str | None = Field(default=None, max_length=240)
     entity_type: EntityType | None = None
     address: DraftAddress | None = None
     start_month: int | None = Field(default=None, ge=1, le=12)
@@ -73,7 +73,7 @@ class DraftBusiness(StrictModel):
     phone: str | None = Field(default=None, max_length=30)
     email: EmailStr | None = Field(default=None, max_length=120)
     website: str | None = Field(default=None, max_length=255)
-    industry_description: str | None = Field(default=None, max_length=160)
+    industry_description: str | None = Field(default=None, max_length=180)
     naics_code: str | None = Field(default=None, pattern=r"^[0-9]{2,6}$")
 
     @field_validator("phone")
@@ -130,6 +130,7 @@ class SaveDraft(StrictModel):
     contact: DraftContact | None = None
     business: DraftBusiness | None = None
     business_confirmed: Literal[True] | None = None
+    prefill_id: UUID | None = None
     loan: DraftLoan | None = None
     owners: list[DraftOwner] | None = Field(default=None, max_length=25)
     tax_id: SecretStr | None = Field(default=None, min_length=9, max_length=10)
@@ -141,12 +142,8 @@ class SaveDraft(StrictModel):
 
     @model_validator(mode="after")
     def valid_draft_changes(self):
-        if self.business_confirmed:
-            business = self.business
-            address = business.address if business else None
-            if not (business and business.legal_name and business.entity_type
-                    and address and address.line1 and address.city and address.state and address.zip):
-                raise ValueError("Confirm the complete legal name, business type, and address.")
+        if self.business_confirmed and self.business is None:
+            raise ValueError("Include the business details you confirmed.")
         ids = [owner.id for owner in self.owners or [] if owner.id is not None]
         if len(ids) != len(set(ids)):
             raise ValueError("Each owner must have a unique row.")

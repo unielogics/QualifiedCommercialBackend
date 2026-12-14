@@ -24,9 +24,9 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
 from app.schemas.ultraflex_draft import SaveDraft, StartDraft
-from app.services import application_profiles, business_profile
+from app.services import application_profiles, business_profile, ultraflex_business_source
 from app.services import ultraflex_verification as verification
-from app.services.ultraflex_tax_id import read_tax_id, save_tax_id
+from app.services.ultraflex_tax_id import read_tax_id
 
 PREFIX = "/public/small-business-loans/draft"
 COOKIE = "__Secure-qc-ultraflex"
@@ -163,8 +163,9 @@ def public_state(draft):
         stage = "pin"
     else:
         stage = "verification"
-    business = dict(draft.business or {})
+    business = ultraflex_business_source.apply_source(dict(draft.business or {}), draft.middesk_prefill)
     business_confirmed = business.pop("confirmed", False)
+    source = ultraflex_business_source.public_source(draft)
     contact_verification = {
         "email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at),
     }
@@ -177,6 +178,7 @@ def public_state(draft):
         )
     return {
         **flow,
+        **({"business_prefill": source} if source else {}),
         "revision": draft.revision, "stage": stage, "locale": draft.locale,
         "applicant_role": draft.applicant_role,
         "contact": {"email": draft.email, "phone": draft.phone, "full_name": draft.full_name},
@@ -315,8 +317,8 @@ def _owners(draft, incoming):
 
 
 def _sync_business(intake, bucket, business):
-    name = business.get("legal_name") or "UltraFlex application"
-    intake.business_name = bucket.name = name
+    name = business.get("legal_name")
+    intake.business_name = bucket.name = name if name and len(name) <= 180 else "UltraFlex application"
     address = business.get("address") or {}
     description = " ".join((business.get("industry_description") or "").split())
     declared = business_profile.state_entry(SimpleNamespace(
@@ -349,16 +351,23 @@ async def save(db, draft, payload: SaveDraft):
         client = await db.get(Client, intake.client_id, with_for_update=True)
         if client is not None:
             client.email, client.phone, client.name = draft.email, draft.phone, draft.full_name
-    identity_changed = "tax_id" in payload.model_fields_set
-    if identity_changed:
-        await save_tax_id(draft, payload.tax_id)
-    if payload.business is not None:
-        business = payload.business.model_dump(mode="json", exclude_none=True)
+    previous_source = draft.middesk_prefill_id
+    identity_changed, detached_source = await ultraflex_business_source.save_source(db, draft, payload)
+    source_changed = previous_source != draft.middesk_prefill_id
+    if payload.business is not None or source_changed or payload.business_confirmed:
         previous_business = dict(draft.business or {})
         was_confirmed = previous_business.pop("confirmed", False)
+        business = (previous_business.copy() if payload.business is None
+                    else payload.business.model_dump(mode="json", exclude_none=True))
+        if detached_source is not None and not payload.business_confirmed:
+            business = ultraflex_business_source.apply_source(business, detached_source, detach=True)
+        business = ultraflex_business_source.apply_source(business, draft.middesk_prefill)
         identity_changed = identity_changed or any(previous_business.get(key) != business.get(key)
                                                    for key in ("legal_name", "entity_type"))
-        if payload.business_confirmed or (was_confirmed and (_pin_configured(draft) or business == previous_business)):
+        if payload.business_confirmed:
+            ultraflex_business_source.require_confirmable_business(business, matched=draft.middesk_prefill is not None)
+            business["confirmed"] = True
+        elif was_confirmed and not source_changed and (_pin_configured(draft) or business == previous_business):
             business["confirmed"] = True
         bucket = await db.get(Bucket, draft.bucket_id, with_for_update=True)
         if bucket is None or bucket.archived_at:

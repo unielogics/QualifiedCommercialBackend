@@ -6,10 +6,13 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import func, select
 
 from app.models.bucket import BucketFile, BucketRequestedDocument
+from app.models.middesk_prefill_cache import MiddeskPrefillSnapshot
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.models.ultraflex_draft import UltraFlexDraft
 from app.routers import ultraflex_application as routes
 from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
 from app.tests.test_quidity_submissions import application
@@ -55,7 +58,10 @@ async def _set_uploads(db, intake, owner_id, statements=3):
     await db.commit()
 
 
-async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(staged_app, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("source_locked", [False, True])
+async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(
+    staged_app, monkeypatch, source_locked,  # noqa: F811
+):
     app, db, _, deliveries = staged_app
     app.include_router(routes.router, prefix="/api/v1/public/small-business-loans")
     monkeypatch.setattr(routes, "get_settings", lambda: SimpleNamespace(
@@ -116,6 +122,23 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         enqueue.assert_not_awaited()
         intake = await db.scalar(select(PublicUnderwritingIntake))
         await _set_uploads(db, intake, owner_id)
+        if source_locked:
+            snapshot = MiddeskPrefillSnapshot(
+                id=uuid4(), ein_fingerprint="f" * 64, fetched_at=datetime.now(UTC), encrypted_body=b"synthetic",
+                suggestions={"legal_name": "Synthetic  Exact, L.L.C.", "entity_type": "llc"},
+            )
+            draft = await db.scalar(select(UltraFlexDraft))
+            draft.middesk_prefill = snapshot
+            draft.business = {"confirmed": True}
+            await db.commit()
+            monkeypatch.setattr(routes, "read_tax_id", AsyncMock(return_value=data["business"]["tax_id"].replace("-", "")))
+            stale_name = await client.post(f"{URL}/submit", json=final)
+            assert stale_name.status_code == 409
+            assert stale_name.json()["detail"]["code"] == "ultraflex_prefill_business_changed"
+            enqueue.assert_not_awaited()
+            final["application"]["business"].update(
+                legal_name="Synthetic  Exact, L.L.C.", entity_type="llc", start_month=7, start_year=1999,
+            )
         submitted = await client.post(f"{URL}/submit", json=final)
         assert submitted.status_code == 200, submitted.text
         assert submitted.json()["bank_outcome"] == "prequalified"
@@ -124,6 +147,10 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         enqueue.assert_awaited_once()
         assert enqueue.call_args.kwargs["initial_file_ids"] == ["verified-source"]
+        if source_locked:
+            business = enqueue.call_args.args[2].business
+            assert business.legal_name == "Synthetic  Exact, L.L.C."
+            assert business.start_month is None and business.start_year is None
 
 
 async def test_representative_resumes_same_file_without_submitting_as_owner(staged_app, monkeypatch):  # noqa: F811
