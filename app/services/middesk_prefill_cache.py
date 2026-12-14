@@ -21,7 +21,7 @@ from app.services import middesk_prefill
 from app.services.middesk_prefill import PrefillResult
 
 log = logging.getLogger(__name__)
-MATCH_TTL = timedelta(days=7)
+MATCH_TTL = timedelta(days=30)
 NO_MATCH_TTL = timedelta(hours=1)
 UNAVAILABLE_TTL = timedelta(seconds=30)
 _TTL = {"matched": MATCH_TTL, "no_match": NO_MATCH_TTL, "unavailable": UNAVAILABLE_TTL}
