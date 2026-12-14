@@ -16,6 +16,7 @@ from app.db import get_db
 from app.enums import Role
 from app.models.application_profile import ApplicationProfile
 from app.models.bucket import BucketFile, BucketRequestedDocument, BucketUploadLink
+from app.models.middesk_prefill_cache import MiddeskPrefillSnapshot
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.quidity_submission import QuiditySubmission
 from app.models.ultraflex_draft import UltraFlexDraft
@@ -23,6 +24,7 @@ from app.routers import dealer_ai_intake, operator_files
 from app.routers import ultraflex_application as application_routes
 from app.routers import ultraflex_owners as owner_routes
 from app.routers import ultraflex_sessions as routes
+from app.services import ultraflex_business_source as business_source
 from app.services import ultraflex_owner_authorizations as authorizations
 from app.services import ultraflex_sessions as service
 from app.services import ultraflex_tax_id as tax_ids
@@ -623,3 +625,81 @@ async def test_owner_invite_is_single_use_non_readable_and_bound_to_current_owne
         assert saved.status_code == 200
         assert (await client.get(f"{URL}/owners/authorizations")).json()["owners"][0]["status"] == "not_invited"
         assert await authorizations.identity_for(db, draft, UUID(owner_id)) is None
+
+
+async def test_reviewed_middesk_source_replaces_stale_fields_and_survives_address_edits(staged_app, monkeypatch):
+    app, db, _, _ = staged_app
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    monkeypatch.setattr(tax_ids, "_cipher", AsyncMock(return_value=cipher))
+    snapshot = MiddeskPrefillSnapshot(
+        id=uuid4(), ein_fingerprint="f" * 64, fetched_at=datetime.now(UTC), encrypted_body=b"synthetic",
+        suggestions={"legal_name": "New Company, L.L.C.", "entity_type": "llc", "formation_date": "2018-06-17"},
+    )
+    db.add(snapshot)
+    await db.commit()
+    ein = "987654324"
+    bind = AsyncMock(side_effect=lambda _db, lookup, number: snapshot if (lookup, number) == (snapshot.id, ein) else None)
+    monkeypatch.setattr(business_source, "bind_snapshot", bind)
+    old = {
+        "legal_name": "Outdated Company", "dba_name": "Old DBA", "entity_type": "corporation",
+        "industry_description": "Old industry", "naics_code": "123456", "website": "https://old.example.org",
+        "formation_date": "2001-01-01", "start_month": 1, "start_year": 2001,
+        "address": {"line1": "70 Test Street", "city": "Seattle", "state": "WA", "zip": "98101"},
+        "email": "business@example.com", "phone": "2025550123",
+    }
+    async with browser(app) as client:
+        created = (await start(client)).json()
+        old_request = {"revision": created["revision"], "tax_id": ein, "business": old, "business_confirmed": True}
+        previous = await client.patch(URL, json=old_request)
+        assert previous.status_code == 200, previous.text
+        exact_request = {**old_request, "revision": previous.json()["revision"], "prefill_id": str(snapshot.id)}
+        mismatch = await client.patch(URL, json={**exact_request, "tax_id": "987654321"})
+        assert mismatch.status_code == 409 and mismatch.json()["detail"]["code"] == "ultraflex_prefill_lookup_required"
+        matched = await client.patch(URL, json=exact_request)
+        assert matched.status_code == 200, matched.text
+        state = matched.json()
+        assert state["business_prefill"]["lookup_id"] == str(snapshot.id)
+        assert state["business_prefill"]["suggestions"]["legal_name"] == "New Company, L.L.C."
+        assert "synthetic" not in matched.text
+        assert state["business"] == {
+            "legal_name": "New Company, L.L.C.", "entity_type": "llc", "formation_date": "2018-06-17",
+            "address": old["address"], "email": old["email"], "phone": old["phone"],
+        }
+        corrected_address = {**old["address"], "line1": "71 Corrected Street"}
+        edited = await client.patch(URL, json={
+            "revision": state["revision"], "business": {**old, "address": corrected_address}, "business_confirmed": True,
+        })
+        assert edited.status_code == 200, edited.text
+        resumed = (await client.get(URL)).json()
+        assert resumed["business_prefill"]["lookup_id"] == str(snapshot.id)
+        assert resumed["business"]["legal_name"] == "New Company, L.L.C."
+        assert resumed["business"]["address"] == corrected_address
+        assert "dba_name" not in resumed["business"]
+        bind.assert_awaited()
+        assert bind.await_count == 2  # One mismatched receipt and one accepted receipt.
+        changed = await client.patch(URL, json={
+            "revision": resumed["revision"], "tax_id": "987654321", "business": resumed["business"],
+        })
+        assert changed.status_code == 200, changed.text
+        assert "business_prefill" not in changed.json()
+        assert "legal_name" not in changed.json()["business"]
+        assert changed.json()["business_confirmed"] is False
+
+
+def test_lender_identity_rejects_substitution_and_clears_unsupported_old_fields():
+    draft = SimpleNamespace(business={"confirmed": True}, middesk_prefill=SimpleNamespace(suggestions={
+        "legal_name": "Original Provider LLC", "entity_type": "llc",
+    }))
+    submitted = SimpleNamespace(legal_name="Prior Applicant Value", dba_name=None, entity_type="llc")
+    with pytest.raises(HTTPException) as error:
+        business_source.require_submittable_source(draft, submitted)
+    assert error.value.status_code == 409
+    submitted.legal_name = "Original Provider LLC"
+    assert business_source.require_submittable_source(draft, submitted) == {
+        "legal_name": "Original Provider LLC", "dba_name": None, "entity_type": "llc",
+        "start_month": None, "start_year": None,
+    }
+    draft.middesk_prefill.suggestions["legal_name"] = "A" * 51
+    with pytest.raises(HTTPException) as long_name:
+        business_source.require_submittable_source(draft, submitted)
+    assert long_name.value.detail["code"] == "ultraflex_prefill_review_required"

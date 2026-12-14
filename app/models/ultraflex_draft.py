@@ -7,10 +7,11 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Uuid
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
 from app.models._mixins import TimestampMixin
+from app.models.middesk_prefill_cache import MiddeskPrefillSnapshot
 
 
 class UltraFlexDraft(TimestampMixin, Base):
@@ -46,6 +47,10 @@ class UltraFlexDraft(TimestampMixin, Base):
     bank_qualified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     encrypted_tax_id: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
+    middesk_prefill_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("middesk_prefill_snapshots.id", ondelete="RESTRICT"), index=True
+    )
+    middesk_prefill: Mapped[MiddeskPrefillSnapshot | None] = relationship(lazy="selectin")
     business: Mapped[dict] = mapped_column(JSONB, default=dict)
     loan: Mapped[dict] = mapped_column(JSONB, default=dict)
     owners: Mapped[list[dict]] = mapped_column(JSONB, default=list)

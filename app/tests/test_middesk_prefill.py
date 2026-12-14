@@ -6,23 +6,26 @@ from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from threading import Event
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings
 from app.db import get_db
-from app.models.middesk_prefill_cache import MiddeskPrefillCacheEntry
+from app.models.middesk_prefill_cache import MiddeskPrefillCacheEntry, MiddeskPrefillSnapshot
 from app.routers import small_business_loans
 from app.services import middesk_prefill, middesk_prefill_cache
 
 PATH = "/public/small-business-loans/fast-working-capital-loan/business-prefill"
 KEY = "mk_live_synthetic_test_fixture"
 EIN = "295010382"
-PROVIDER_LOOKUP = middesk_prefill.lookup
+ARCHIVE_CIPHER = AESGCM(AESGCM.generate_key(bit_length=256))
+PROVIDER_CAPTURE = middesk_prefill.capture_source
 
 
 def settings(**overrides):
@@ -47,14 +50,29 @@ def route(monkeypatch, tmp_path):
             status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Synthetic LLC")
         )
     )
-    monkeypatch.setattr(middesk_prefill, "lookup", lookup)
+    async def mock_capture(ein, key):
+        result = await lookup(ein, key)
+        if isinstance(result, middesk_prefill.CapturedPrefill):
+            return result
+        raw = None
+        if result.suggestions:
+            raw = json.dumps({"names": [{"type": "legal", "name": result.suggestions.legal_name}]}).encode()
+        return middesk_prefill.CapturedPrefill(result, raw)
+
+    monkeypatch.setattr(middesk_prefill, "capture_source", mock_capture)
+    monkeypatch.setattr(middesk_prefill_cache.secure_ssns, "_file_cipher", lambda *_args, **_kwargs: ARCHIVE_CIPHER)
+    monkeypatch.setattr(middesk_prefill_cache, "_secret", lambda: b"fixture-prefill-source-hmac-key")
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'prefill.db'}")
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
     @asynccontextmanager
     async def lifespan(_app):
         async with engine.begin() as connection:
+            await connection.run_sync(MiddeskPrefillSnapshot.__table__.create)
             await connection.run_sync(MiddeskPrefillCacheEntry.__table__.create)
+            await connection.exec_driver_sql(
+                "CREATE TABLE ultraflex_drafts (id TEXT PRIMARY KEY, middesk_prefill_id CHAR(32))"
+            )
         try:
             yield
         finally:
@@ -151,7 +169,10 @@ def test_public_prefill_reuses_normalized_ein_across_requests_and_keeps_other_pa
     application = client.post(PATH, json={"ein": "29-5010382"})
     assert application.status_code == 200
     assert application.headers["cache-control"] == "no-store"
-    assert application.json() == {
+    observed = application.json()
+    assert UUID(observed.pop("lookup_id")).version == 4
+    assert datetime.fromisoformat(observed.pop("fetched_at")).tzinfo is not None
+    assert observed == {
         "status": "matched",
         "suggestions": {
             "legal_name": "Synthetic LLC",
@@ -207,7 +228,8 @@ def test_concurrent_requests_for_the_same_ein_share_one_pull(route, monkeypatch)
         second = workers.submit(client.post, PATH, json={"ein": "29-5010382"})
         initial, repeat = first.result(timeout=5), second.result(timeout=5)
 
-    assert initial.json() == repeat.json() == lookup.return_value.model_dump(mode="json")
+    assert initial.json() == repeat.json()
+    assert initial.json()["suggestions"] == lookup.return_value.suggestions.model_dump(mode="json")
     lookup.assert_awaited_once_with(EIN, KEY)
 
 
@@ -231,53 +253,210 @@ def test_public_prefill_only_refreshes_after_result_expiry(route, monkeypatch, s
     )
     lookup.side_effect = [initial, refreshed]
 
-    assert client.post(PATH, json={"ein": EIN}).json() == initial.model_dump(mode="json")
+    first = client.post(PATH, json={"ein": EIN}).json()
+    assert first["status"] == initial.status
+    assert first["suggestions"] == (initial.suggestions.model_dump(mode="json") if initial.suggestions else None)
     now += ttl - timedelta(seconds=1)
-    assert client.post(PATH, json={"ein": EIN}).json() == initial.model_dump(mode="json")
+    assert client.post(PATH, json={"ein": EIN}).json() == first
     lookup.assert_awaited_once_with(EIN, KEY)
 
     now += timedelta(seconds=1)
-    assert client.post(PATH, json={"ein": EIN}).json() == refreshed.model_dump(mode="json")
+    next_observation = client.post(PATH, json={"ein": EIN}).json()
+    assert next_observation["suggestions"] == refreshed.suggestions.model_dump(mode="json")
+    assert next_observation["lookup_id"] != first.get("lookup_id")
     assert lookup.await_count == 2
 
 
-def test_public_cache_stores_reviewable_fields_and_excludes_provider_identifiers(route, tmp_path):
+def test_public_prefill_archives_exact_source_bytes_and_excludes_private_fields(route, tmp_path):
     client, lookup = route
-    raw = {
-        "names": [{"type": "legal", "name": "Synthetic LLC"}],
+    legal_name = "  " + "Middesk Legal Name, With Preserved Formatting " + "LLC  "
+    source = {
+        "names": [{"type": "legal", "name": legal_name}],
         "tin": {"tin_type": "EIN", "tin": EIN},
         "people": [{"name": "Never disclose", "email": "private@example.invalid"}],
+        "website": {"url": "https://business.example.invalid/path"},
         "annual_revenue": 1000000,
     }
+    raw = json.dumps(source, indent=4).encode() + b"\n"
+
     async def projected_response(ein, key):
-        return await PROVIDER_LOOKUP(
-            ein, key, transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=raw)),
+        return await PROVIDER_CAPTURE(
+            ein, key, transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=raw)),
         )
 
     lookup.side_effect = projected_response
 
-    assert client.post(PATH, json={"ein": EIN}).json()["suggestions"]["legal_name"] == "Synthetic LLC"
+    response = client.post(PATH, json={"ein": EIN}).json()
+    assert response["suggestions"]["legal_name"] == legal_name
+    assert response["suggestions"]["website"] == source["website"]["url"]
     with sqlite3.connect(tmp_path / "prefill.db") as db:
-        fingerprint, result = db.execute(
-            "SELECT fingerprint, result FROM middesk_prefill_cache"
+        fingerprint, result, snapshot_id = db.execute(
+            "SELECT fingerprint, result, snapshot_id FROM middesk_prefill_cache"
+        ).fetchone()
+        row_id, source_key, ciphertext = db.execute(
+            "SELECT id, ein_fingerprint, encrypted_body FROM middesk_prefill_snapshots"
         ).fetchone()
     assert len(fingerprint) == 64
-    assert json.loads(result)["suggestions"]["legal_name"] == "Synthetic LLC"
+    assert row_id == snapshot_id == UUID(response["lookup_id"]).hex
+    decrypted = ARCHIVE_CIPHER.decrypt(
+        ciphertext[:12], ciphertext[12:], middesk_prefill_cache._archive_context(UUID(row_id), source_key),
+    )
+    assert decrypted == raw
+    assert raw not in ciphertext
+    assert json.loads(result)["suggestions"]["legal_name"] == legal_name
     for private in (EIN, KEY, "private@example.invalid", "Never disclose", "annual_revenue"):
-        assert private not in fingerprint + result
+        assert private not in fingerprint + source_key + result + json.dumps(response)
+    assert client.post(PATH, json={"ein": EIN}).json() == response
+    lookup.assert_awaited_once()
 
 
-@pytest.mark.parametrize(("code", "expected"), [("541330", "541330"), ("999999", None)])
-def test_public_prefill_exposes_only_naics_codes_accepted_on_submission(route, code, expected):
+@pytest.mark.parametrize(
+    ("raw", "expected", "archived"),
+    [
+        (b'{"formation": {"entity_type": "LLC"}}\n', "no_match", True),
+        (b'null\n', "no_match", True),
+        (b'{"tin":{"tin_type":"EIN","tin":"295010383"},"names":[{"type":"legal","name":"Other LLC"}]}', "no_match", False),
+        (b'{"bad": NaN}', "unavailable", False),
+        (b'{"error":"upstream dispute"}', "unavailable", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_partial_observations_remain_private_and_cannot_bind_to_drafts(route, tmp_path, raw, expected, archived):
+    client, lookup = route
+
+    async def capture(ein, key):
+        return await PROVIDER_CAPTURE(
+            ein, key, transport=httpx.MockTransport(lambda _request: httpx.Response(200, content=raw))
+        )
+
+    lookup.side_effect = capture
+    result = await asyncio.to_thread(client.post, PATH, json={"ein": EIN})
+    assert result.json() == {"status": expected, "suggestions": None}
+    with sqlite3.connect(tmp_path / "prefill.db") as connection:
+        rows = connection.execute(
+            "SELECT id, ein_fingerprint, suggestions, encrypted_body FROM middesk_prefill_snapshots"
+        ).fetchall()
+    assert len(rows) == int(archived)
+    if not archived:
+        return
+    identifier, fingerprint, suggestions, ciphertext = rows[0]
+    assert json.loads(suggestions) == {}
+    assert ARCHIVE_CIPHER.decrypt(
+        ciphertext[:12], ciphertext[12:], middesk_prefill_cache._archive_context(UUID(identifier), fingerprint),
+    ) == raw
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'prefill.db'}")
+    try:
+        async with async_sessionmaker(engine)() as db:
+            assert await middesk_prefill_cache.bind_snapshot(db, UUID(identifier), EIN) is None
+    finally:
+        await engine.dispose()
+
+
+def test_public_prefill_refreshes_a_legacy_positive_once(route, tmp_path):
+    client, lookup = route
+    fingerprint = middesk_prefill_cache._fingerprint(EIN, KEY, firm_id=None)
+    with sqlite3.connect(tmp_path / "prefill.db") as db:
+        db.execute(
+            "INSERT INTO middesk_prefill_cache (fingerprint, result, expires_at) VALUES (?, ?, ?)",
+            (
+                fingerprint, json.dumps({"status": "matched", "suggestions": {"legal_name": "Old projection"}}),
+                (datetime.now(UTC).replace(tzinfo=None) + timedelta(days=29)).isoformat(sep=" "),
+            ),
+        )
+    first = client.post(PATH, json={"ein": EIN}).json()
+    assert first["suggestions"]["legal_name"] == "Synthetic LLC"
+    assert first["lookup_id"]
+    assert client.post(PATH, json={"ein": EIN}).json() == first
+    lookup.assert_awaited_once_with(EIN, KEY)
+
+
+def test_public_cache_refuses_a_snapshot_linked_to_another_ein(route, tmp_path):
+    client, lookup = route
+    other_ein = "295010383"
+    lookup.return_value = middesk_prefill.PrefillResult(
+        status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Unrelated business LLC"),
+    )
+    other = client.post(PATH, json={"ein": other_ein}).json()
+    lookup.return_value = middesk_prefill.PrefillResult(
+        status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Correct business LLC"),
+    )
+    with sqlite3.connect(tmp_path / "prefill.db") as db:
+        db.execute(
+            "INSERT INTO middesk_prefill_cache (fingerprint, result, expires_at, snapshot_id) VALUES (?, ?, ?, ?)",
+            (
+                middesk_prefill_cache._fingerprint(EIN, KEY, firm_id=None),
+                json.dumps({"status": "matched", "suggestions": {"legal_name": "Unrelated business LLC"}}),
+                (datetime.now(UTC).replace(tzinfo=None) + timedelta(days=29)).isoformat(sep=" "),
+                UUID(other["lookup_id"]).hex,
+            ),
+        )
+    correct = client.post(PATH, json={"ein": EIN}).json()
+    assert correct["suggestions"]["legal_name"] == "Correct business LLC"
+    assert correct["lookup_id"] != other["lookup_id"]
+    assert lookup.await_count == 2
+
+
+def test_public_prefill_does_not_call_middesk_if_archive_encryption_is_unavailable(route, monkeypatch):
+    client, lookup = route
+
+    def unavailable(*_args, **_kwargs):
+        raise HTTPException(503)
+
+    monkeypatch.setattr(middesk_prefill_cache.secure_ssns, "_file_cipher", unavailable)
+    assert client.post(PATH, json={"ein": EIN}).json()["status"] == "unavailable"
+    lookup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_source_binding_rejects_other_eins_and_expired_observations(route, tmp_path, monkeypatch):
+    client, lookup = route
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(middesk_prefill_cache, "_now", lambda: now)
+    observed = await asyncio.to_thread(client.post, PATH, json={"ein": EIN})
+    lookup_id = UUID(observed.json()["lookup_id"])
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'prefill.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with sessions() as db:
+            assert await middesk_prefill_cache.bind_snapshot(db, lookup_id, "295010383") is None
+            matched = await middesk_prefill_cache.bind_snapshot(db, lookup_id, EIN)
+            assert matched is not None and matched.id == lookup_id
+            now += timedelta(days=30)
+            assert await middesk_prefill_cache.bind_snapshot(db, lookup_id, EIN) is None
+    finally:
+        await engine.dispose()
+    lookup.assert_awaited_once()
+
+
+def test_refresh_does_not_prune_a_drafts_prior_source(route, tmp_path, monkeypatch):
+    client, lookup = route
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(middesk_prefill_cache, "_now", lambda: now)
+    original = client.post(PATH, json={"ein": EIN}).json()
+    prior_id = UUID(original["lookup_id"]).hex
+    with sqlite3.connect(tmp_path / "prefill.db") as db:
+        db.execute("INSERT INTO ultraflex_drafts (id, middesk_prefill_id) VALUES ('draft', ?)", (prior_id,))
+    now += timedelta(days=30)
+    lookup.return_value = middesk_prefill.PrefillResult(
+        status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Newer provider name"),
+    )
+    refreshed = client.post(PATH, json={"ein": EIN}).json()
+    assert refreshed["lookup_id"] != original["lookup_id"]
+    with sqlite3.connect(tmp_path / "prefill.db") as db:
+        snapshots = dict(db.execute("SELECT id, suggestions FROM middesk_prefill_snapshots"))
+    assert json.loads(snapshots[prior_id])["legal_name"] == "Synthetic LLC"
+    assert json.loads(snapshots[UUID(refreshed["lookup_id"]).hex])["legal_name"] == "Newer provider name"
+
+
+@pytest.mark.parametrize("code", ["541330", "999999"])
+def test_public_prefill_preserves_the_observed_naics_code(route, code):
     client, lookup = route
     lookup.return_value.suggestions.industry = middesk_prefill.IndustrySuggestion(
         description="Engineering Services", naics=code
     )
     response = client.post(PATH, json={"ein": EIN})
     assert response.status_code == 200
-    assert response.json()["suggestions"]["industry"] == {
-        "description": "Engineering Services", "naics": expected
-    }
+    assert response.json()["suggestions"]["industry"] == {"description": "Engineering Services", "naics": code}
 
 
 @pytest.mark.parametrize(

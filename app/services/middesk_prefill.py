@@ -7,13 +7,15 @@ import json
 import logging
 import re
 from collections import deque
-from datetime import date
+from dataclasses import dataclass, field
+from datetime import date, datetime
 from time import monotonic
 from typing import Literal
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 from app.schemas.quidity_submission import Address, EntityType
@@ -58,11 +60,20 @@ class BusinessSuggestions(BaseModel):
     address: Address | None = None
     formation_date: date | None = None
     industry: IndustrySuggestion | None = None
+    website: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PrefillResult(BaseModel):
     status: Literal["matched", "no_match", "unavailable"]
     suggestions: BusinessSuggestions | None = None
+    lookup_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    fetched_at: datetime | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
+@dataclass(frozen=True, slots=True)
+class CapturedPrefill:
+    result: PrefillResult
+    raw_body: bytes | None = field(default=None, repr=False)
 
 
 def configured_key(settings: Settings) -> str | None:
@@ -107,19 +118,20 @@ def _token(value: object) -> str:
     return re.sub(r"[^a-z0-9]+", "_", value.strip().casefold()).strip("_") if isinstance(value, str) else ""
 
 
-def _text(value: object, max_length: int, min_length: int = 1) -> str | None:
+def _text(value: object, max_length: int, min_length: int = 1, *, exact: bool = False) -> str | None:
     # Omit an incompatible suggestion instead of silently truncating a legal or address field.
     if not isinstance(value, str) or re.search(r"[\x00-\x1f\x7f]", value):
         return None
     stripped = value.strip()
-    return stripped if min_length <= len(stripped) <= max_length else None
+    candidate = value if exact else stripped
+    return candidate if len(stripped) >= min_length and len(candidate) <= max_length else None
 
 
-def _name(names: list, label: str) -> str | None:
+def _name(names: list, label: str, *, exact: bool = False) -> str | None:
     values = {}
     for item in names:
         if isinstance(item, dict) and _token(item.get("type")) == label:
-            value = _text(item.get("name"), 50, min_length=2 if label == "legal" else 1)
+            value = _text(item.get("name"), 240 if exact else 50, min_length=2 if label == "legal" else 1, exact=exact)
             if value is None:
                 return None
             values.setdefault(value.casefold(), value)
@@ -177,7 +189,7 @@ def _formation_date(value: object) -> date | None:
     return formed if 1800 <= formed.year and formed <= date.today() else None
 
 
-def _industry(classifications: object) -> IndustrySuggestion | None:
+def _industry(classifications: object, *, exact: bool = False) -> IndustrySuggestion | None:
     if not isinstance(classifications, list):
         return None
 
@@ -186,7 +198,7 @@ def _industry(classifications: object) -> IndustrySuggestion | None:
     for item in classifications:
         if not isinstance(item, dict) or _token(item.get("classification_system")) != "naics":
             continue
-        description = _text(item.get("name"), 180, min_length=2)
+        description = _text(item.get("name"), 180, min_length=2, exact=exact)
         if description is None:
             continue
         descriptions.setdefault(description.casefold(), description)
@@ -194,8 +206,8 @@ def _industry(classifications: object) -> IndustrySuggestion | None:
         if isinstance(raw_codes, list):
             codes.update(
                 code for raw_code in raw_codes
-                if (code := _text(raw_code, 6, min_length=6)) is not None
-                and re.fullmatch(r"[0-9]{6}", code)
+                if (code := _text(raw_code, 6, min_length=2 if exact else 6, exact=exact)) is not None
+                and re.fullmatch(r"[0-9]{2,6}" if exact else r"[0-9]{6}", code)
             )
 
     if len(descriptions) != 1:
@@ -225,29 +237,47 @@ def _conflicting_tin(payload: dict, ein: str) -> bool:
     )
 
 
-def _project(payload: dict, ein: str) -> BusinessSuggestions | None:
+def _website(value: object) -> str | None:
+    url = _text(value.get("url"), 255, exact=True) if isinstance(value, dict) else None
+    if url is None or any(char.isspace() for char in url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if parts.scheme in {"https", "http"} and parts.hostname and parts.username is None:
+            return url
+    except ValueError:
+        pass
+    return None
+
+
+def _project(payload: dict, ein: str, *, exact: bool = False) -> BusinessSuggestions | None:
     if _conflicting_tin(payload, ein) or not isinstance(payload.get("names"), list):
         return None
     names = payload["names"]
-    legal_name = _name(names, "legal")
+    legal_name = _name(names, "legal", exact=exact)
     if legal_name is None:
         return None
     formation = payload.get("formation")
     formation = formation if isinstance(formation, dict) else {}
     return BusinessSuggestions(
         legal_name=legal_name,
-        dba_name=_name(names, "dba"),
+        dba_name=_name(names, "dba", exact=exact),
         entity_type=ENTITY_TYPES.get(_token(formation.get("entity_type"))),
         address=_business_address(payload.get("addresses")),
         formation_date=_formation_date(formation.get("formation_date")),
-        industry=_industry(payload.get("industry_classifications")),
+        industry=_industry(payload.get("industry_classifications"), exact=exact),
+        website=_website(payload.get("website")) if exact else None,
     )
 
 
-async def lookup(
-    ein: str, key: str, *, transport: httpx.AsyncBaseTransport | None = None
-) -> PrefillResult:
-    """One synchronous lookup. Its response is neither saved nor forwarded raw."""
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("Nonstandard JSON number")
+
+
+async def _capture(
+    ein: str, key: str, *, exact: bool, transport: httpx.AsyncBaseTransport | None,
+) -> CapturedPrefill:
+    """Make one bounded request and retain a usable source body only for the exact archive path."""
     try:
         async with asyncio.timeout(7):
             async with httpx.AsyncClient(
@@ -261,21 +291,39 @@ async def lookup(
                 ) as response:
                     if response.status_code != 200:
                         log.info("Middesk Smart Populate returned HTTP %s", response.status_code)
-                        return PrefillResult(status="unavailable")
+                        return CapturedPrefill(PrefillResult(status="unavailable"))
                     raw = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=8192):
                         if len(raw) + len(chunk) > MAX_RESPONSE_BYTES:
-                            return PrefillResult(status="unavailable")
+                            return CapturedPrefill(PrefillResult(status="unavailable"))
                         raw.extend(chunk)
-            payload = json.loads(raw)
+            payload = json.loads(raw, parse_constant=_reject_json_constant)
     except (TimeoutError, httpx.HTTPError, ValueError, RecursionError):
-        return PrefillResult(status="unavailable")
+        return CapturedPrefill(PrefillResult(status="unavailable"))
 
     if payload is None:
-        return PrefillResult(status="no_match")
-    if not isinstance(payload, dict):
-        return PrefillResult(status="unavailable")
-    suggestions = _project(payload, ein)
+        return CapturedPrefill(PrefillResult(status="no_match"), bytes(raw) if exact else None)
+    if not isinstance(payload, dict) or payload.get("object") == "error" or "error" in payload or "errors" in payload:
+        return CapturedPrefill(PrefillResult(status="unavailable"))
+    if _conflicting_tin(payload, ein):
+        return CapturedPrefill(PrefillResult(status="no_match"))
+    suggestions = _project(payload, ein, exact=exact)
     if suggestions is None:
-        return PrefillResult(status="no_match")
-    return PrefillResult(status="matched", suggestions=suggestions)
+        return CapturedPrefill(PrefillResult(status="no_match"), bytes(raw) if exact else None)
+    return CapturedPrefill(
+        PrefillResult(status="matched", suggestions=suggestions), bytes(raw) if exact else None,
+    )
+
+
+async def lookup(
+    ein: str, key: str, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> PrefillResult:
+    """Project a legacy lookup without forwarding or retaining the provider body."""
+    return (await _capture(ein, key, exact=False, transport=transport)).result
+
+
+async def capture_source(
+    ein: str, key: str, *, transport: httpx.AsyncBaseTransport | None = None,
+) -> CapturedPrefill:
+    """Return one permissible source body for server-side encryption."""
+    return await _capture(ein, key, exact=True, transport=transport)

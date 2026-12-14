@@ -395,10 +395,22 @@ async def test_business_prefill_cache_reuses_matches_within_each_authorized_firm
     monkeypatch.setattr(middesk_prefill_cache, "_now", lambda: checked_at)
     statuses = [
         middesk_prefill.PrefillResult(status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name=name))
-        for name in ("First firm match", "Other firm match", "Public match", "Refreshed firm match")
+        for name in ("First firm match", "Other firm match", "Refreshed firm match")
     ]
     lookup = AsyncMock(side_effect=statuses)
     monkeypatch.setattr(middesk_prefill, "lookup", lookup)
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    cipher = AESGCM(AESGCM.generate_key(bit_length=256))
+    monkeypatch.setattr(middesk_prefill_cache.secure_ssns, "_file_cipher", lambda *_args, **_kwargs: cipher)
+    monkeypatch.setattr(middesk_prefill_cache, "_secret", lambda: b"fixture-prefill-source-hmac-key")
+    public_lookup = AsyncMock(return_value=middesk_prefill.CapturedPrefill(
+        middesk_prefill.PrefillResult(
+            status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Public match"),
+        ),
+        b'{"names":[{"type":"legal","name":"Public match"}]}',
+    ))
+    monkeypatch.setattr(middesk_prefill, "capture_source", public_lookup)
 
     async def search(setup, ein="29-5010382"):
         payload = DraftBusinessPrefill(ein=ein, expected_revision=setup.read["revision"], authorized=True)
@@ -427,7 +439,8 @@ async def test_business_prefill_cache_reuses_matches_within_each_authorized_firm
 
     checked_at += timedelta(hours=1)
     assert (await search(first)).suggestions.legal_name == "Refreshed firm match"
-    assert lookup.await_count == 4
+    assert lookup.await_count == 3
+    public_lookup.assert_awaited_once()
 
 
 async def test_business_prefill_discards_result_when_draft_authority_changes(db, monkeypatch):
