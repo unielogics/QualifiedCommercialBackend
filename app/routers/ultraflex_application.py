@@ -47,6 +47,7 @@ from app.schemas.quidity_submission import (
     QuidityCapture,
     SafeValidationRoute,
 )
+from app.schemas.ultraflex_draft import APPLICANT_NAME_PATTERN
 from app.services import (
     business_ein,
     quidity_client,
@@ -61,10 +62,13 @@ from app.services.ultraflex_owner_authorizations import OWNER_LICENSE
 from app.services.ultraflex_sessions import (
     application_room,
     authorize,
+    banking_first,
+    require_applicant_confirmation,
     require_banking_access,
     require_enabled,
     require_final_email,
     require_origin,
+    set_banking_result,
     sync_progress,
 )
 from app.services.ultraflex_tax_id import read_tax_id
@@ -132,8 +136,8 @@ class StagedOwner(CapturedOwner):
 
 
 class StagedContact(Contact):
-    first_name: str = Field(min_length=1, max_length=40, pattern=r"^\p{L}[\p{L}\p{M} '’\-]*$")
-    last_name: str = Field(min_length=1, max_length=80, pattern=r"^\p{L}[\p{L}\p{M} '’\-]*$")
+    first_name: str = Field(min_length=1, max_length=40, pattern=APPLICANT_NAME_PATTERN)
+    last_name: str = Field(min_length=1, max_length=80, pattern=APPLICANT_NAME_PATTERN)
 
 
 class StagedCapture(QuidityCapture):
@@ -195,6 +199,8 @@ async def _scope(request: Request, response: Response, db: AsyncSession, *, lock
     response.headers.update(NO_STORE)
     draft = await authorize(db, request, lock=lock)
     require_banking_access(draft)
+    if banking_first(draft) and not (draft.business or {}).get("confirmed"):
+        raise HTTPException(409, "Confirm the business details before continuing to banking.")
     intake = await db.get(PublicUnderwritingIntake, draft.intake_id)
     profile = await db.get(ApplicationProfile, draft.profile_id)
     if (
@@ -227,13 +233,14 @@ async def start_stage_upload(payload: StageUpload, request: Request, response: R
         raise HTTPException(409, "Open the secure room to add documents after submission.")
     link = await application_room(db, draft, lock=True)
     if payload.kind == "drivers_license":
+        require_applicant_confirmation(draft)
         owner_id = str(payload.owner_id)
         if owner_id not in {str(owner["id"]) for owner in draft.owners}:
             raise HTTPException(404, "This owner is unavailable.")
         slot = await _requirement(db, intake.bucket_id, OWNER_LICENSE + owner_id, "Front of driver's license", "identity")
     else:
         slot = await _requirement(db, intake.bucket_id, STATEMENT, "Three business bank statements", "bank_statement", multiple=True)
-    return await _start_stage_file(db, intake, link, request, payload, slot, draft.full_name, draft.email)
+    return await _start_stage_file(db, intake, link, request, payload, slot, intake.full_name, draft.email)
 
 
 async def _start_stage_file(db, intake, link, request, payload, slot, actor_name, actor_email):
@@ -291,7 +298,7 @@ async def complete_stage_upload(payload: CompleteRequest, request: Request, resp
             raise HTTPException(409, "Open the secure room to add documents after submission.")
         await _complete_upload(
             db, intake, DealerUploadComplete(file_id=file.id), request,
-            actor_name=draft.full_name, actor_email=draft.email, upload_link=link,
+            actor_name=intake.full_name, actor_email=draft.email, upload_link=link,
         )
     return UploadReceipt(file_id=payload.file_id)
 
@@ -491,6 +498,12 @@ async def screen_bank(payload: ScreenRequest, request: Request, response: Respon
     plaid_stage = await _plaid_stage(db, draft, profile)
     manual_statement_count = await _manual_bank_statement_count(db, draft)
     if plaid_stage != "ready" and manual_statement_count < REQUIRED_BANK_STATEMENTS:
+        if banking_first(draft) and draft.verification.get("bank_outcome", "pending") != "pending":
+            set_banking_result(draft, "pending")
+            draft.bank_qualified_at = None
+            set_case(intake, bank_outcome="pending", evidence=None, operating_account_key=None)
+            await sync_progress(db, draft, intake=intake)
+            await db.commit()
         return {"bank_outcome": "pending", "can_continue": False, "plaid_stage": plaid_stage,
             "manual_statement_count": manual_statement_count}
     account_key = requested["key"] if requested else None
@@ -500,10 +513,12 @@ async def screen_bank(payload: ScreenRequest, request: Request, response: Respon
         operating_account_key=evidence["assessment"].get("selected_account_key"))
     state = case_data(intake)
     choices, addresses = await _bank_sources(db, draft, profile, state)
+    can_continue = _can_continue_banking(state, choices)
+    set_banking_result(draft, outcome, complete=can_continue or outcome == "not_matched")
     await sync_progress(db, draft, intake=intake)
     await db.commit()
     return {
-        "bank_outcome": outcome, "can_continue": _can_continue_banking(state, choices),
+        "bank_outcome": outcome, "can_continue": can_continue,
         "plaid_stage": plaid_stage, "manual_statement_count": manual_statement_count,
         "account_choices": choices, "address_choices": addresses,
     }
@@ -521,6 +536,7 @@ async def open_bank_room(request: Request, response: Response, db: DB):
 @router.post("/enhanced")
 async def open_enhanced_room(payload: EnhancedRequest, request: Request, response: Response, db: DB):
     draft, intake, profile = await _scope(request, response, db, lock=True)
+    require_applicant_confirmation(draft)
     require_final_email(draft)
     state = case_data(intake)
     if draft.submitted_at is not None or state.get("bank_outcome") != "not_matched":
@@ -591,7 +607,7 @@ async def applicant_status(request: Request, response: Response, db: DB):
     can_continue = _can_continue_banking(state, choices)
     prior_outcome = state.get("bank_outcome", "pending")
     if not draft.submitted_at and plaid_stage != "ready" and manual_statement_count < REQUIRED_BANK_STATEMENTS:
-        if prior_outcome in {"prequalified", "review_needed"}:
+        if banking_first(draft) or prior_outcome in {"prequalified", "review_needed"}:
             prior_outcome = "pending"
             choices = []
             addresses = []
@@ -621,7 +637,8 @@ async def _persist_application(db, draft, intake, profile, application, owner_id
     contact = application.contact
     if (
         re.sub(r"\D", "", contact.phone)[-10:] != re.sub(r"\D", "", draft.phone)[-10:]
-        or f"{contact.first_name} {contact.last_name}".casefold() != " ".join((draft.full_name or "").split()).casefold()
+        or " ".join(f"{contact.first_name} {contact.last_name}".split()).casefold()
+        != " ".join((draft.full_name or "").split()).casefold()
         or len({str(owner.email).casefold() for owner in application.owners}) != len(application.owners)
         or any(owner.ssn_ref for owner in application.owners)
     ):
@@ -718,6 +735,7 @@ async def _eligible_delivery_files(db, draft, profile, evidence, owner_ids):
 @router.post("/submit")
 async def submit_application(payload: FinalApplication, request: Request, response: Response, db: DB):
     draft, intake, profile = await _scope(request, response, db, lock=True)
+    require_applicant_confirmation(draft)
     if draft.applicant_role == "representative":
         raise HTTPException(409, {
             "code": "ultraflex_owner_submission_required",
@@ -765,6 +783,7 @@ async def submit_application(payload: FinalApplication, request: Request, respon
         application = application.model_copy(update={"business": application.business.model_copy(update=source_identity)})
     await _persist_application(db, draft, intake, profile, application, payload.owner_ids)
     outcome, evidence = await _check_bank(db, profile, previous.get("operating_account_key"))
+    set_banking_result(draft, outcome, complete=True)
     if outcome == "not_matched":
         set_case(intake, bank_outcome=outcome, evidence=evidence)
         await db.commit()

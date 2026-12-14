@@ -56,6 +56,7 @@ def _missing():
 
 async def invite(db, request, draft, owner_id):
     ultraflex_sessions.require_banking_access(draft)
+    ultraflex_sessions.require_applicant_confirmation(draft)
     owner = _owner(draft, owner_id)
     if owner is None:
         raise _missing()
@@ -136,6 +137,7 @@ async def _owner_scope(db, token, *, lock=False):
         raise _missing()
     try:
         ultraflex_sessions.require_banking_access(draft)
+        ultraflex_sessions.require_applicant_confirmation(draft)
         await ultraflex_sessions.application_room(db, draft)
     except HTTPException:
         raise _missing() from None
