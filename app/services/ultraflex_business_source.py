@@ -51,12 +51,12 @@ async def save_source(db, draft, payload):
     ein_supplied = "tax_id" in payload.model_fields_set
     if not ein_supplied and payload.prefill_id is None:
         return False, None
-    prior_ein = await read_tax_id(db, draft) if original is not None and ein_supplied else None
     if ein_supplied:
         ein = payload.tax_id.get_secret_value() if payload.tax_id else None
+        changed_ein = ein is None or ein != await read_tax_id(db, draft)
     else:
         ein = await read_tax_id(db, draft)
-    changed_ein = ein_supplied and (original is None or ein != prior_ein)
+        changed_ein = False
     selected = None if changed_ein else original
     if payload.prefill_id is not None and (selected is None or selected.id != payload.prefill_id):
         selected = await bind_snapshot(db, payload.prefill_id, ein) if ein else None

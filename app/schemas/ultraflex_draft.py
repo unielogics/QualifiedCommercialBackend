@@ -26,6 +26,7 @@ from app.services.business_profile import normalize_website
 
 Channel = Literal["email", "sms"]
 ApplicantRole = Literal["owner", "representative"]
+APPLICANT_NAME_PATTERN = r"^\p{L}[\p{L}\p{M} '’\-]*$"
 Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{32}$")]
 SixDigits = Annotated[str, StringConstraints(pattern=r"^[0-9]{6}$")]
 ContactCode = Annotated[str, StringConstraints(pattern=r"^(?:[0-9]{4}|[0-9]{6})$")]
@@ -116,16 +117,34 @@ class StartDraft(StrictModel):
     applicant_role: ApplicantRole | None = None
     privacy_acknowledged: Literal[True]
     verification_flow: Literal["sms_first"] | None = None
+    application_flow: Literal["banking_first"] | None = None
 
     @model_validator(mode="after")
     def identifiable_contact(self):
+        if self.application_flow == "banking_first":
+            if self.applicant_role is not None or self.contact.full_name:
+                raise ValueError("Confirm the applicant’s name and role after banking.")
+            return self
         if not self.contact.full_name or len(self.contact.full_name) < 2:
             raise ValueError("Add your full name, email, and phone to start an application.")
         return self
 
 
+class DraftApplicant(StrictModel):
+    first_name: str = Field(min_length=1, max_length=40, pattern=APPLICANT_NAME_PATTERN)
+    last_name: str = Field(min_length=1, max_length=80, pattern=APPLICANT_NAME_PATTERN)
+    role: ApplicantRole
+    confirm_contact: Literal[True]
+
+    @field_validator("first_name", "last_name")
+    @classmethod
+    def normalize_name(cls, value):
+        return " ".join(value.split())
+
+
 class SaveDraft(StrictModel):
     revision: int = Field(ge=1)
+    applicant: DraftApplicant | None = None
     applicant_role: ApplicantRole | None = None
     contact: DraftContact | None = None
     business: DraftBusiness | None = None

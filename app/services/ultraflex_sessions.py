@@ -35,6 +35,7 @@ INITIAL_TTL = timedelta(hours=1)
 DRAFT_TTL = timedelta(days=14)
 CASE_STATE_KEY = "ultraflex_application"
 PROGRESS_KEY = "ultraflex_draft_progress"
+UNNAMED_APPLICANT = "UltraFlex applicant"
 
 
 def require_enabled():
@@ -150,6 +151,33 @@ def require_banking_access(draft):
                                   "message": "Choose your six-digit PIN to continue."})
 
 
+def banking_first(draft):
+    return draft.verification.get("application_flow") == "banking_first"
+
+
+def set_banking_result(draft, outcome, *, complete=False):
+    if banking_first(draft):
+        draft.verification = {**draft.verification, "bank_outcome": outcome, "banking_complete": complete}
+
+
+def require_applicant_banking_complete(draft):
+    if not draft.verification.get("banking_complete"):
+        raise HTTPException(409, {
+            "code": "ultraflex_banking_complete_required",
+            "message": "Complete the business banking step before confirming who is applying.",
+        })
+
+
+def require_applicant_confirmation(draft):
+    if banking_first(draft):
+        require_applicant_banking_complete(draft)
+        if not draft.verification.get("applicant") or not draft.applicant_role:
+            raise HTTPException(409, {
+                "code": "ultraflex_applicant_confirmation_required",
+                "message": "Confirm who is applying and their direct contact details before continuing.",
+            })
+
+
 def public_state(draft):
     pin_ready = _pin_configured(draft)
     contacts_ready = _initial_contact_verified(draft)
@@ -176,6 +204,14 @@ def public_state(draft):
             primary_channel=verification.primary_channel(draft),
             scope=verification.digest("contact-ui", draft.id, draft.email, draft.phone),
         )
+    if banking_first(draft):
+        flow.update(
+            application_flow="banking_first",
+            banking_complete=bool(draft.verification.get("banking_complete")),
+            bank_outcome=draft.verification.get("bank_outcome", "pending"),
+        )
+        if applicant := draft.verification.get("applicant"):
+            flow["applicant"] = applicant
     return {
         **flow,
         **({"business_prefill": source} if source else {}),
@@ -278,7 +314,10 @@ async def start(db, request, response, payload: StartDraft):
     draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
                           full_name=payload.contact.full_name, locale=payload.locale,
                           applicant_role=payload.applicant_role,
-                          verification={"flow": payload.verification_flow} if payload.verification_flow else {},
+                          verification={
+                              **({"flow": payload.verification_flow} if payload.verification_flow else {}),
+                              **({"application_flow": payload.application_flow} if payload.application_flow else {}),
+                          },
                           expires_at=datetime.now(UTC) + DRAFT_TTL)
     _rotate_session(draft, response, protected=False)
     db.add(draft)
@@ -303,6 +342,21 @@ async def _save_contact(db, draft, contact):
     draft.email, draft.phone = contact.email, contact.phone
     if contact.full_name:
         draft.full_name = contact.full_name
+
+
+async def _sync_contact_projection(db, draft, intake):
+    name = draft.full_name or UNNAMED_APPLICANT
+    intake.email, intake.phone, intake.full_name = draft.email, draft.phone, name
+    client = await db.get(Client, intake.client_id, with_for_update=True)
+    if client is not None:
+        client.email, client.phone, client.name = draft.email, draft.phone, name
+    if banking_first(draft):
+        bucket = await db.get(Bucket, draft.bucket_id, with_for_update=True)
+        if bucket is not None:
+            bucket.client_name = draft.full_name
+        if draft.room_link_id:
+            link = await application_room(db, draft, lock=True)
+            link.recipient_name, link.recipient_email = name, draft.email
 
 
 def _owners(draft, incoming):
@@ -341,16 +395,17 @@ async def save(db, draft, payload: SaveDraft):
     intake = await _active_intake(db, draft, lock=True)
     if ((intake.intake_state or {}).get(CASE_STATE_KEY) or {}).get("enhanced_program"):
         raise HTTPException(409, "Continue your application in its secure file room.")
-    if payload.applicant_role is not None and payload.applicant_role != draft.applicant_role:
+    if banking_first(draft):
+        if payload.applicant_role not in (None, draft.applicant_role) or (
+            payload.contact and payload.contact.full_name not in (None, draft.full_name)
+        ):
+            raise HTTPException(422, "Confirm the applicant’s name and role in the applicant step.")
+    elif payload.applicant is not None:
+        raise HTTPException(422, "The applicant confirmation step is unavailable for this application.")
+    elif payload.applicant_role is not None and payload.applicant_role != draft.applicant_role:
         if draft.applicant_role is not None or draft.owners:
             raise HTTPException(409, "The applicant role is locked to this application.")
         draft.applicant_role = payload.applicant_role
-    if payload.contact is not None:
-        await _save_contact(db, draft, payload.contact)
-        intake.email, intake.phone, intake.full_name = draft.email, draft.phone, draft.full_name
-        client = await db.get(Client, intake.client_id, with_for_update=True)
-        if client is not None:
-            client.email, client.phone, client.name = draft.email, draft.phone, draft.full_name
     previous_source = draft.middesk_prefill_id
     identity_changed, detached_source = await ultraflex_business_source.save_source(db, draft, payload)
     source_changed = previous_source != draft.middesk_prefill_id
@@ -376,15 +431,32 @@ async def save(db, draft, payload: SaveDraft):
         draft.business = business
     if identity_changed:
         draft.bank_qualified_at = None
+        set_banking_result(draft, "pending")
         state = intake.intake_state or {}
         if isinstance(state.get(CASE_STATE_KEY), dict):
             intake.intake_state = {**state, CASE_STATE_KEY: {key: value for key, value in state[CASE_STATE_KEY].items()
                                                               if key not in {"bank_outcome", "evidence", "operating_account_key"}}}
+    if applicant := payload.applicant:
+        require_banking_access(draft)
+        require_applicant_banking_complete(draft)
+        if draft.applicant_role not in (None, applicant.role):
+            raise HTTPException(409, "The applicant role is locked to this application.")
+    if payload.contact is not None:
+        await _save_contact(db, draft, payload.contact)
+    if applicant:
+        draft.full_name = f"{applicant.first_name} {applicant.last_name}"
+        draft.applicant_role = applicant.role
+        draft.verification = {**draft.verification, "applicant": {
+            "first_name": applicant.first_name, "last_name": applicant.last_name,
+        }}
+    if payload.contact is not None or applicant:
+        await _sync_contact_projection(db, draft, intake)
     if payload.loan is not None:
         draft.loan = payload.loan.model_dump(mode="json", exclude_none=True)
         intake.requested_loan_amount = payload.loan.amount_requested
     if payload.owners is not None:
         require_banking_access(draft)
+        require_applicant_confirmation(draft)
         draft.owners = _owners(draft, payload.owners)
     draft.revision += 1
     await sync_progress(db, draft, intake=intake)
@@ -392,10 +464,10 @@ async def save(db, draft, payload: SaveDraft):
 
 
 async def _provision_case(db, draft):
-    name = draft.full_name
+    name = draft.full_name or UNNAMED_APPLICANT
     business = draft.business.get("legal_name") or "UltraFlex application"
     client = Client(name=name, email=draft.email, phone=draft.phone, referral_source="small_business_loans")
-    bucket = Bucket(name=business, client_name=name, bucket_type="main_street_intake", status="collecting_documents",
+    bucket = Bucket(name=business, client_name=draft.full_name, bucket_type="main_street_intake", status="collecting_documents",
                     purpose=ULTRAFLEX_PROGRAM_NAME, ai_context={"requested_program_key": ULTRAFLEX_PROGRAM_KEY})
     db.add_all([client, bucket])
     await db.flush()
@@ -433,7 +505,7 @@ async def setup_pin(db, draft, response, pin):
     if link is not None and (link.bucket_id != draft.bucket_id or not client_room.link_is_usable(link)):
         raise HTTPException(409, "The file's room access needs to be restored by your team.")
     if link is None:
-        link = BucketUploadLink(bucket_id=draft.bucket_id, token=secrets.token_urlsafe(32), recipient_name=draft.full_name,
+        link = BucketUploadLink(bucket_id=draft.bucket_id, token=secrets.token_urlsafe(32), recipient_name=intake.full_name,
                                 recipient_email=draft.email, status="active", allow_notes=False,
                                 can_use_ai_chat=False, can_view_ai_tasks=False)
         db.add(link)
