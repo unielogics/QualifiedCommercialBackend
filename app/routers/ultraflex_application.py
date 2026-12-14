@@ -62,6 +62,7 @@ from app.services.ultraflex_sessions import (
     authorize,
     require_banking_access,
     require_enabled,
+    require_final_email,
     require_origin,
     sync_progress,
 )
@@ -519,6 +520,7 @@ async def open_bank_room(request: Request, response: Response, db: DB):
 @router.post("/enhanced")
 async def open_enhanced_room(payload: EnhancedRequest, request: Request, response: Response, db: DB):
     draft, intake, profile = await _scope(request, response, db, lock=True)
+    require_final_email(draft)
     state = case_data(intake)
     if draft.submitted_at is not None or state.get("bank_outcome") != "not_matched":
         raise HTTPException(409, "Enhanced review is unavailable at this stage.")
@@ -724,6 +726,7 @@ async def submit_application(payload: FinalApplication, request: Request, respon
     delivery = await quidity_submissions.latest(db, profile.id)
     if draft.submitted_at is not None:
         return {"review": _display_review(previous, delivery, datetime.now(UTC)), "bank_outcome": previous["bank_outcome"]}
+    require_final_email(draft)
     if draft.revision != payload.revision or previous.get("enhanced_program"):
         raise HTTPException(409, "Refresh and review the current application before submitting.")
     if payload.quidity_environment != quidity_client.environment():

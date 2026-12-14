@@ -622,6 +622,7 @@ def _download_url(
     ttl: int = 900,
     content_type: str | None = None,
     version_id: str | None = None,
+    force_content_type: bool = False,
 ) -> str:
     bucket, _, _ = _bucket_storage_config()
     params: dict[str, str] = {"Bucket": bucket, "Key": s3_key}
@@ -629,9 +630,14 @@ def _download_url(
         params["VersionId"] = version_id
     # Defense-in-depth for historical objects: only let known-safe types render
     # inline; force anything else to download so it cannot execute in the browser.
-    if disposition == "inline" and content_type is not None and _sanitize_upload_content_type(content_type) not in _INLINE_SAFE_CONTENT_TYPES:
-        disposition = "attachment"
-        params["ResponseContentType"] = "application/octet-stream"
+    if disposition == "inline" and content_type is not None:
+        safe_type = _sanitize_upload_content_type(content_type)
+        if safe_type not in _INLINE_SAFE_CONTENT_TYPES:
+            disposition = "attachment"
+            params["ResponseContentType"] = "application/octet-stream"
+        elif force_content_type:
+            params["ResponseContentType"] = safe_type
+            params["ResponseCacheControl"] = "private, no-store"
     # Storage keys contain UUIDs and sanitized names. Tell the browser to save
     # the client's original name instead, including spaces and Unicode. Strip
     # paths and header controls without rewriting ordinary filename characters.

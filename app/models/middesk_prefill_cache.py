@@ -1,4 +1,4 @@
-"""Short-lived business suggestions from public UltraFlex Smart Populate."""
+"""Expiring business suggestions from Middesk Smart Populate."""
 
 from __future__ import annotations
 

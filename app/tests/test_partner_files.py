@@ -138,7 +138,10 @@ async def test_files_rescope_before_search_counts_and_pagination(db):
         assert second_page["counts"] == payload["counts"]
         assert len({row["id"] for row in payload["items"] + second_page["items"]}) == 4
         for row in payload["items"] + second_page["items"]:
-            assert set(row) == {"id", "kind", "reference", "business_name", "created_at", "profile_id", "document_progress", "status"}
+            assert set(row) == {
+                "id", "kind", "reference", "business_name", "created_at", "profile_id", "document_progress", "status", "approved_amount",
+            }
+            assert row["approved_amount"] is None
         by_id = (await api.get("/partner-workspace/files", params={"q": str(owned.id).upper()})).json()
         assert [row["reference"] for row in by_id["items"]] == [str(owned.id)]
         for invisible in hidden.id, foreign.id, sponsor_only.id, hidden_draft["id"]:

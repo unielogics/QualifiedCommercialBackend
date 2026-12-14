@@ -22,6 +22,7 @@ class PartnerFileItem(BaseModel):
     profile_id: UUID | None
     document_progress: str
     status: PartnerFileStatus
+    approved_amount: float | None = None
 
 
 class PartnerFileCounts(BaseModel):
@@ -55,6 +56,7 @@ class PartnerFileDocument(BaseModel):
     content_type: str | None
     size_bytes: int
     received_at: datetime
+    preview_available: bool = False
 
 
 class PartnerSubmittedFile(BaseModel):
@@ -63,10 +65,12 @@ class PartnerSubmittedFile(BaseModel):
     business_name: str
     company_name: str
     status: PartnerFileStatus
+    approved_amount: float | None = None
     submitted_at: datetime
     submission: PartnerFileSubmission
     documents: list[PartnerFileDocument]
     qc_comments: list[PartnerFileCommentRead]
+    notes: list[PartnerFileCommentRead]
     can_upload_documents: bool
 
 

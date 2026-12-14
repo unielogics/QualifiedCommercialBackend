@@ -115,6 +115,7 @@ class StartDraft(StrictModel):
     locale: Literal["en", "es"] = "en"
     applicant_role: ApplicantRole | None = None
     privacy_acknowledged: Literal[True]
+    verification_flow: Literal["sms_first"] | None = None
 
     @model_validator(mode="after")
     def identifiable_contact(self):

@@ -749,7 +749,7 @@ def ledger_totals(entries):
     return earned, paid
 
 
-async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=None, proposed_terms=None, lock_campaign_evidence=False, campaign_only=False):
+async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=None, proposed_terms=None, lock_campaign_evidence=False, campaign_only=False, exact_company_only=False):
     from app.services.partner_file_compensation import (
         as_terms,
         context_matches,
@@ -758,7 +758,15 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
         pricing_signature,
         pricing_snapshot,
     )
-    await require_workspace(db, user)
+    if exact_company_only:
+        from app.services import partner_cockpit
+
+        partner_cockpit.require_admin(user)
+        if company_id is None:
+            raise HTTPException(422, "Choose a referral firm")
+        await partner_cockpit.require_company(db, user, company_id)
+    else:
+        await require_workspace(db, user)
     stmt = select(Intake).where(intake_scope(user)).options(selectinload(Intake.bucket)).order_by(Intake.updated_at.desc(), Intake.id)
     if campaign_only:
         stmt = stmt.where(campaign_intake_scope())
@@ -767,31 +775,42 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
     if company_id:
         if user.role not in DESK and company_id != user.referral_partner_company_id:
             raise HTTPException(404, "Referral firm not found")
-        stmt = stmt.where(or_(Intake.referral_partner_company_id == company_id,
-            select(PartnerFileLink.intake_id).where(PartnerFileLink.intake_id == Intake.id, PartnerFileLink.company_id == company_id).exists(),
-            and_(Intake.referral_partner_company_id.is_(None), select(User.id).where(User.id == Intake.broker_id,
-                User.referral_partner_company_id == company_id).exists())))
+        firm_link = select(PartnerFileLink.company_id).where(PartnerFileLink.intake_id == Intake.id).scalar_subquery()
+        if exact_company_only:
+            stmt = stmt.where(func.coalesce(firm_link, Intake.referral_partner_company_id) == company_id)
+        else:
+            stmt = stmt.where(or_(Intake.referral_partner_company_id == company_id, firm_link == company_id,
+                and_(Intake.referral_partner_company_id.is_(None), select(User.id).where(User.id == Intake.broker_id,
+                    User.referral_partner_company_id == company_id).exists())))
     intakes = list((await db.scalars(stmt)).all())
     from app.services import file_economics_projection as financing
     owners, contexts, policies = await financing.intake_contexts(db, intakes)
     ids = [row.id for row in intakes]
-    versions = (await db.scalars(select(PartnerFileCompensationVersion).where(PartnerFileCompensationVersion.intake_id.in_(ids))
-        .order_by(PartnerFileCompensationVersion.version.desc()).execution_options(populate_existing=True))).all() if ids else []
+    version_stmt = select(PartnerFileCompensationVersion).where(PartnerFileCompensationVersion.intake_id.in_(ids))
+    if exact_company_only:
+        version_stmt = version_stmt.where(PartnerFileCompensationVersion.company_id == company_id)
+    versions = (await db.scalars(version_stmt.order_by(
+        PartnerFileCompensationVersion.version.desc(),
+    ).execution_options(populate_existing=True))).all() if ids else []
     file_terms = {}
     for version in versions:
         file_terms.setdefault(version.intake_id, version)
     links = {row.intake_id: row for row in (await db.scalars(select(PartnerFileLink).where(PartnerFileLink.intake_id.in_(ids)))).all()} if ids else {}
     owner_ids = {row.broker_id for row in intakes} - {None}
     people = {row.id: row for row in (await db.scalars(select(User).where(User.id.in_(owner_ids)))).all()} if owner_ids else {}
-    firms = {link.company_id for link in links.values()} | {row.referral_partner_company_id or getattr(people.get(row.broker_id), "referral_partner_company_id", None) for row in intakes}
+    firms = {company_id} if exact_company_only else {
+        link.company_id for link in links.values()
+    } | {row.referral_partner_company_id or getattr(people.get(row.broker_id), "referral_partner_company_id", None) for row in intakes}
     firms.discard(None)
     all_agreements = (await db.scalars(select(PartnerCompensationAgreement).where(PartnerCompensationAgreement.company_id.in_(firms))
         .execution_options(populate_existing=True))).all() if firms else []
     proof_ids = {row.signed_document_file_id for row in all_agreements}
     proofs = {row.id: row for row in (await db.scalars(select(BucketFile).where(BucketFile.id.in_(proof_ids))
         .execution_options(populate_existing=True))).all()} if proof_ids else {}
-    payables = (await db.scalars(select(PartnerPayable).where(PartnerPayable.intake_id.in_(ids))
-        .execution_options(populate_existing=True))).all() if ids else []
+    payable_stmt = select(PartnerPayable).where(PartnerPayable.intake_id.in_(ids))
+    if exact_company_only:
+        payable_stmt = payable_stmt.where(PartnerPayable.beneficiary_company_id == company_id)
+    payables = (await db.scalars(payable_stmt.execution_options(populate_existing=True))).all() if ids else []
     payable_ids = [row.id for row in payables]
     entries = (await db.scalars(select(PartnerLedgerEntry).where(PartnerLedgerEntry.payable_id.in_(payable_ids)).order_by(PartnerLedgerEntry.created_at))).all() if payable_ids else []
     collected = await collection_facts(db, [profile.id for profile in owners.values()])
@@ -908,6 +927,8 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
         amendment = bool(historical and pricing_signature(working) != pricing_signature(applied))
         from app.services.tax_partner_offers import payout_state
         payout = payout_state(campaign=campaign, facts=campaign_facts or {}, earned=earned, paid=paid, review=requires_review)
+        if exact_company_only and payout is not None:
+            payout = {**payout, "hold_reasons": []}
         output.append({"id": payable.id if payable else None, "intake_id": intake.id,
             "business_name": intake.business_name or intake.full_name, "program_key": agreement.program_key if agreement else keys[0] if len(keys) == 1 else None,
             "agreement_id": agreement.id if agreement else None, "agreement_status": "needs_review" if requires_review else "approved" if confirmed else "pending_agreement",
@@ -927,7 +948,7 @@ async def earnings(db, user, *, company_id=None, offset=0, limit=50, intake_id=N
             "ledger": [{"id": item.id, "kind": item.kind, "amount_cents": item.amount_cents,
                 "occurred_on": item.occurred_on, "reference": item.reference,
                 "terms_version": (item.compensation_snapshot or {}).get("version"),
-                "reason": item.reason if user.role in DESK else {"earned": "Earned under the approved agreement", "payment": "Payment recorded by QC", "payment_reversal": "Payment reversal recorded by QC", "earning_reversal": "Earnings correction recorded by QC", "terms_amended": "File compensation terms applied by QC"}.get(item.kind, "Review recorded")}
+                "reason": item.reason if user.role in DESK and not exact_company_only else {"earned": "Earned under the approved agreement", "payment": "Payment recorded by QC", "payment_reversal": "Payment reversal recorded by QC", "earning_reversal": "Earnings correction recorded by QC", "terms_amended": "File compensation terms applied by QC"}.get(item.kind, "Review recorded")}
                 for item in own_entries if item.kind != "review"],
             "_target_cents": target, "_funding_id": str(funding.id) if funding else None,
             "_collection": cash, "_agreement": agreement, "_funding_cycle": cycle,

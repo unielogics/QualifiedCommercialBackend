@@ -2,7 +2,17 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    false,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -19,6 +29,8 @@ class TaxPartnerApplicationDraft(Base):
     revision: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     source_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="draft")
+    staff_cockpit: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
+    handed_off_to_firm_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     client: Mapped[dict] = mapped_column(JSONB, nullable=False)
     fields: Mapped[dict] = mapped_column(JSONB, nullable=False)
     field_sources: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
