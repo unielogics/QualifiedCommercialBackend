@@ -75,14 +75,15 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
 
     async with browser(app) as client:
         assert (await client.get(f"{URL}/status")).status_code == 401
-        first = await start(client)
+        first = await start(client, verification_flow="sms_first")
         assert first.status_code == 200, first.text
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         assert (await client.get(f"{URL}/status")).status_code == 403
-        await verify(client, deliveries, "sms")
-        await verify(client, deliveries, "email")
+        await verify(client, deliveries, "sms", code_length=4)
         pin = await client.post(f"{URL}/pin", json={"pin": PIN})
         assert pin.status_code == 200, pin.text
+        assert pin.json()["banking_ready"]
+        assert pin.json()["verification"]["email_verified"] is False
         data = application()
         data["contact"] = {"first_name": "Test", "last_name": "Applicant", "phone": "2025550104"}
         data["loan"]["amount_requested"] = 75000
@@ -94,6 +95,17 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         owner_id = state.json()["owners"][0]["id"]
         final = {"revision": state.json()["revision"], "application": data, "owner_ids": [owner_id],
             "quidity_environment": "sandbox", "credit_consent": True, "quidity_consent": True}
+        pending_email = await client.post(f"{URL}/submit", json=final)
+        assert pending_email.status_code == 403, pending_email.text
+        assert pending_email.json()["detail"]["code"] == "ultraflex_final_email_required"
+        enhanced = await client.post(f"{URL}/enhanced", json={
+            "program_key": "small_business_ez_term", "email_resume": True,
+        })
+        assert enhanced.status_code == 403, enhanced.text
+        assert enhanced.json()["detail"]["code"] == "ultraflex_final_email_required"
+        enqueue.assert_not_awaited()
+        verified_email = await verify(client, deliveries, "email")
+        final["revision"] = verified_email["revision"]
         with monkeypatch.context() as saved:
             saved.setattr(routes, "read_tax_id", AsyncMock(return_value="987654324"))
             mismatch = await client.post(f"{URL}/submit", json=final)

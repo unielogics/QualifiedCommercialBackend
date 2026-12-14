@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 
@@ -70,14 +70,20 @@ def browser(app):
                        headers={"Origin": ORIGIN})
 
 
-async def start(client):
-    return await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True})
+async def start(client, *, verification_flow=None):
+    payload = {"contact": CONTACT, "privacy_acknowledged": True}
+    if verification_flow is not None:
+        payload["verification_flow"] = verification_flow
+    return await client.post(f"{URL}/start", json=payload)
 
 
-async def verify(client, deliveries, channel):
-    issued = await client.post(f"{URL}/verification/send", json={"channel": channel})
+async def verify(client, deliveries, channel, *, code_length=None):
+    payload = {"channel": channel}
+    if code_length is not None:
+        payload["code_length"] = code_length
+    issued = await client.post(f"{URL}/verification/send", json=payload)
     assert issued.status_code == 200, issued.text
-    assert issued.json()["code_length"] == 6
+    assert issued.json()["code_length"] == (code_length or 6)
     request = {"channel": channel, "challenge": issued.json()["challenge"], "code": deliveries.call_args.args[-1]}
     assert request["code"] not in issued.text
     confirmed = await client.post(f"{URL}/verification/confirm", json=request)
@@ -86,43 +92,150 @@ async def verify(client, deliveries, channel):
     return confirmed.json()
 
 
-async def test_four_digit_mobile_check_requires_email_then_separate_pin(staged_app, monkeypatch):
+async def test_legacy_four_digit_mobile_check_requires_email_first(staged_app):
+    app, _, _, deliveries = staged_app
+    async with browser(app) as client:
+        assert (await start(client)).status_code == 200
+        blocked = await client.post(f"{URL}/verification/send", json={"channel": "sms", "code_length": 4})
+        assert blocked.status_code == 409
+        assert blocked.json()["detail"]["code"] == "ultraflex_email_verification_required"
+        deliveries.assert_not_called()
+
+
+async def test_four_digit_mobile_check_unlocks_pin_before_email(staged_app, monkeypatch):
     app, db, _, deliveries = staged_app
     monkeypatch.setattr(verification.secrets, "randbelow", lambda _upper: 918)
     async with browser(app) as client:
-        assert (await start(client)).status_code == 200
+        started = await start(client, verification_flow="sms_first")
+        assert started.status_code == 200, started.text
+        assert started.json()["verification_flow"] == "sms_first"
+        assert started.json()["verification"]["primary_channel"] == "sms"
+        assert started.json()["verification"]["scope"]
         send = {"channel": "sms", "code_length": 4}
-        blocked = await client.post(f"{URL}/verification/send", json=send)
-        assert blocked.status_code == 409
-        assert blocked.json()["detail"]["code"] == "ultraflex_email_verification_required"
         assert (await client.post(f"{URL}/verification/send", json={**send, "channel": "email"})).status_code == 422
         deliveries.assert_not_called()
 
-        email = await client.post(f"{URL}/verification/send", json={"channel": "email"})
-        assert email.json()["code_length"] == 6
-        email_confirm = {"channel": "email", "challenge": email.json()["challenge"]}
-        assert (await client.post(f"{URL}/verification/confirm", json={**email_confirm, "code": "0918"})).status_code == 422
-        assert (await client.post(f"{URL}/verification/confirm", json={**email_confirm, "code": "000918"})).status_code == 200
-        assert (await client.post(f"{URL}/pin", json={"pin": PIN})).status_code == 403
-
         issued = await client.post(f"{URL}/verification/send", json=send)
         assert issued.status_code == 200, issued.text
+        assert issued.json()["channel"] == "sms"
         assert issued.json()["code_length"] == 4
-        assert deliveries.call_args.args[-1] == "0918"
+        assert issued.json()["resend_after"] == 30
+        assert deliveries.call_args.args == ("sms", "2025550104", "en", "0918")
         draft = await db.scalar(select(UltraFlexDraft))
         attempt = draft.verification["sms"]
-        assert datetime.fromisoformat(attempt["expires_at"]) - datetime.fromisoformat(attempt["sent_at"]) == timedelta(minutes=5)
-        assert (await client.post(f"{URL}/verification/send", json=send)).status_code == 429
-        confirm = {"channel": "sms", "challenge": issued.json()["challenge"]}
+        lifetime = datetime.fromisoformat(attempt["expires_at"]) - datetime.fromisoformat(attempt["sent_at"])
+        assert lifetime == timedelta(minutes=5)
+        early_resend = await client.post(f"{URL}/verification/send", json=send)
+        assert early_resend.status_code == 429
+        assert 0 < int(early_resend.headers["Retry-After"]) <= 30
+        deliveries.assert_awaited_once()
+
+        earlier_send = (datetime.now(UTC) - timedelta(seconds=31)).isoformat()
+        draft.verification = {**draft.verification, "sms": {**attempt, "sent_at": earlier_send}}
+        await db.commit()
+        resent = await client.post(f"{URL}/verification/send", json=send)
+        assert resent.status_code == 200, resent.text
+        assert resent.json()["challenge"] != issued.json()["challenge"]
+        first_code = {"channel": "sms", "challenge": issued.json()["challenge"], "code": "0918"}
+        assert (await client.post(f"{URL}/verification/confirm", json=first_code)).status_code == 403
+        confirm = {"channel": "sms", "challenge": resent.json()["challenge"]}
         assert (await client.post(f"{URL}/verification/confirm", json={**confirm, "code": "000918"})).status_code == 403
         verified = await client.post(f"{URL}/verification/confirm", json={**confirm, "code": "0918"})
         assert verified.status_code == 200, verified.text
         assert verified.json()["stage"] == "pin"
+        assert verified.json()["verification"]["sms_verified"] is True
+        assert verified.json()["verification"]["email_verified"] is False
         assert not verified.json()["banking_ready"]
         assert (await client.post(f"{URL}/verification/confirm", json={**confirm, "code": "0918"})).status_code == 403
         assert (await client.post(f"{URL}/pin", json={"pin": "0918"})).status_code == 422
         protected = await client.post(f"{URL}/pin", json={"pin": PIN})
         assert protected.json()["banking_ready"]
+        assert protected.json()["verification"]["email_verified"] is False
+        assert [call.args[0] for call in deliveries.await_args_list] == ["sms", "sms"]
+
+
+async def test_sms_delivery_rejection_automatically_sends_email_to_unlock_pin(staged_app):
+    app, _, _, deliveries = staged_app
+    deliveries.side_effect = [False, True]
+    async with browser(app) as client:
+        assert (await start(client, verification_flow="sms_first")).status_code == 200
+        issued = await client.post(f"{URL}/verification/send", json={"channel": "sms", "code_length": 4})
+        assert issued.status_code == 200, issued.text
+        assert issued.json()["channel"] == "email"
+        assert issued.json()["code_length"] == 6
+        assert issued.json()["resend_after"] == 30
+        assert [call.args[:2] for call in deliveries.await_args_list] == [
+            ("sms", "2025550104"), ("email", CONTACT["email"]),
+        ]
+        assert (await client.post(f"{URL}/pin", json={"pin": PIN})).status_code == 403
+        assert (await client.get(URL)).json()["verification"]["primary_channel"] == "email"
+
+        verified = await client.post(f"{URL}/verification/confirm", json={
+            "channel": "email", "challenge": issued.json()["challenge"], "code": deliveries.call_args.args[-1],
+        })
+        assert verified.status_code == 200, verified.text
+        assert verified.json()["verification"]["email_verified"] is True
+        assert verified.json()["verification"]["sms_verified"] is False
+        assert verified.json()["stage"] == "pin"
+        protected = await client.post(f"{URL}/pin", json={"pin": PIN})
+        assert protected.status_code == 200, protected.text
+        assert protected.json()["banking_ready"]
+        assert protected.json()["verification"]["sms_verified"] is False
+        assert deliveries.await_count == 2
+
+
+async def test_sms_fallback_survives_an_email_send_rate_limit(staged_app):
+    app, _, _, deliveries = staged_app
+    deliveries.side_effect = [False, True]
+    async with browser(app) as client:
+        assert (await start(client, verification_flow="sms_first")).status_code == 200
+        verification.reserve_rate.side_effect = [
+            None,
+            HTTPException(429, "Please wait before trying again.", headers={"Retry-After": "60"}),
+            None,
+        ]
+        send = {"channel": "sms", "code_length": 4}
+        limited = await client.post(f"{URL}/verification/send", json=send)
+        assert limited.status_code == 429, limited.text
+        assert (await client.get(URL)).json()["verification"]["primary_channel"] == "email"
+        deliveries.assert_awaited_once()
+
+        retried = await client.post(f"{URL}/verification/send", json=send)
+        assert retried.status_code == 200, retried.text
+        assert retried.json()["channel"] == "email"
+        assert [call.args[0] for call in deliveries.await_args_list] == ["sms", "email"]
+
+
+async def test_protected_sms_first_draft_resumes_with_mobile_code_and_pin(staged_app):
+    app, db, _, deliveries = staged_app
+    async with browser(app) as client, browser(app) as new_browser:
+        assert (await start(client, verification_flow="sms_first")).status_code == 200
+        await verify(client, deliveries, "sms", code_length=4)
+        protected = await client.post(f"{URL}/pin", json={"pin": PIN})
+        assert protected.status_code == 200, protected.text
+        assert protected.json()["verification"]["email_verified"] is False
+
+        draft = await db.scalar(select(UltraFlexDraft))
+        request = Request({"type": "http", "headers": [], "client": ("198.51.100.4", 1234)})
+        with pytest.raises(HTTPException) as blocked:
+            await service.request_staff_resume(db, request, draft)
+        assert blocked.value.status_code == 409
+        assert blocked.value.detail["code"] == "ultraflex_staff_resume_email_unverified"
+        deliveries.assert_awaited_once()
+
+        issued = await new_browser.post(f"{URL}/resume", json={"email": CONTACT["email"]})
+        assert issued.status_code == 200, issued.text
+        assert deliveries.call_args.args[:2] == ("resume", "2025550104")
+        assert deliveries.call_args.kwargs["delivery_channel"] == "sms"
+        assert deliveries.call_args.kwargs["pin_required"] is True
+        payload = {"challenge": issued.json()["challenge"], "code": deliveries.call_args.args[-1]}
+        assert (await new_browser.post(f"{URL}/resume/confirm", json=payload)).status_code == 409
+        resumed = await new_browser.post(f"{URL}/resume/confirm", json={**payload, "pin": PIN})
+        assert resumed.status_code == 200, resumed.text
+        assert resumed.json()["banking_ready"]
+        assert resumed.json()["verification"]["sms_verified"] is True
+        assert resumed.json()["verification"]["email_verified"] is False
+        assert (await client.get(URL)).status_code == 401
 
 
 async def test_four_digit_mobile_code_expires_and_locks_after_three_guesses(staged_app, monkeypatch):
