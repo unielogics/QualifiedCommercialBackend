@@ -1,0 +1,72 @@
+"""Staff-only production Verify for a configured set of application profiles."""
+
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db import get_db
+from app.deps import CurrentUser
+from app.enums import Role
+from app.schemas.middesk_verify import VerifyRead, VerifyRequest, VerifyRunRead
+from app.services import application_profiles as profiles
+from app.services import middesk_verify as service
+
+router = APIRouter(prefix="/application-profiles", tags=["middesk-verify"])
+Db = Annotated[AsyncSession, Depends(get_db)]
+
+
+def _staff(user) -> None:
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Underwriting role required.")
+
+
+async def _scoped(db: AsyncSession, profile_id: UUID, user):
+    _staff(user)
+    if issue := service.configuration_issue(profile_id):
+        if issue == "pilot_file_required":
+            raise HTTPException(404, "Live Middesk verification is unavailable for this file.")
+        raise HTTPException(503, "Live Middesk verification is unavailable.")
+    return await profiles.load_profile(db, profile_id, user)
+
+
+@router.get("/{profile_id}/middesk/production", response_model=VerifyRead)
+async def read_verify(profile_id: UUID, user: CurrentUser, db: Db, response: Response):
+    _staff(user)
+    response.headers["Cache-Control"] = "private, no-store"
+    if issue := service.configuration_issue(profile_id):
+        return VerifyRead(enabled=False, block_reason=issue)
+    profile = await profiles.load_profile(db, profile_id, user)
+    return await service.read(db, profile)
+
+
+@router.post("/{profile_id}/middesk/production/runs", response_model=VerifyRunRead)
+async def start_verify(profile_id: UUID, payload: VerifyRequest, user: CurrentUser, db: Db):
+    profile = await _scoped(db, profile_id, user)
+    return await service.start(db, profile, user.id, payload)
+
+
+@router.post("/{profile_id}/middesk/production/runs/{run_id}/refresh", response_model=VerifyRunRead)
+async def refresh_verify(profile_id: UUID, run_id: UUID, user: CurrentUser, db: Db):
+    await _scoped(db, profile_id, user)
+    return await service.refresh(db, profile_id, run_id)
+
+
+@router.get(
+    "/{profile_id}/middesk/production/runs/{run_id}/report.pdf",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}},
+)
+async def download_verify_report(profile_id: UUID, run_id: UUID, user: CurrentUser, db: Db):
+    await _scoped(db, profile_id, user)
+    pdf = await service.report(db, profile_id, run_id)
+    return Response(
+        pdf,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, no-store",
+            "Content-Disposition": 'attachment; filename="middesk-verification.pdf"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )

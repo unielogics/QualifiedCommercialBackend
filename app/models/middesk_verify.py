@@ -1,0 +1,36 @@
+"""Production Verify receipts kept separate from synthetic research."""
+
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, String, UniqueConstraint, Uuid
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db import Base
+from app.models._mixins import TimestampMixin
+
+
+class MiddeskVerifyRun(TimestampMixin, Base):
+    __tablename__ = "middesk_verify_runs"
+    __table_args__ = (
+        UniqueConstraint("profile_id", name="uq_middesk_verify_profile"),
+        UniqueConstraint("provider_business_id", name="uq_middesk_verify_business"),
+        CheckConstraint(
+            "status IN ('submitting','pending','complete','needs_review','failed','submission_unconfirmed')",
+            name="ck_middesk_verify_status",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid(), primary_key=True)
+    profile_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("application_profiles.id", ondelete="RESTRICT"), nullable=False
+    )
+    requested_by_user_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    request_id: Mapped[UUID] = mapped_column(Uuid(), nullable=False)
+    reviewed_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider_business_id: Mapped[UUID | None] = mapped_column(Uuid())
+    provider_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    findings: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
