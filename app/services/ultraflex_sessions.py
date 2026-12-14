@@ -116,10 +116,35 @@ async def authorize(db: AsyncSession, request: Request, *, lock=False) -> UltraF
     return draft
 
 
+def _initial_contact_verified(draft):
+    if verification.is_sms_first(draft):
+        if verification.primary_channel(draft) == "email":
+            return bool(draft.email_verified_at)
+        return bool(draft.sms_verified_at)
+    return bool(draft.email_verified_at and draft.sms_verified_at)
+
+
+def _require_initial_contact(draft):
+    if _initial_contact_verified(draft):
+        return
+    if verification.is_sms_first(draft):
+        channel = "email" if verification.primary_channel(draft) == "email" else "mobile number"
+        message = f"Verify your {channel} to continue."
+    else:
+        message = "Verify both your email and mobile number to continue."
+    raise HTTPException(403, {"code": "ultraflex_contact_verification_required", "message": message})
+
+
+def require_final_email(draft):
+    if not draft.email_verified_at:
+        raise HTTPException(403, {
+            "code": "ultraflex_final_email_required",
+            "message": "Verify your email before completing your application.",
+        })
+
+
 def require_banking_access(draft):
-    if not (draft.email_verified_at and draft.sms_verified_at):
-        raise HTTPException(403, {"code": "ultraflex_contact_verification_required",
-                                  "message": "Verify both your email and mobile number to continue."})
+    _require_initial_contact(draft)
     if not _pin_configured(draft):
         raise HTTPException(409, {"code": "ultraflex_pin_required",
                                   "message": "Choose your six-digit PIN to continue."})
@@ -127,7 +152,7 @@ def require_banking_access(draft):
 
 def public_state(draft):
     pin_ready = _pin_configured(draft)
-    contacts_ready = bool(draft.email_verified_at and draft.sms_verified_at)
+    contacts_ready = _initial_contact_verified(draft)
     if draft.submitted_at:
         stage = "submitted"
     elif pin_ready and (draft.bank_qualified_at or draft.owners):
@@ -140,11 +165,22 @@ def public_state(draft):
         stage = "verification"
     business = dict(draft.business or {})
     business_confirmed = business.pop("confirmed", False)
+    contact_verification = {
+        "email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at),
+    }
+    flow = {}
+    if verification.is_sms_first(draft):
+        flow["verification_flow"] = "sms_first"
+        contact_verification.update(
+            primary_channel=verification.primary_channel(draft),
+            scope=verification.digest("contact-ui", draft.id, draft.email, draft.phone),
+        )
     return {
+        **flow,
         "revision": draft.revision, "stage": stage, "locale": draft.locale,
         "applicant_role": draft.applicant_role,
         "contact": {"email": draft.email, "phone": draft.phone, "full_name": draft.full_name},
-        "verification": {"email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at)},
+        "verification": contact_verification,
         "pin_configured": pin_ready, "banking_ready": contacts_ready and pin_ready,
         "business": business, "business_confirmed": business_confirmed,
         "loan": draft.loan or {}, "owners": draft.owners or [],
@@ -195,7 +231,8 @@ async def sync_progress(db, draft, *, intake=None):
     intake.intake_state = {**stored, PROGRESS_KEY: {
         "stage": stage, "last_saved_at": now.isoformat(), "abandonment_after": draft.expires_at.isoformat(),
         "applicant_role": state["applicant_role"],
-        **state["verification"], "pin_configured": state["pin_configured"],
+        "email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at),
+        "pin_configured": state["pin_configured"],
         "annual_revenue": state["loan"].get("annual_revenue"),
         "use_of_funds": state["loan"].get("use_of_funds") or [],
     }}
@@ -239,6 +276,7 @@ async def start(db, request, response, payload: StartDraft):
     draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
                           full_name=payload.contact.full_name, locale=payload.locale,
                           applicant_role=payload.applicant_role,
+                          verification={"flow": payload.verification_flow} if payload.verification_flow else {},
                           expires_at=datetime.now(UTC) + DRAFT_TTL)
     _rotate_session(draft, response, protected=False)
     db.add(draft)
@@ -253,6 +291,10 @@ async def _save_contact(db, draft, contact):
         raise HTTPException(409, "Verified contact details are locked to this application.")
     if any(changes.values()):
         await _claim_contact_pair(db, contact.email, contact.phone, exclude=draft.id)
+    if changes["sms"] and verification.is_sms_first(draft) and not draft.email_verified_at:
+        # Trying a corrected number starts a new mobile check before fallback email is verified.
+        verification.consume(draft, "sms_fallback")
+        verification.consume(draft, "email")
     for channel, changed in changes.items():
         if changed:
             verification.consume(draft, channel)
@@ -371,8 +413,7 @@ async def _provision_case(db, draft):
 
 
 async def setup_pin(db, draft, response, pin):
-    if not (draft.email_verified_at and draft.sms_verified_at):
-        raise HTTPException(403, "Verify both your email and mobile number before choosing a PIN.")
+    _require_initial_contact(draft)
     if _pin_configured(draft):
         return draft
     problem = client_room.passcode_problem(pin)
@@ -398,23 +439,63 @@ async def setup_pin(db, draft, response, pin):
     return draft
 
 
-async def send_code(db, request, draft, channel, *, code_length=None):
-    if (draft.email_verified_at if channel == "email" else draft.sms_verified_at):
-        raise HTTPException(409, "That contact method is already verified.")
-    mobile_check = channel == "sms" and code_length == verification.MOBILE_CODE_LENGTH
-    if mobile_check and not draft.email_verified_at:
-        raise HTTPException(409, {
-            "code": "ultraflex_email_verification_required",
-            "message": "Verify your email before requesting a four-digit mobile code.",
-        })
+async def _send_contact_code(db, request, draft, channel, *, mobile_check=False):
     value = verification.destination(draft, channel)
     await verification.reserve_rate(db, request, "verification_sent", destination_value=f"{channel}:{value}")
     challenge, code = verification.issue(draft, channel, mobile_check=mobile_check)
     locale = draft.locale
     await db.commit()
-    if not await verification.deliver(channel, value, locale, code):
-        raise HTTPException(503, "We could not deliver a code. Check the destination and try again.")
-    return {"challenge": challenge, "code_length": len(code)}
+    delivered = await verification.deliver(channel, value, locale, code)
+    return {
+        "channel": channel, "challenge": challenge, "code_length": len(code),
+        "resend_after": verification.CONTACT_RESEND_SECONDS,
+    }, delivered
+
+
+async def send_code(db, request, draft, channel, *, code_length=None):
+    sms_first = verification.is_sms_first(draft)
+    if sms_first and verification.primary_channel(draft) == "email":
+        channel = "email"
+    if (draft.email_verified_at if channel == "email" else draft.sms_verified_at):
+        raise HTTPException(409, "That contact method is already verified.")
+    if sms_first and channel == "email" and verification.primary_channel(draft) == "sms":
+        if not (draft.sms_verified_at and _pin_configured(draft)):
+            raise HTTPException(409, {
+                "code": "ultraflex_mobile_verification_required",
+                "message": "Verify your mobile number and choose a PIN before requesting an email code.",
+            })
+    mobile_check = channel == "sms" and (sms_first or code_length == verification.MOBILE_CODE_LENGTH)
+    if mobile_check and not sms_first and not draft.email_verified_at:
+        raise HTTPException(409, {
+            "code": "ultraflex_email_verification_required",
+            "message": "Verify your email before requesting a four-digit mobile code.",
+        })
+    session_hash = draft.session_hash
+    result, delivered = await _send_contact_code(db, request, draft, channel, mobile_check=mobile_check)
+    if not delivered and sms_first and channel == "sms":
+        # A failed send may return after another browser action has replaced its challenge.
+        draft = await db.get(UltraFlexDraft, draft.id, populate_existing=True, with_for_update=True)
+        if (
+            draft is None or draft.session_hash != session_hash or draft.sms_verified_at
+            or (draft.verification or {}).get("sms", {}).get("challenge_hash")
+            != verification.digest("challenge", result["challenge"])
+        ):
+            raise HTTPException(409, "Refresh your application to continue.")
+        verification.consume(draft, "sms")
+        draft.verification = {**draft.verification, "sms_fallback": True}
+        try:
+            result, delivered = await _send_contact_code(db, request, draft, "email")
+        except HTTPException:
+            # Keep the fallback choice when the email resend or rate limit is still active.
+            await db.commit()
+            raise
+        channel = "email"
+    if not delivered:
+        code = "ultraflex_email_delivery_failed" if channel == "email" else "ultraflex_sms_delivery_failed"
+        raise HTTPException(503, {
+            "code": code, "message": "We could not deliver a code. Check the destination and try again.",
+        }, headers={"Retry-After": str(verification.CONTACT_RESEND_SECONDS)})
+    return result
 
 
 async def confirm_code(db, draft, channel, challenge, code):
@@ -449,8 +530,10 @@ async def resume(db, request, email, background):
         .order_by(UltraFlexDraft.created_at.desc()).limit(1).with_for_update(of=UltraFlexDraft)
     )
     fake = secrets.token_urlsafe(24)
+    channel = verification.resume_channel(draft) if draft is not None else "email"
+    destination = verification.destination(draft, channel) if draft is not None else email
     try:
-        await verification.reserve_rate(db, request, "resume_requested", destination_value=email)
+        await verification.reserve_rate(db, request, "resume_requested", destination_value=destination)
         if draft is not None:
             challenge, code = verification.issue(draft, "resume")
     except HTTPException as exc:
@@ -460,7 +543,10 @@ async def resume(db, request, email, background):
     if draft is None:
         return fake
     await db.commit()
-    background.add_task(verification.deliver, "resume", draft.email, draft.locale, code, pin_required=_pin_configured(draft))
+    background.add_task(
+        verification.deliver, "resume", destination, draft.locale, code,
+        pin_required=_pin_configured(draft), delivery_channel=channel,
+    )
     return challenge
 
 
@@ -493,7 +579,12 @@ async def confirm_resume(db, request, response, challenge, code, pin):
         if not await asyncio.to_thread(client_room.verify_passcode, pin, link.passcode_hash):
             await verification.failed(db, draft, "resume")
             raise error
-    else:
+    resume_via_email = (draft.verification or {}).get("resume", {}).get("channel", "email") == "email"
+    if verification.is_sms_first(draft):
+        if resume_via_email and (protected or verification.primary_channel(draft) == "email"):
+            draft.email_verified_at = datetime.now(UTC)
+            verification.consume(draft, "email")
+    elif not protected:
         draft.email_verified_at = datetime.now(UTC)
         draft.sms_verified_at = None
         verification.consume(draft, "email")
@@ -515,6 +606,11 @@ async def request_staff_resume(db, request, draft):
     protected = bool(draft.room_link_id or draft.pin_configured_at)
     if protected:
         await application_room(db, draft)
+    if verification.is_sms_first(draft) and (protected or draft.sms_verified_at) and not draft.email_verified_at:
+        raise HTTPException(409, {
+            "code": "ultraflex_staff_resume_email_unverified",
+            "message": "The applicant can resume with their verified mobile number. Staff resume email requires a verified email address.",
+        })
     await verification.reserve_rate(db, request, "resume_requested", destination_value=draft.email)
     challenge, code = verification.issue(draft, "resume")
     email, locale = draft.email, draft.locale

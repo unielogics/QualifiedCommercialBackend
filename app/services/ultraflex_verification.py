@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import secrets
 from datetime import UTC, datetime, timedelta
+from math import ceil
 
 from fastapi import HTTPException
 from sqlalchemy import func, select
@@ -17,7 +18,8 @@ from app.models.activity import Activity
 from app.services.resource_assessments import _secret
 
 TTL = timedelta(minutes=10)
-RESEND = timedelta(minutes=1)
+CONTACT_RESEND_SECONDS = 30
+RESUME_RESEND_SECONDS = 60
 MAX_ATTEMPTS = 5
 MOBILE_CODE_LENGTH = 4
 MOBILE_CODE_TTL = timedelta(minutes=5)
@@ -29,8 +31,22 @@ def digest(*parts):
     return hmac.new(_secret(), message.encode(), hashlib.sha256).hexdigest()
 
 
-def destination(draft, purpose):
-    return draft.phone if purpose == "sms" else draft.email
+def is_sms_first(draft):
+    return (draft.verification or {}).get("flow") == "sms_first"
+
+
+def primary_channel(draft):
+    return "email" if (draft.verification or {}).get("sms_fallback") else "sms"
+
+
+def resume_channel(draft):
+    if is_sms_first(draft) and draft.sms_verified_at and not draft.email_verified_at:
+        return "sms"
+    return "email"
+
+
+def destination(draft, channel):
+    return draft.phone if channel == "sms" else draft.email
 
 
 async def reserve_rate(db, request, action, *, destination_value=None):
@@ -63,25 +79,32 @@ def issue(draft, purpose, *, mobile_check=False):
     locked_until = previous.get("locked_until")
     if locked_until and datetime.fromisoformat(locked_until) > now:
         raise HTTPException(429, "Please wait before requesting another code.", headers={"Retry-After": "60"})
-    if previous.get("sent_at") and datetime.fromisoformat(previous["sent_at"]) + RESEND > now:
-        raise HTTPException(429, "A code was just requested. Wait a minute before resending.",
-                            headers={"Retry-After": "60"})
+    resend_seconds = RESUME_RESEND_SECONDS if purpose == "resume" else CONTACT_RESEND_SECONDS
+    if sent_at := previous.get("sent_at"):
+        retry_at = datetime.fromisoformat(sent_at) + timedelta(seconds=resend_seconds)
+        if retry_at > now:
+            raise HTTPException(
+                429, "A code was just requested. Wait before resending.",
+                headers={"Retry-After": str(ceil((retry_at - now).total_seconds()))},
+            )
 
+    channel = resume_channel(draft) if purpose == "resume" else purpose
     challenge = secrets.token_urlsafe(24)
     code_length = MOBILE_CODE_LENGTH if mobile_check else 6
     code = f"{secrets.randbelow(10 ** code_length):0{code_length}d}"
     attempt = {
         "challenge_hash": digest("challenge", challenge),
-        "code_hash": digest(draft.id, purpose, destination(draft, purpose), challenge, code),
+        "code_hash": digest(draft.id, purpose, destination(draft, channel), challenge, code),
         "sent_at": now.isoformat(),
         "expires_at": (now + (MOBILE_CODE_TTL if mobile_check else TTL)).isoformat(),
         "attempts": previous.get("attempts", 0) if not locked_until else 0,
     }
     if mobile_check:
         attempt["max_attempts"] = MOBILE_CODE_ATTEMPTS
-    draft.verification = {**(draft.verification or {}), purpose: attempt}
     if purpose == "resume":
+        attempt["channel"] = channel
         draft.resume_ticket_hash = attempt["challenge_hash"]
+    draft.verification = {**(draft.verification or {}), purpose: attempt}
     return challenge, code
 
 
@@ -93,8 +116,9 @@ def matches(draft, purpose, challenge, code):
         return None
     if not hmac.compare_digest(attempt["challenge_hash"], digest("challenge", challenge)):
         return None
+    channel = attempt.get("channel", "email") if purpose == "resume" else purpose
     return hmac.compare_digest(attempt["code_hash"],
-                               digest(draft.id, purpose, destination(draft, purpose), challenge, code))
+                               digest(draft.id, purpose, destination(draft, channel), challenge, code))
 
 
 async def failed(db, draft, purpose):
@@ -113,7 +137,9 @@ def consume(draft, purpose):
         draft.resume_ticket_hash = None
 
 
-async def deliver(purpose, value, locale, code, *, pin_required=False, resume_challenge=None):
+async def deliver(
+    purpose, value, locale, code, *, pin_required=False, resume_challenge=None, delivery_channel=None,
+):
     """Send after committing the challenge. Persist only redacted message text."""
     from app.services.messaging import outbox
     from app.services.sms import send_sms_checked
@@ -132,7 +158,7 @@ async def deliver(purpose, value, locale, code, *, pin_required=False, resume_ch
         body += f"\n\n{origin}{'/es' if spanish else ''}/ultraflex#resume={resume_challenge}"
         sensitive += (resume_challenge,)
     async with SessionLocal() as db:
-        if purpose == "sms":
+        if (delivery_channel or purpose) == "sms":
             result = await send_sms_checked(db, to_phone=value, body=body,
                                             ledger_body="UltraFlex verification code [redacted]",
                                             context="ultraflex_verification")
