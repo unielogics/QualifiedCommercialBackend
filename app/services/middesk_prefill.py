@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 from collections import deque
 from datetime import date
@@ -16,6 +17,8 @@ from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
 from app.schemas.quidity_submission import Address, EntityType
+
+log = logging.getLogger(__name__)
 
 URL = "https://api.middesk.com/v1/prefill/businesses"
 MAX_RESPONSE_BYTES = 128 * 1024
@@ -63,7 +66,9 @@ class PrefillResult(BaseModel):
 
 
 def configured_key(settings: Settings) -> str | None:
-    if not (settings.quidity_public_enabled and settings.middesk_prefill_enabled):
+    if not (settings.middesk_prefill_enabled and (
+        settings.ultraflex_staged_enabled or settings.quidity_public_enabled
+    )):
         return None
     return _live_key(settings)
 
@@ -255,6 +260,7 @@ async def lookup(
                     json={"tin": ein},
                 ) as response:
                     if response.status_code != 200:
+                        log.info("Middesk Smart Populate returned HTTP %s", response.status_code)
                         return PrefillResult(status="unavailable")
                     raw = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=8192):
