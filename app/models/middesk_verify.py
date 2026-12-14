@@ -34,3 +34,8 @@ class MiddeskVerifyRun(TimestampMixin, Base):
     provider_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     findings: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    research: Mapped[dict | None] = mapped_column(JSON)
+    ucc_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ucc_requested_by_user_id: Mapped[UUID | None] = mapped_column(
+        Uuid(), ForeignKey("users.id", name="fk_middesk_verify_ucc_requester", ondelete="RESTRICT")
+    )

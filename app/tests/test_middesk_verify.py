@@ -1,5 +1,6 @@
 """Production Verify routing, identity binding, order replay and result boundaries."""
 
+import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
@@ -140,6 +141,9 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
                 return httpx.Response(403)
         elif request.url.path.endswith("/pdf"):
             return httpx.Response(200, content=PDF, headers={"Content-Type": "application/pdf"})
+        elif request.url.path.endswith("/connections"):
+            assert request.url.params["per_page"] == "50"
+            return httpx.Response(200, json={"object": "list", "data": [], "total_count": 0})
         else:
             assert request.url.path == f"/v1/businesses/{business_id}"
         return httpx.Response(
@@ -295,6 +299,7 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
                 assert all(item["status"] == "match" for item in refreshed["findings"])
                 assert "123456789" not in json.dumps(refreshed)
                 assert "Do not expose this" not in json.dumps(refreshed)
+                assert refreshed.pop("provider_business_id") == str(business_id)
                 assert str(business_id) not in json.dumps(refreshed)
                 stale, complete = True, False
                 later = await client.post(run_path + "/refresh")
@@ -305,7 +310,10 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
                 assert attachment.headers["cache-control"] == "private, no-store"
                 assert calls == [
                     ("POST", "/v1/businesses"), ("GET", f"/v1/businesses/{business_id}"),
-                    ("GET", f"/v1/businesses/{business_id}"), ("GET", f"/v1/businesses/{business_id}/pdf"),
+                    ("GET", f"/v1/businesses/{business_id}/connections"),
+                    ("GET", f"/v1/businesses/{business_id}"),
+                    ("GET", f"/v1/businesses/{business_id}/connections"),
+                    ("GET", f"/v1/businesses/{business_id}/pdf"),
                 ]
         async with session() as db:
             assert await db.scalar(select(func.count(MiddeskVerifyRun.id))) == 1
@@ -322,5 +330,179 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
             if legacy_address:
                 expected_desk.update(business_city="Newark", business_state="NJ", business_zip="07102")
             assert intake.intake_state == {**original_state, "desk_facts": expected_desk}
+    finally:
+        await engine.dispose()
+
+@pytest.mark.parametrize("outcome", ["accepted", "already_ordered", "timeout", "rejected", "invalid_order"])
+async def test_ucc_search_reuses_verify_and_keeps_exactly_one_reviewed_order(configured, monkeypatch, tmp_path, outcome):
+    profile_id, _settings = configured
+    operator = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
+    profile = SimpleNamespace(id=profile_id, intake_id=uuid4())
+    business_id, run_id, order_id = uuid4(), uuid4(), uuid4()
+    provider_path = f"/v1/businesses/{business_id}"
+    requests = []
+    provider_order = None
+    expose_filings = False
+    order_seen = asyncio.Event()
+    allow_response = asyncio.Event()
+
+    async def load_profile(db, requested_id, user):
+        assert requested_id == profile_id and user is operator
+        return profile
+
+    async def respond(request):
+        nonlocal provider_order
+        assert request.url.host == "api.middesk.com"
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        requests.append((request.method, request.url.path))
+        if request.method == "POST":
+            assert request.url.path == provider_path + "/orders"
+            assert json.loads(request.content) == {"product": "ucc_liens"}
+            if outcome == "timeout":
+                raise httpx.ReadTimeout("order outcome unknown")
+            if outcome == "rejected":
+                return httpx.Response(403)
+            order_seen.set()
+            await allow_response.wait()
+            provider_order = {
+                "object": "order", "id": str(order_id), "status": "created",
+                "product": "ucc_liens", "business_id": str(business_id),
+            }
+            return httpx.Response(201, json=provider_order)
+        if request.url.path == provider_path + "/connections":
+            return httpx.Response(200, json={
+                "object": "list", "total_count": 1, "has_more": False,
+                "data": [{"name": "Connected Fixture LLC", "confidence": 0.8,
+                          "connecting_people": [{"name": "Fictional Officer"}]}],
+            })
+        assert request.url.path == provider_path
+        registration = {"type": "registration", "metadata": {"state": "NJ", "sensitive": "omit registry raw data"}}
+        linked_lien = {"type": "lien", "metadata": {"state": "NJ"}}
+        data = {
+            "object": "business", "id": str(business_id), "external_id": f"qc-verify-{run_id}",
+            "name": BUSINESS["legal_name"], "status": "in_review",
+            "orders": [{"product": "business_verification_verify", "status": "completed", "business_id": str(business_id)}],
+            "tin": {"tin": "12-3456789"},
+            "review": {"tasks": [
+                {"key": "sos_active", "category": "sos", "status": "success", "label": "Active registration", "sub_label": "Good standing"},
+                {"key": "business_connections", "category": "business_connections", "status": "failure", "label": "Possible connections"},
+                {"key": "tin_error", "category": "tin", "status": "warning", "label": "TIN 12-3456789", "message": "12-3456789"},
+            ]},
+            "names": [{"name": BUSINESS["legal_name"], "submitted": True, "sources": [registration, linked_lien]}],
+            "addresses": [{**BUSINESS["address"], "sources": [linked_lien], "rating": {"risk_rating": "low"},
+                           "location_count": 4, "deliverable": True}],
+            "people": [{"name": "Fictional Officer", "titles": [{"title": "Manager"}], "sources": [registration],
+                        "kyc": {"result": "omit KYC raw data"}}],
+            "formation": {"formation_date": "2012-01-09", "formation_state": "NJ", "entity_type": "LLC"},
+            "registrations": [{"name": BUSINESS["legal_name"], "state": "NJ", "sub_status": "GOOD_STANDING",
+                               "registration_date": "2012-01-09", "file_number": "NJ-REG-1"}],
+            "watchlist": {"hit_count": 0, "people": [{"match": "omit unselected watchlist evidence"}]},
+        }
+        if provider_order:
+            data["orders"].append(provider_order)
+        if not provider_order or expose_filings:
+            data["liens"] = [{"type": "federal", "file_number": "tax-only"}]
+        if expose_filings:
+            data["liens"].append({
+                "type": "ucc", "state": "NJ", "status": "open", "file_number": "UCC-FIXTURE-1",
+                "filing_date": "2024-05-15", "lapse_date": "2029-05-15", "collateral_type": "Blanket",
+                "secured_parties": [{"name": "Fixture Bank"}], "documents": [{"url": "https://example.test/private"}],
+            })
+        return httpx.Response(200, json=data)
+
+    monkeypatch.setattr(routes.profiles, "load_profile", load_profile)
+    monkeypatch.setattr(service, "MiddeskVerifyClient", lambda: provider.MiddeskVerifyClient(transport=httpx.MockTransport(respond)))
+    engine = create_async_engine(f"sqlite+aiosqlite:///{(tmp_path / 'ucc.db').as_posix()}")
+    session = async_sessionmaker(engine, expire_on_commit=False)
+
+    async def db_dependency():
+        async with session() as db:
+            yield db
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[get_current_user] = lambda: operator
+    app.dependency_overrides[get_db] = db_dependency
+    path = f"/application-profiles/{profile_id}/middesk/production"
+    run_path = path + f"/runs/{run_id}"
+    request_path = run_path + "/ucc"
+    confirm = {"confirmed": True}
+    provider_request = ("POST", provider_path + "/orders")
+
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(MiddeskVerifyRun.__table__.create)
+        async with session.begin() as db:
+            db.add(MiddeskVerifyRun(id=run_id, profile_id=profile_id, requested_by_user_id=operator.id,
+                                  request_id=uuid4(), reviewed_digest="0" * 64, status="complete", findings=[],
+                                  provider_business_id=business_id))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            legacy = (await client.get(path)).json()["run"]
+            assert legacy["details"] is None and legacy["ucc"] is None
+            assert legacy["provider_business_id"] == str(business_id)
+            operator.role = Role.DEALER_PARTNER
+            assert (await client.post(request_path, json=confirm)).status_code == 403
+            operator.role = Role.SUPER_ADMIN
+            assert (await client.post(request_path, json={"confirmed": False})).status_code == 422
+            assert requests == []
+
+            refreshed = (await client.post(run_path + "/refresh")).json()
+            assert refreshed["ucc"] == {"status": "not_ordered", "can_request": True, "filing_count": None, "filings": []}
+            details = refreshed["details"]
+            assert details["names"][0]["lien_source_states"] == ["NJ"]
+            assert details["addresses"][0]["lien_source_count"] == 1
+            assert details["addresses"][0]["risk_rating"] == "low" and details["addresses"][0]["location_count"] == 4
+            assert details["people"][0]["titles"] == ["Manager"]
+            assert details["registrations"][0]["sub_status"] == "GOOD_STANDING"
+            assert details["watchlist_hit_count"] == 0 and details["connections_count"] == 1
+            assert details["connections"][0]["people"] == ["Fictional Officer"]
+            assert next(check for check in details["checks"] if check["category"] == "business_connections")["status"] == "review"
+            assert "12-3456789" not in json.dumps(refreshed) and "omit " not in json.dumps(refreshed)
+            assert provider_request not in requests
+
+            ucc_order = {"object": "order", "id": str(order_id), "status": "completed",
+                         "product": "ucc_liens", "business_id": str(business_id)}
+            if outcome == "already_ordered":
+                provider_order = {**ucc_order, "product": "liens"}
+            elif outcome == "invalid_order":
+                provider_order = {**ucc_order, "business_id": str(uuid4())}
+            if outcome == "accepted":
+                first = asyncio.create_task(client.post(request_path, json=confirm))
+                try:
+                    await asyncio.wait_for(order_seen.wait(), 5)
+                    replay = await client.post(request_path, json=confirm)
+                    assert replay.json()["ucc"]["status"] == "submitting"
+                finally:
+                    allow_response.set()
+                response = await first
+            else:
+                response = await client.post(request_path, json=confirm)
+            assert response.status_code == 200, response.text
+            assert response.headers["cache-control"] == "private, no-store"
+            expected = {"accepted": "pending", "already_ordered": "complete", "timeout": "submission_unconfirmed",
+                        "rejected": "failed", "invalid_order": "unavailable"}[outcome]
+            assert response.json()["ucc"]["status"] == expected
+            assert response.json()["ucc"]["can_request"] is False
+            assert (await client.post(request_path, json=confirm)).json()["ucc"]["status"] == expected
+            assert requests.count(provider_request) == (0 if outcome in {"already_ordered", "invalid_order"} else 1)
+
+            if outcome in {"accepted", "already_ordered", "timeout"}:
+                provider_order = {**ucc_order, "product": "liens"} if outcome == "already_ordered" else ucc_order
+                incomplete = (await client.post(run_path + "/refresh")).json()["ucc"]
+                assert incomplete["status"] == "complete" and incomplete["filing_count"] is None
+                expose_filings = True
+                refreshed = (await client.post(run_path + "/refresh")).json()["ucc"]
+                assert refreshed["status"] == "complete" and refreshed["filing_count"] == 1
+                filing = refreshed["filings"][0]
+                assert filing["filing_number"] == "UCC-FIXTURE-1" and filing["secured_parties"] == ["Fixture Bank"]
+                assert filing["document_count"] == 1 and "https://" not in json.dumps(refreshed)
+                expose_filings = False
+                retained = (await client.post(run_path + "/refresh")).json()["ucc"]
+                assert retained == refreshed
+        async with session() as db:
+            run = await db.get(MiddeskVerifyRun, run_id)
+            expected_operator = None if outcome in {"already_ordered", "invalid_order"} else operator.id
+            assert run.ucc_requested_by_user_id == expected_operator
+            assert await db.scalar(select(func.count(MiddeskVerifyRun.id))) == 1
     finally:
         await engine.dispose()
