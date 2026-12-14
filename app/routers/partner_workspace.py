@@ -37,7 +37,7 @@ from app.schemas.partner_workspace import (
     Reconcile,
     Settlement,
 )
-from app.services import partner_submitted_files
+from app.services import partner_cockpit, partner_submitted_files
 from app.services import partner_workspace as service
 from app.services.partner_files import list_files
 
@@ -62,6 +62,15 @@ async def companies(user: CurrentUser, db: AsyncSession = Depends(get_db)):
     rows = (await db.scalars(select(ReferralPartnerCompany).where(ReferralPartnerCompany.kind == KIND_REFERRAL_PARTNER)
         .order_by(ReferralPartnerCompany.name))).all()
     return {"items": [{"id": row.id, "name": row.name} for row in rows]}
+
+
+@router.get("/admin/companies")
+async def cockpit_companies(
+    user: CurrentUser, response: Response, db: AsyncSession = Depends(get_db),
+    portal_type: Literal["accountant", "broker", "partner"] | None = None,
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await partner_cockpit.companies(db, user, portal_type)
 
 
 @router.get("/programs")
@@ -93,14 +102,18 @@ async def files(
     response: Response, user: CurrentUser,
     db: AsyncSession = Depends(get_db), q: str | None = Query(None, max_length=255),
     status: PartnerFileFilter = "all", offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
+    company_id: UUID | None = None,
 ):
     response.headers["Cache-Control"] = "private, no-store"
-    return await list_files(db, user, query=q, status=status, offset=offset, limit=limit)
+    return await list_files(db, user, query=q, status=status, offset=offset, limit=limit, company_id=company_id)
 
 
 @router.get("/files/{intake_id}", response_model=PartnerSubmittedFile)
-async def submitted_file(intake_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db)):
-    return await partner_submitted_files.detail(db, user, intake_id)
+async def submitted_file(
+    intake_id: UUID, user: CurrentUser, response: Response, db: AsyncSession = Depends(get_db), company_id: UUID | None = None,
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return await partner_submitted_files.detail(db, user, intake_id, company_id)
 
 
 @router.get("/files/{intake_id}/documents/{document_id}/preview", response_model=BucketFileUrl)
@@ -111,9 +124,10 @@ async def submitted_file_document_preview(
     response: Response,
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
+    company_id: UUID | None = None,
 ):
     response.headers["Cache-Control"] = "private, no-store"
-    return await partner_submitted_files.preview_document(db, user, intake_id, document_id, request)
+    return await partner_submitted_files.preview_document(db, user, intake_id, document_id, request, company_id)
 
 
 @router.post("/files/{intake_id}/files/upload-init", response_model=PartnerFileUploadInit)
@@ -247,9 +261,12 @@ async def revoke_agreement(identity: UUID, payload: Revoke, user: CurrentUser, d
 
 @router.get("/earnings")
 @router.get("/earnings/statement")
-async def earnings(user: CurrentUser, db: AsyncSession = Depends(get_db), company_id: UUID | None = None,
-        offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
-    return service.public_earnings(await service.earnings(db, user, company_id=company_id, offset=offset, limit=limit))
+async def earnings(user: CurrentUser, response: Response, db: AsyncSession = Depends(get_db), company_id: UUID | None = None,
+        offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), cockpit: bool = False):
+    response.headers["Cache-Control"] = "private, no-store"
+    return service.public_earnings(await service.earnings(
+        db, user, company_id=company_id, offset=offset, limit=limit, exact_company_only=cockpit,
+    ))
 
 
 @router.post("/earnings/{identity}/reconcile")

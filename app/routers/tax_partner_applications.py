@@ -17,6 +17,7 @@ from app.schemas.tax_partner_application import (
     DraftBusinessEinRead,
     DraftBusinessPrefill,
     DraftCreate,
+    DraftFirmHandoff,
     DraftPatch,
     DraftSubmit,
     FileUpload,
@@ -57,44 +58,44 @@ router = APIRouter(
 
 
 @router.get("/application-drafts")
-async def drafts(user: CurrentUser, db: Db, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
-    return await service.list_drafts(db, user, offset=offset, limit=limit)
+async def drafts(user: CurrentUser, db: Db, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100), company_id: UUID | None = None):
+    return await service.list_drafts(db, user, offset=offset, limit=limit, cockpit_company_id=company_id)
 
 
 @router.post("/application-drafts", status_code=201)
-async def create(payload: DraftCreate, user: CurrentUser, db: Db):
-    result = await service.create(db, user, payload)
+async def create(payload: DraftCreate, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.create(db, user, payload, cockpit_company_id=company_id)
     await db.commit()
     return result
 
 
 @router.get("/application-drafts/{draft_id}")
 @router.get("/application-drafts/{draft_id}/status")
-async def read(draft_id: UUID, user: CurrentUser, db: Db):
-    return await service.read(db, user, draft_id)
+async def read(draft_id: UUID, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    return await service.read(db, user, draft_id, cockpit_company_id=company_id)
 
 
 @router.patch("/application-drafts/{draft_id}")
-async def patch(draft_id: UUID, payload: DraftPatch, user: CurrentUser, db: Db):
-    result = await service.patch(db, user, draft_id, payload)
+async def patch(draft_id: UUID, payload: DraftPatch, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.patch(db, user, draft_id, payload, cockpit_company_id=company_id)
     await db.commit()
     return result
 
 
 @router.get("/application-drafts/{draft_id}/business-ein", response_model=DraftBusinessEinRead)
-async def read_business_ein(draft_id: UUID, user: CurrentUser, db: Db, response: Response):
+async def read_business_ein(draft_id: UUID, user: CurrentUser, db: Db, response: Response, company_id: UUID | None = None):
     response.headers.update(_NO_STORE)
-    return await service.read_business_ein(db, user, draft_id)
+    return await service.read_business_ein(db, user, draft_id, cockpit_company_id=company_id)
 
 
 @router.get(_BUSINESS_PREFILL, response_model=PrefillAvailability)
-async def business_prefill_availability(draft_id: UUID, user: CurrentUser, db: Db, response: Response):
+async def business_prefill_availability(draft_id: UUID, user: CurrentUser, db: Db, response: Response, company_id: UUID | None = None):
     response.headers.update(_NO_STORE)
-    return await service.business_prefill_availability(db, user, draft_id)
+    return await service.business_prefill_availability(db, user, draft_id, cockpit_company_id=company_id)
 
 
 @router.post(_BUSINESS_PREFILL, response_model=PrefillResult)
-async def business_prefill(draft_id: UUID, user: CurrentUser, db: Db, request: Request, response: Response):
+async def business_prefill(draft_id: UUID, user: CurrentUser, db: Db, request: Request, response: Response, company_id: UUID | None = None):
     response.headers.update(_NO_STORE)
     if request.headers.get("content-type", "").partition(";")[0].strip().casefold() != "application/json":
         raise HTTPException(415, "Invalid business lookup request", headers=_NO_STORE)
@@ -110,61 +111,70 @@ async def business_prefill(draft_id: UUID, user: CurrentUser, db: Db, request: R
         raise HTTPException(
             422, "Enter a valid business EIN and confirm authorized use for this draft", headers=_NO_STORE
         ) from None
-    return await service.business_prefill(db, user, draft_id, payload)
+    return await service.business_prefill(db, user, draft_id, payload, cockpit_company_id=company_id)
 
 
 @router.post("/application-drafts/{draft_id}/files/upload-init")
-async def upload_init(draft_id: UUID, payload: FileUpload, user: CurrentUser, db: Db):
-    result = await service.upload_init(db, user, draft_id, payload)
+async def upload_init(draft_id: UUID, payload: FileUpload, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.upload_init(db, user, draft_id, payload, cockpit_company_id=company_id)
     await db.commit()
     return result
 
 
 @router.post("/application-drafts/{draft_id}/files/{file_id}/complete")
-async def complete(draft_id: UUID, file_id: UUID, user: CurrentUser, background: BackgroundTasks, db: Db):
-    result = await service.complete(db, user, draft_id, file_id)
+async def complete(draft_id: UUID, file_id: UUID, user: CurrentUser, background: BackgroundTasks, db: Db, company_id: UUID | None = None):
+    result = await service.complete(db, user, draft_id, file_id, cockpit_company_id=company_id)
     await db.commit()
     background.add_task(service.drain_pending, limit=1)
     return result
 
 
 @router.get("/application-drafts/{draft_id}/files/{file_id}/preview")
-async def preview(draft_id: UUID, file_id: UUID, user: CurrentUser, db: Db):
-    return await service.preview_file(db, user, draft_id, file_id)
+async def preview(draft_id: UUID, file_id: UUID, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    return await service.preview_file(db, user, draft_id, file_id, cockpit_company_id=company_id)
 
 
 @router.post("/application-drafts/{draft_id}/files/{file_id}/abandon")
-async def abandon(draft_id: UUID, file_id: UUID, user: CurrentUser, db: Db):
-    result = await service.abandon_upload(db, user, draft_id, file_id)
+async def abandon(draft_id: UUID, file_id: UUID, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.abandon_upload(db, user, draft_id, file_id, cockpit_company_id=company_id)
     await db.commit()
     return result
 
 
 @router.post("/application-drafts/{draft_id}/prefill", status_code=202)
-async def prefill(draft_id: UUID, user: CurrentUser, background: BackgroundTasks, db: Db):
-    result = await service.queue_prefill(db, user, draft_id)
+async def prefill(draft_id: UUID, user: CurrentUser, background: BackgroundTasks, db: Db, company_id: UUID | None = None):
+    result = await service.queue_prefill(db, user, draft_id, cockpit_company_id=company_id)
     await db.commit()
     background.add_task(service.drain_pending, limit=1)
     return result
 
 
 @router.post("/application-drafts/{draft_id}/review")
-async def review(draft_id: UUID, payload: SourceReview, user: CurrentUser, db: Db):
-    result = await service.review_sources(db, user, draft_id, payload)
+async def review(draft_id: UUID, payload: SourceReview, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.review_sources(db, user, draft_id, payload, cockpit_company_id=company_id)
+    await db.commit()
+    return result
+
+
+@router.post("/application-drafts/{draft_id}/handoff")
+async def handoff(draft_id: UUID, payload: DraftFirmHandoff, user: CurrentUser, db: Db, company_id: UUID):
+    result = await service.handoff(db, user, draft_id, payload, cockpit_company_id=company_id)
     await db.commit()
     return result
 
 
 @router.post("/application-drafts/{draft_id}/submit")
-async def submit(draft_id: UUID, payload: DraftSubmit, user: CurrentUser, request: Request, db: Db):
+async def submit(draft_id: UUID, payload: DraftSubmit, user: CurrentUser, request: Request, db: Db, company_id: UUID | None = None):
+    if company_id is not None:
+        raise HTTPException(403, "Only an authorized firm member can submit an application")
     result = await service.submit(db, user, draft_id, payload, request)
     await db.commit()
     return result
 
 
 @router.post("/application-drafts/{draft_id}/cancel")
-async def cancel(draft_id: UUID, user: CurrentUser, db: Db):
-    result = await service.cancel(db, user, draft_id)
+async def cancel(draft_id: UUID, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.cancel(db, user, draft_id, cockpit_company_id=company_id)
     await db.commit()
     return result
 
@@ -189,7 +199,7 @@ async def review_consent(consent_id: UUID, payload: ConsentReview, user: Current
 
 
 @router.post("/client-consents/{consent_id}/revoke")
-async def revoke_consent(consent_id: UUID, payload: AuthorityRevoke, user: CurrentUser, db: Db):
-    result = await service.revoke_consent(db, user, consent_id, payload.reason)
+async def revoke_consent(consent_id: UUID, payload: AuthorityRevoke, user: CurrentUser, db: Db, company_id: UUID | None = None):
+    result = await service.revoke_consent(db, user, consent_id, payload.reason, cockpit_company_id=company_id)
     await db.commit()
     return result

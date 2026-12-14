@@ -26,6 +26,7 @@ from app.services import (
     file_events,
     funding_requests,
     partner_client_authority,
+    partner_cockpit,
     partner_file_comments,
     partner_files,
     partner_workspace,
@@ -40,9 +41,9 @@ SUPPLEMENT_EXTENSIONS = tax_application_storage.EXTENSIONS - {".zip"}
 PREVIEW_TTL_SECONDS = 60
 
 
-async def file_row(db, user, intake_id):
+async def file_row(db, user, intake_id, company_id=None):
     row = (await db.execute(
-        partner_files.submitted_files(user)
+        partner_files.submitted_files(user, company_id)
         .where(Intake.id == intake_id)
         .add_columns(ReferralPartnerCompany.id.label("company_id"), ReferralPartnerCompany.name.label("company_name"))
     )).mappings().one_or_none()
@@ -143,9 +144,12 @@ async def _exact_profile(db, row, intake):
     return None
 
 
-async def detail(db, user, intake_id):
-    await partner_workspace.require_workspace(db, user)
-    row = await file_row(db, user, intake_id)
+async def detail(db, user, intake_id, company_id=None):
+    if company_id is None:
+        await partner_workspace.require_workspace(db, user)
+    else:
+        await partner_cockpit.require_company(db, user, company_id)
+    row = await file_row(db, user, intake_id, company_id)
     intake = await db.get(Intake, intake_id)
     profile = await _exact_profile(db, row, intake)
     draft = await _receipt_draft(db, intake, row["company_id"])
@@ -158,7 +162,9 @@ async def detail(db, user, intake_id):
     )
     scopes = set()
     if profile is not None and await application_profiles._profile_is_visible(db, profile, user):
-        if user.role in partner_workspace.DESK:
+        if company_id is not None:
+            scopes = await partner_client_authority.active_company_scopes(db, profile, company_id)
+        elif user.role in partner_workspace.DESK:
             scopes.add(VIEW_SCOPE)
         else:
             scopes = set((await partner_client_authority.state(db, profile, user))["active_scopes"])
@@ -176,15 +182,18 @@ async def detail(db, user, intake_id):
         documents=documents,
         qc_comments=[note for note in notes if note.author_kind == "qc"],
         notes=notes,
-        can_upload_documents=UPLOAD_SCOPE in scopes,
+        can_upload_documents=company_id is None and UPLOAD_SCOPE in scopes,
     )
 
 
-async def preview_document(db, user, intake_id, file_id, request):
+async def preview_document(db, user, intake_id, file_id, request, company_id=None):
     from app.routers.buckets import _download_url, _log
 
-    await partner_workspace.require_workspace(db, user)
-    row = await file_row(db, user, intake_id)
+    if company_id is None:
+        await partner_workspace.require_workspace(db, user)
+    else:
+        await partner_cockpit.require_company(db, user, company_id)
+    row = await file_row(db, user, intake_id, company_id)
     intake = await db.get(Intake, intake_id)
     profile = await _exact_profile(db, row, intake)
     if profile is None:
@@ -193,6 +202,8 @@ async def preview_document(db, user, intake_id, file_id, request):
         await partner_client_authority.require_scope(db, profile, user, VIEW_SCOPE)
     elif not await application_profiles._profile_is_visible(db, profile, user):
         raise HTTPException(404, "Submitted document not found")
+    if company_id is not None and VIEW_SCOPE not in await partner_client_authority.active_company_scopes(db, profile, company_id):
+        raise HTTPException(403, "Current client authorization is required to preview the firm's documents")
     await arf_channel.require_profile_hosted_permission(db, profile, capability="document_sharing")
     company_id = row["company_id"]
     draft = await _receipt_draft(db, intake, company_id)

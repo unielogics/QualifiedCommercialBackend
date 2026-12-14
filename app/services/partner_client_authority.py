@@ -133,6 +133,17 @@ async def _evidence_current(db, profile, row):
                 and file.status == "uploaded" and file.content_hash == row.evidence_content_hash)
 
 
+async def active_company_scopes(db, profile, company_id):
+    """Collect current grants for this exact firm without acting as a member."""
+    digest = await identity_digest(db, profile)
+    active = set()
+    for row in await _rows(db, profile):
+        if row.partner_company_id == company_id and status_of(row, digest=digest) == "active":
+            if await _evidence_current(db, profile, row):
+                active.update(row.scopes)
+    return active
+
+
 async def require_scope(db, profile, actor, scope):
     if not await applies(db, profile, actor):
         # Unbound legacy originators retain their assigned real-estate book.

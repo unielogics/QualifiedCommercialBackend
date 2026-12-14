@@ -128,6 +128,11 @@ class DraftPatch(Input):
     business_ein_confirmed: ExplicitConfirmation | None = None
 
 
+class DraftFirmHandoff(Input):
+    expected_revision: int = Field(ge=1)
+    firm_handoff_authorized: ExplicitConfirmation
+
+
 class DraftBusinessPrefill(Input):
     ein: str
     expected_revision: int = Field(ge=1)

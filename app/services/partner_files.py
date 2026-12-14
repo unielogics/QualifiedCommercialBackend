@@ -33,7 +33,7 @@ from app.models.tax_partner_application import (
     TaxPartnerStagedFile,
 )
 from app.schemas.partner_files import PartnerFileFilter, PartnerFileItem, PartnerFilePage
-from app.services import partner_workspace, tax_partner_applications
+from app.services import partner_cockpit, partner_workspace, tax_partner_applications
 from app.services.intake_lifecycle import (
     TERMINAL_OUTCOME_STATUSES,
     TERMINAL_UNDERWRITING_STATUSES,
@@ -43,7 +43,7 @@ from app.services.intake_lifecycle import (
 DECIDED = ("approved", "funded", "declined", "closed")
 
 
-def submitted_files(user):
+def submitted_files(user, company_id=None):
     firm_link = aliased(PartnerFileLink)
     # Match the canonical intake owner first, then the recorded dealer handoff.
     # Selecting at most one profile keeps the file ID unique even with legacy handoffs.
@@ -118,7 +118,7 @@ def submitted_files(user):
         (sent_to_lender, "with_lender"),
         else_="in_review",
     )
-    return (
+    statement = (
         select(
             Intake.id, literal("file").label("kind"),
             func.coalesce(func.nullif(Intake.business_name, ""), Intake.full_name).label("business_name"),
@@ -148,9 +148,12 @@ def submitted_files(user):
             Intake.delete_requested_at.is_(None),
         )
     )
+    if company_id is not None:
+        statement = statement.where(ReferralPartnerCompany.id == company_id)
+    return statement
 
 
-def active_drafts(user):
+def active_drafts(user, company_id=None):
     return select(
         Draft.id, literal("draft").label("kind"),
         func.coalesce(
@@ -163,7 +166,7 @@ def active_drafts(user):
         cast(null(), Integer).label("required_count"), cast(null(), Integer).label("received_count"),
         cast(null(), Numeric(14, 2)).label("approved_amount"),
     ).where(
-        tax_partner_applications.scope(user), Draft.status == "draft",
+        tax_partner_applications.scope(user, cockpit_company_id=company_id), Draft.status == "draft",
         Draft.submit_key.is_(None), Draft.expires_at > partner_workspace.now(),
     )
 
@@ -203,9 +206,16 @@ async def draft_progress(db, draft_ids):
     }
 
 
-async def list_files(db, user, *, query: str | None, status: PartnerFileFilter, offset: int, limit: int):
-    await partner_workspace.require_workspace(db, user)
-    directory = union_all(submitted_files(user), active_drafts(user)).subquery()
+async def list_files(db, user, *, query: str | None, status: PartnerFileFilter, offset: int, limit: int, company_id=None):
+    if company_id is None:
+        await partner_workspace.require_workspace(db, user)
+        include_drafts = True
+    else:
+        await partner_cockpit.require_company(db, user, company_id)
+        portal_type = await partner_workspace.portal_type(db, company_id)
+        include_drafts = await partner_cockpit.firm_ready(db, company_id, portal_type)
+    submissions = submitted_files(user, company_id)
+    directory = (union_all(submissions, active_drafts(user, company_id)) if include_drafts else submissions).subquery()
     matches = select(directory)
     if search := (query or "").strip():
         business_match = directory.c.business_name.icontains(search, autoescape=True)

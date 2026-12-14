@@ -27,7 +27,7 @@ from app.models.tax_partner_application import (
     TaxPartnerStagedFile as File,
 )
 from app.schemas.tax_partner_application import CONSENT_TEXT, CONSENT_VERSION, ApplicationFields
-from app.services import middesk_prefill, middesk_prefill_cache
+from app.services import middesk_prefill, middesk_prefill_cache, partner_cockpit
 from app.services import partner_workspace as partners
 from app.services import tax_application_storage as storage
 from app.services.tax_application_prefill import document_category
@@ -62,21 +62,37 @@ def event(db, draft, actor, action, **details):
     db.add(Event(draft_id=draft.id, actor_user_id=getattr(actor, "id", None), action=action, details=details, created_at=now()))
 
 
-def scope(user):
+def scope(user, *, cockpit_company_id=None, include_handed_off=False):
+    if cockpit_company_id is not None:
+        return and_(
+            user.role == Role.SUPER_ADMIN,
+            Draft.staff_cockpit.is_(True),
+            Draft.company_id == cockpit_company_id,
+            Draft.created_by_user_id == user.id,
+            True if include_handed_off else Draft.handed_off_to_firm_at.is_(None),
+        )
+    visible = or_(Draft.staff_cockpit.is_(False), Draft.handed_off_to_firm_at.is_not(None))
     if user.role in DESK:
-        return True
-    return and_(Draft.company_id == user.referral_partner_company_id,
+        return Draft.staff_cockpit.is_(False)
+    return and_(visible, Draft.company_id == user.referral_partner_company_id,
         True if user.referral_partner_company_admin else Draft.created_by_user_id == user.id)
 
 
-async def load(db, user, draft_id, *, lock=False, active=False):
-    await partners.require_workspace(db, user)
-    stmt = select(Draft).where(Draft.id == draft_id, scope(user)).execution_options(populate_existing=True)
+async def load(db, user, draft_id, *, lock=False, active=False, cockpit_company_id=None, cockpit_cleanup=False):
+    if cockpit_company_id is None:
+        await partners.require_workspace(db, user)
+    else:
+        await partner_cockpit.require_company(db, user, cockpit_company_id, ready=not cockpit_cleanup)
+    stmt = select(Draft).where(Draft.id == draft_id, scope(
+        user, cockpit_company_id=cockpit_company_id, include_handed_off=cockpit_cleanup,
+    )).execution_options(populate_existing=True)
     row = await db.scalar(stmt.with_for_update() if lock else stmt)
     if row is None:
         raise HTTPException(404, "Application draft not found")
     if active and (row.status != "draft" or utc(row.expires_at) <= now()):
         raise HTTPException(409, "This application draft is no longer active")
+    if cockpit_company_id is not None and not cockpit_cleanup:
+        await consent(db, row)
     return row
 
 
@@ -124,8 +140,8 @@ def public_consent(record):
         "created_at": record.created_at, "revoked_at": record.revoked_at, "disclosure": CONSENT_TEXT} if record else None
 
 
-async def read(db, user, draft_id):
-    row = await load(db, user, draft_id)
+async def read(db, user, draft_id, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, cockpit_company_id=cockpit_company_id)
     redacted = False
     if row.submission and user.role not in DESK:
         from app.services import application_profiles
@@ -144,6 +160,7 @@ async def read_row(db, row, *, redacted=False):
     fields = row.fields if row.status == "draft" and not expired else {
         key: value for key, value in row.fields.items() if key != "business_ein"
     }
+    preview_scope = f"?company_id={row.company_id}" if row.staff_cockpit and row.handed_off_to_firm_at is None else ""
     return {"id": row.id, "company_id": row.company_id, "created_by_user_id": row.created_by_user_id,
         "revision": row.revision, "source_revision": row.source_revision, "status": "expired" if expired else row.status,
         "client": row.client, "fields": {} if redacted else fields, "field_sources": {} if redacted else row.field_sources,
@@ -159,15 +176,18 @@ async def read_row(db, row, *, redacted=False):
             "extraction": file.analysis if file.analysis_status == "archive" else None,
             "received_at": file.received_at, "excluded": bool(file.excluded_at),
             "upload_idempotency_key": file.idempotency_key,
-            "preview_path": f"/partner-workspace/application-drafts/{row.id}/files/{file.id}/preview" if file.upload_status == "received" and not file.purged_at else None}
+            "preview_path": f"/partner-workspace/application-drafts/{row.id}/files/{file.id}/preview{preview_scope}" if file.upload_status == "received" and not file.purged_at else None}
             for file in sources if not redacted], "authority": public_consent(authority), "review": None if redacted else row.review,
-        "expires_at": row.expires_at, "created_at": row.created_at, "updated_at": row.updated_at,
-        "submission": row.submission}
+        "expires_at": utc(row.expires_at), "created_at": utc(row.created_at), "updated_at": utc(row.updated_at),
+        "submission": row.submission, "handed_off_to_firm_at": utc(row.handed_off_to_firm_at) if row.handed_off_to_firm_at else None}
 
 
-async def list_drafts(db, user, *, offset=0, limit=50):
-    await partners.require_workspace(db, user)
-    stmt = select(Draft).where(scope(user)).order_by(Draft.updated_at.desc(), Draft.id)
+async def list_drafts(db, user, *, offset=0, limit=50, cockpit_company_id=None):
+    if cockpit_company_id is None:
+        await partners.require_workspace(db, user)
+    else:
+        await partner_cockpit.require_company(db, user, cockpit_company_id, ready=True)
+    stmt = select(Draft).where(scope(user, cockpit_company_id=cockpit_company_id)).order_by(Draft.updated_at.desc(), Draft.id)
     total = await db.scalar(select(func.count()).select_from(stmt.order_by(None).subquery()))
     rows = (await db.scalars(stmt.offset(offset).limit(limit))).all()
     return {"items": [{"id": row.id, "client": row.client, "status": "expired" if row.status == "draft" and utc(row.expires_at) <= now() else row.status,
@@ -175,8 +195,14 @@ async def list_drafts(db, user, *, offset=0, limit=50):
         "total": total, "offset": offset, "limit": limit}
 
 
-async def create(db, user, payload):
-    company_id = await partners.firm_id(db, user, payload.company_id)
+async def create(db, user, payload, *, cockpit_company_id=None):
+    if cockpit_company_id is None:
+        company_id = await partners.firm_id(db, user, payload.company_id)
+    else:
+        company = await partner_cockpit.require_company(db, user, cockpit_company_id, ready=True)
+        if payload.company_id not in {None, company.id} or payload.prospect_id is not None:
+            raise HTTPException(422, "Choose the same referral firm to prepare this draft")
+        company_id = company.id
     if payload.fields.business_ein:
         raise HTTPException(422, "Record the independently sourced business EIN after creating the authorized draft")
     from app.models.referral_partner_company import ReferralPartnerCompany
@@ -184,13 +210,18 @@ async def create(db, user, payload):
     fingerprint = digest(payload.model_dump(mode="json"))
     prior = await db.scalar(select(Draft).where(Draft.company_id == company_id, Draft.idempotency_key == payload.idempotency_key))
     if prior:
-        if prior.request_fingerprint != fingerprint or not (user.role in DESK or user.referral_partner_company_admin or prior.created_by_user_id == user.id):
+        cockpit = cockpit_company_id is not None
+        authorized_retry = prior.created_by_user_id == user.id or (
+            not cockpit and (user.role in DESK or user.referral_partner_company_admin)
+        )
+        if prior.staff_cockpit != cockpit or prior.request_fingerprint != fingerprint or not authorized_retry:
             raise HTTPException(409, "Application retry belongs to another request")
         return await read_row(db, prior)
     client = payload.client.model_dump(mode="json")
     client["email"] = client["email"].casefold()
     body = {**payload.fields.model_dump(mode="json", exclude_none=True), **{key: value for key, value in client.items() if value is not None}}
     row = Draft(company_id=company_id, created_by_user_id=user.id, client=client, fields=body, field_sources={},
+        staff_cockpit=cockpit_company_id is not None,
         revision=1, source_revision=0, status="draft", prefill_status="idle", suggestions={}, warnings=[],
         idempotency_key=payload.idempotency_key, request_fingerprint=fingerprint, created_at=now(), updated_at=now(), expires_at=now() + timedelta(days=7))
     if payload.prospect_id:
@@ -200,15 +231,16 @@ async def create(db, user, payload):
         body["_prospect_id"] = str(prospect.id)
     db.add(row)
     await db.flush()
-    db.add(Consent(draft_id=row.id, company_id=company_id, version=1, source="partner_recorded", snapshot=payload.authority.model_dump(mode="json"),
+    authority_source = "qc_staff_recorded" if cockpit_company_id is not None else "partner_recorded"
+    db.add(Consent(draft_id=row.id, company_id=company_id, version=1, source=authority_source, snapshot=payload.authority.model_dump(mode="json"),
         identity_digest=identity(client), recorded_by_user_id=user.id, recorded_by_role=str(user.role), created_at=now()))
-    event(db, row, user, "draft.created", authorization_source="partner_recorded", consent_version=CONSENT_VERSION)
+    event(db, row, user, "draft.created", authorization_source=authority_source, consent_version=CONSENT_VERSION)
     await db.flush()
     return await read_row(db, row)
 
 
-async def patch(db, user, draft_id, payload):
-    row = await load(db, user, draft_id, lock=True, active=True)
+async def patch(db, user, draft_id, payload, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id)
     await consent(db, row)
     check_revision(row, payload.expected_revision)
     changes = dict(payload.fields)
@@ -247,27 +279,27 @@ async def patch(db, user, draft_id, payload):
     return await read_row(db, row)
 
 
-async def _authorized_partner_draft(db, user, draft_id):
-    if user.role in DESK:
+async def _authorized_partner_draft(db, user, draft_id, *, cockpit_company_id=None):
+    if user.role in DESK and cockpit_company_id is None:
         raise HTTPException(403, "An authorized firm member is required")
-    row = await load(db, user, draft_id, active=True)
+    row = await load(db, user, draft_id, active=True, cockpit_company_id=cockpit_company_id)
     return row, await consent(db, row)
 
 
-async def read_business_ein(db, user, draft_id):
-    row, _ = await _authorized_partner_draft(db, user, draft_id)
+async def read_business_ein(db, user, draft_id, *, cockpit_company_id=None):
+    row, _ = await _authorized_partner_draft(db, user, draft_id, cockpit_company_id=cockpit_company_id)
     return {"ein": row.fields.get("business_ein")}
 
 
-async def business_prefill_availability(db, user, draft_id):
-    await _authorized_partner_draft(db, user, draft_id)
+async def business_prefill_availability(db, user, draft_id, *, cockpit_company_id=None):
+    await _authorized_partner_draft(db, user, draft_id, cockpit_company_id=cockpit_company_id)
     return middesk_prefill.PrefillAvailability(
         enabled=middesk_prefill.partner_configured_key(get_settings()) is not None
     )
 
 
-async def business_prefill(db, user, draft_id, payload):
-    row, authority = await _authorized_partner_draft(db, user, draft_id)
+async def business_prefill(db, user, draft_id, payload, *, cockpit_company_id=None):
+    row, authority = await _authorized_partner_draft(db, user, draft_id, cockpit_company_id=cockpit_company_id)
     check_revision(row, payload.expected_revision)
     settings = get_settings()
     key = middesk_prefill.partner_configured_key(settings)
@@ -284,7 +316,7 @@ async def business_prefill(db, user, draft_id, payload):
     actor = await db.get(User, user_id, populate_existing=True)
     if actor is None:
         raise HTTPException(403, "Active firm membership is required")
-    row, authority = await _authorized_partner_draft(db, actor, draft_id)
+    row, authority = await _authorized_partner_draft(db, actor, draft_id, cockpit_company_id=cockpit_company_id)
     check_revision(row, payload.expected_revision)
     if authority.id != authority_id:
         raise HTTPException(409, "Client authorization changed. Review the draft before searching again")
@@ -298,8 +330,8 @@ async def business_prefill(db, user, draft_id, payload):
     return result
 
 
-async def upload_init(db, user, draft_id, payload):
-    row = await load(db, user, draft_id, lock=True, active=True)
+async def upload_init(db, user, draft_id, payload, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id)
     await consent(db, row)
     from app.routers.buckets import _sanitize_upload_content_type
     normalized_type = _sanitize_upload_content_type(payload.content_type)
@@ -326,8 +358,8 @@ async def upload_init(db, user, draft_id, payload):
     return {"file_id": file.id, "upload_url": url, "required_headers": headers, "already_received": False}
 
 
-async def complete(db, user, draft_id, file_id):
-    row = await load(db, user, draft_id, lock=True, active=True)
+async def complete(db, user, draft_id, file_id, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id)
     await consent(db, row)
     file = await db.get(File, file_id, populate_existing=True)
     if not file or file.draft_id != row.id or file.purged_at:
@@ -374,8 +406,10 @@ async def complete(db, user, draft_id, file_id):
     return await read_row(db, row)
 
 
-async def abandon_upload(db, user, draft_id, file_id):
-    row = await load(db, user, draft_id, lock=True, active=True)
+async def abandon_upload(db, user, draft_id, file_id, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id, cockpit_cleanup=True)
+    if cockpit_company_id is not None and row.handed_off_to_firm_at is not None:
+        raise HTTPException(409, "The firm is now responsible for this application")
     file = await db.get(File, file_id, populate_existing=True)
     if not file or file.draft_id != row.id:
         raise HTTPException(404, "Staged upload not found")
@@ -388,8 +422,8 @@ async def abandon_upload(db, user, draft_id, file_id):
     return await read_row(db, row)
 
 
-async def preview_file(db, user, draft_id, file_id):
-    row = await load(db, user, draft_id)
+async def preview_file(db, user, draft_id, file_id, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, cockpit_company_id=cockpit_company_id)
     if row.status in {"cancelled", "expired"} or row.status == "draft" and utc(row.expires_at) <= now():
         raise HTTPException(404, "Staged source unavailable")
     await consent(db, row)
@@ -403,8 +437,8 @@ async def preview_file(db, user, draft_id, file_id):
         "content_type": file.content_type, "created_at": file.received_at, "content_hash": file.content_hash}}
 
 
-async def queue_prefill(db, user, draft_id):
-    row = await load(db, user, draft_id, lock=True, active=True)
+async def queue_prefill(db, user, draft_id, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id)
     await consent(db, row)
     if row.prefill_status != "running" or not row.job_expires_at or utc(row.job_expires_at) <= now():
         row.prefill_status, row.job_attempts = "queued", 0
@@ -413,8 +447,8 @@ async def queue_prefill(db, user, draft_id):
     return await read_row(db, row)
 
 
-async def review_sources(db, user, draft_id, payload):
-    row = await load(db, user, draft_id, lock=True, active=True)
+async def review_sources(db, user, draft_id, payload, *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id)
     authority = await consent(db, row)
     check_revision(row, payload.expected_revision)
     sources = await files(db, row)
@@ -532,8 +566,14 @@ async def submit(db, user, draft_id, payload, request):
     submitted_at = now()
     from app.services.partner_submitted_files import submission_snapshot
 
+    preparer = {
+        "prepared_by_user_id": str(row.created_by_user_id if row.staff_cockpit else user.id),
+        "prepared_by_role": str(authority.recorded_by_role if row.staff_cockpit else user.role),
+    }
+    if row.staff_cockpit:
+        preparer.update(submitted_by_user_id=str(user.id), submitted_by_role=str(user.role))
     intake.intake_state = {**(intake.intake_state or {}), "partner_application_submission": {
-        "draft_id": str(row.id), "prepared_by_user_id": str(user.id), "prepared_by_role": str(user.role),
+        "draft_id": str(row.id), **preparer,
         "submitted_at": submitted_at.isoformat(), "client_signed": False, "consent_id": str(authority.id),
         "consent_version": authority.version, "source_revision": row.source_revision,
         "submitted_business_name": intake.business_name,
@@ -542,7 +582,7 @@ async def submit(db, user, draft_id, payload, request):
     authority.profile_identity_digest = await profile_identity(db, profile)
     row.status, row.submit_key, row.submit_fingerprint = "submitted", payload.idempotency_key, fingerprint
     row.submission = {"intake_id": str(intake.id), "profile_id": str(profile.id), "submitted_at": submitted_at.isoformat(),
-        "prepared_by_user_id": str(user.id), "prepared_by_role": str(user.role), "client_signed": False,
+        **preparer, "client_signed": False,
         "document_count": len(material), "analysis_pending": any(file.analysis_status != "completed" for file in material)}
     row.job_token = None
     touch(row)
@@ -551,8 +591,10 @@ async def submit(db, user, draft_id, payload, request):
     return {**await read_row(db, row), "deduplicated": False}
 
 
-async def cancel(db, user, draft_id, reason="Cancelled by preparer"):
-    row = await load(db, user, draft_id, lock=True)
+async def cancel(db, user, draft_id, reason="Cancelled by preparer", *, cockpit_company_id=None):
+    row = await load(db, user, draft_id, lock=True, cockpit_company_id=cockpit_company_id, cockpit_cleanup=True)
+    if cockpit_company_id is not None and row.handed_off_to_firm_at is not None:
+        raise HTTPException(409, "The firm is now responsible for this application")
     if row.submission:
         raise HTTPException(409, "A submitted application must be managed in its actual file")
     row.status, row.job_token = "cancelled", None
@@ -561,6 +603,25 @@ async def cancel(db, user, draft_id, reason="Cancelled by preparer"):
         authority.revoked_at, authority.revocation_reason = now(), reason
     touch(row)
     event(db, row, user, "draft.cancelled", reason=reason)
+    await db.flush()
+    return await read_row(db, row)
+
+
+async def handoff(db, user, draft_id, payload, *, cockpit_company_id):
+    await partner_cockpit.require_company(db, user, cockpit_company_id, ready=True)
+    row = await load(db, user, draft_id, lock=True, active=True, cockpit_company_id=cockpit_company_id, cockpit_cleanup=True)
+    authority = await consent(db, row)
+    if row.handed_off_to_firm_at is not None:
+        return await read_row(db, row)
+    check_revision(row, payload.expected_revision)
+    if any(file.upload_status == "uploading" for file in await files(db, row)):
+        raise HTTPException(409, "Wait for uploads to finish before handing off this draft")
+    row.handed_off_to_firm_at = now()
+    touch(row)
+    event(
+        db, row, user, "draft.handed_off", company_id=str(row.company_id), consent_id=str(authority.id),
+        consent_version=authority.version, firm_handoff_authorized=payload.firm_handoff_authorized,
+    )
     await db.flush()
     return await read_row(db, row)
 
@@ -618,9 +679,7 @@ async def process_one(draft_id):
             authority = await consent(db, row)
             from app.models.user import User
             actor = await db.get(User, row.created_by_user_id, populate_existing=True)
-            if actor is None or actor.role not in DESK and actor.referral_partner_company_id != row.company_id:
-                raise HTTPException(403, "Draft firm membership changed")
-            await partners.require_workspace(db, actor)
+            await _require_worker_preparer(db, row, actor)
         except HTTPException:
             row.prefill_status = "needs_review"
             await db.commit()
@@ -650,9 +709,7 @@ async def process_one(draft_id):
             current_actor = await db.get(User, fresh.created_by_user_id, populate_existing=True)
             if fresh.status != "draft" or utc(fresh.expires_at) <= now() or fresh.job_token != token or fresh.source_revision != generation or current_authority.id != consent_id:
                 raise HTTPException(403, "The draft authorization or sources changed before AI processing")
-            if current_actor is None or current_actor.role not in DESK and current_actor.referral_partner_company_id != fresh.company_id:
-                raise HTTPException(403, "The preparer's firm membership changed")
-            await partners.require_workspace(db, current_actor)
+            await _require_worker_preparer(db, fresh, current_actor)
         try:
             result = await extract(db, selected, tax_authorized=authority.snapshot["tax_information_included"], authorize_external=authorize_external)
             failure = False
@@ -663,6 +720,12 @@ async def process_one(draft_id):
         if row.status != "draft" or row.job_token != token or row.source_revision != generation or not authority or authority.id != consent_id or authority.revoked_at or not valid_snapshot(authority.snapshot):
             await db.rollback()
             return False
+        if row.staff_cockpit:
+            try:
+                await _require_worker_preparer(db, row, await db.get(User, row.created_by_user_id, populate_existing=True))
+            except HTTPException:
+                await db.rollback()
+                return False
         selected.analysis, selected.analysis_status = result, "error" if failure else "completed"
         await db.flush()
         sources = await files(db, row)
@@ -677,6 +740,20 @@ async def process_one(draft_id):
         event(db, row, None, "prefill.finished", file_id=str(file_id), status=selected.analysis_status, source_revision=generation)
         await db.commit()
         return True
+
+
+async def _require_worker_preparer(db, draft, actor):
+    if draft.staff_cockpit and draft.handed_off_to_firm_at is not None:
+        portal_type = await partners.portal_type(db, draft.company_id)
+        if not await partner_cockpit.firm_ready(db, draft.company_id, portal_type):
+            raise HTTPException(403, "The receiving firm is no longer in good standing")
+        return
+    if actor is None or actor.role not in DESK and actor.referral_partner_company_id != draft.company_id:
+        raise HTTPException(403, "The preparer's firm membership changed")
+    if draft.staff_cockpit:
+        await partner_cockpit.require_company(db, actor, draft.company_id, ready=True)
+    else:
+        await partners.require_workspace(db, actor)
 
 
 async def drain_pending(*, limit=3):
@@ -812,21 +889,23 @@ async def profile_consents(db, user, profile_id):
     return {"items": result, "profile_id": profile.id, "qc_origin_referral": qc_origin}
 
 
-async def _load_consent(db, user, consent_id, *, lock=False):
+async def _load_consent(db, user, consent_id, *, lock=False, cockpit_company_id=None):
     record = await db.get(Consent, consent_id, populate_existing=True)
     if not record:
         raise HTTPException(404, "Client consent evidence not found")
     if record.profile_id:
+        if cockpit_company_id is not None:
+            raise HTTPException(404, "Client consent evidence not found")
         await _consent_profile(db, user, record.profile_id, lock=lock)
     elif record.draft_id:
-        await load(db, user, record.draft_id, lock=lock)
+        await load(db, user, record.draft_id, lock=lock, cockpit_company_id=cockpit_company_id, cockpit_cleanup=True)
     else:
         raise HTTPException(404, "Client consent evidence not found")
     return await db.get(Consent, consent_id, with_for_update=lock, populate_existing=True)
 
 
-async def revoke_consent(db, user, consent_id, reason):
-    record = await _load_consent(db, user, consent_id, lock=True)
+async def revoke_consent(db, user, consent_id, reason, *, cockpit_company_id=None):
+    record = await _load_consent(db, user, consent_id, lock=True, cockpit_company_id=cockpit_company_id)
     if record.revoked_at is None:
         record.revoked_at, record.revocation_reason = now(), reason
         db.add(Event(draft_id=record.draft_id, actor_user_id=user.id, action="consent.revoked",
