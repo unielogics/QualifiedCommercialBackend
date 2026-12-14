@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.enums import Role
+from app.models.professional_partner_application import ACCOUNTING_FIRM_TYPES
 from app.models.user import User
 from app.routers import foreclosure_rescue as routes
 
@@ -20,7 +21,7 @@ def application(**changes):
     })
 
 
-@pytest.mark.parametrize("firm_type", sorted(routes.ACCOUNTING_FIRM_TYPES))
+@pytest.mark.parametrize("firm_type", sorted(ACCOUNTING_FIRM_TYPES))
 def test_accounting_practices_can_apply_without_selecting_an_unrelated_profession(firm_type):
     assert application(firm_type=firm_type).firm_type == firm_type
 
@@ -70,7 +71,7 @@ async def test_approved_accounting_firm_uses_referral_access_and_retains_rescue_
     assert member.role == expected_role
     assert member.referral_partner_company_id == company.id
     assert member.referral_partner_company_admin is True
-    assert row.owner_agreement_required is (firm_type in routes.ACCOUNTING_FIRM_TYPES)
+    assert row.owner_agreement_required is (firm_type in ACCOUNTING_FIRM_TYPES)
     assert invite.await_args.kwargs["role"] == expected_role
     db.commit.assert_awaited_once()
 

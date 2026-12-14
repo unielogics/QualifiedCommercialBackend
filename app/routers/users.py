@@ -10,8 +10,9 @@ from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -26,6 +27,7 @@ from app.models.referral_partner_company import (
 )
 from app.models.user import User
 from app.services import clerk as clerk_service
+from app.services import partner_team, professional_partner_onboarding
 from app.services import user_acknowledgment as ack
 from app.services.accounting_firm_agreements import signed_company_scope
 
@@ -135,6 +137,7 @@ class UserRead(BaseModel):
     name: str
     role: Role
     referral_partner_company_id: UUID | None = None
+    referral_partner_company_admin: bool = False
     referral_partner_company_name: str | None = None
     # "referral_partner" or "house"; None when there is no link.
     company_kind: str | None = None
@@ -144,6 +147,8 @@ class UserRead(BaseModel):
     # None when the user has no linked company; False for the house, which
     # never signs one.
     company_agreement_signed: bool | None = None
+    partner_portal_type: Literal["accountant", "broker"] | None = None
+    partner_seat: Literal["owner", "staff"] | None = None
     # The mobile on file. Collected at invite or at first login; printed as the
     # relationship manager's phone on production agreements.
     phone: str | None = None
@@ -172,6 +177,25 @@ class UserRead(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @field_validator("referral_partner_company_admin", mode="before")
+    @classmethod
+    def company_administrator(cls, value):
+        return False if value is None else value
+
+
+class PartnerOnboarding(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    portal_type: Literal["accountant", "broker"]
+    seat: Literal["owner", "staff"]
+    firm_type: Literal[
+        "cpa_firm", "tax_preparer", "enrolled_agent", "bookkeeping_accounting",
+        "mortgage_brokerage", "real_estate_brokerage",
+    ] | None = None
+    approve_owner: StrictBool = False
+    confirm_match: StrictBool = False
+    expected_email: EmailStr | None = None
+
 
 class UserInvite(BaseModel):
     email: EmailStr
@@ -189,6 +213,7 @@ class UserInvite(BaseModel):
     account_types: list[str] | None = None
     # Their mobile, taken up front so the first-login gate has nothing to ask.
     phone: str | None = Field(default=None, max_length=40)
+    partner_onboarding: PartnerOnboarding | None = None
 
 
 class UserPatch(BaseModel):
@@ -205,6 +230,7 @@ class UserPatch(BaseModel):
     company_name: str | None = None
     referral_partner_company_id: UUID | None = None
     account_types: list[str] | None = None
+    partner_onboarding: PartnerOnboarding | None = None
 
 
 class SignedCompanyRead(BaseModel):
@@ -217,6 +243,8 @@ class ReferralCompanyRead(BaseModel):
     name: str
     kind: str
     signed: bool
+    portal_type: Literal["accountant", "broker", "partner"] | None = None
+    can_enroll_owner: bool = False
 
 
 async def _company_for_link(db: AsyncSession, company_id: UUID) -> ReferralPartnerCompany:
@@ -231,7 +259,7 @@ async def _company_for_link(db: AsyncSession, company_id: UUID) -> ReferralPartn
 async def _company_by_name(db: AsyncSession, company_name: str) -> ReferralPartnerCompany:
     """Find-or-create by name, the way the docstrings always said it worked."""
     company = (
-        await db.execute(select(ReferralPartnerCompany).where(ReferralPartnerCompany.name.ilike(company_name)))
+        await db.execute(select(ReferralPartnerCompany).where(func.lower(ReferralPartnerCompany.name) == company_name.lower()))
     ).scalar_one_or_none()
     if company is None:
         company = ReferralPartnerCompany(name=company_name, kind=KIND_REFERRAL_PARTNER)
@@ -288,7 +316,21 @@ async def _with_company(db: AsyncSession, user: User, result: UserRead) -> UserR
         result.referral_partner_company_name = company.name if company else None
         result.company_kind = getattr(company, "kind", None) if company else None
         result.company_agreement_signed = user.referral_partner_company_id in await _signed_company_ids(db, {user.referral_partner_company_id})
+        if user.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER, Role.BROKER}:
+            company_type = await partner_team.portal_type(db, company.id) if company else None
+            if company_type in partner_team.TEAM_PORTALS:
+                owners = await partner_team.owner_users(db, {company.id})
+                _set_partner_view(result, user, company_type, owners.get(company.id))
     return result
+
+
+def _set_partner_view(result, user, company_type, owner_id):
+    result.partner_portal_type = company_type
+    company_admin = getattr(user, "referral_partner_company_admin", False)
+    if company_admin and user.id == owner_id:
+        result.partner_seat = "owner"
+    elif not company_admin:
+        result.partner_seat = "staff"
 
 
 def _is_house(company: ReferralPartnerCompany | None) -> bool:
@@ -327,8 +369,19 @@ async def list_referral_companies(db: AsyncSession = Depends(get_db)) -> list[Re
     """Every business relationship profile, the house first, each saying whether it signed."""
     rows = (await db.execute(select(ReferralPartnerCompany).order_by(ReferralPartnerCompany.name))).scalars().all()
     signed = await _signed_company_ids(db, {r.id for r in rows})
+    external = {row.id for row in rows if row.kind == KIND_REFERRAL_PARTNER}
+    claimed = await professional_partner_onboarding.ownership_claimed(db, external) if external else set()
+    pending = await partner_team.pending_firm_names(db) if external else set()
     rows = sorted(rows, key=lambda r: (0 if _is_house(r) else 1, r.name.lower()))
-    return [ReferralCompanyRead(id=r.id, name=r.name, kind=getattr(r, "kind", None) or KIND_REFERRAL_PARTNER, signed=r.id in signed) for r in rows]
+    result = []
+    for row in rows:
+        company_type = await partner_team.portal_type(db, row.id) if row.id in external else None
+        result.append(ReferralCompanyRead(
+            id=row.id, name=row.name, kind=getattr(row, "kind", None) or KIND_REFERRAL_PARTNER,
+            signed=row.id in signed, portal_type=company_type,
+            can_enroll_owner=company_type == "partner" and row.id not in claimed and row.name.lower() not in pending,
+        ))
+    return result
 
 
 class TeamMemberRead(BaseModel):
@@ -418,6 +471,13 @@ async def list_users(db: AsyncSession = Depends(get_db)) -> list[UserRead]:
         signed_company_ids = await _signed_company_ids(db, company_ids)
 
     acceptances = await ack.latest_acceptances(db, {r.id for r in rows})
+    partner_company_types = {}
+    partner_user_roles = {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER, Role.BROKER}
+    for company_id in {r.referral_partner_company_id for r in rows if r.role in partner_user_roles} - {None}:
+        company_type = await partner_team.portal_type(db, company_id)
+        if company_type in partner_team.TEAM_PORTALS:
+            partner_company_types[company_id] = company_type
+    partner_owners = await partner_team.owner_users(db, partner_company_types) if partner_company_types else {}
     platform_access = await _platform_access_by_user(
         db,
         {
@@ -438,6 +498,11 @@ async def list_users(db: AsyncSession = Depends(get_db)) -> list[UserRead]:
             user_read.referral_partner_company_name = company.name if company else None
             user_read.company_kind = getattr(company, "kind", None) if company else None
             user_read.company_agreement_signed = r.referral_partner_company_id in signed_company_ids
+            if r.role in partner_user_roles and r.referral_partner_company_id in partner_company_types:
+                _set_partner_view(
+                    user_read, r, partner_company_types[r.referral_partner_company_id],
+                    partner_owners.get(r.referral_partner_company_id),
+                )
         latest = acceptances.get(r.id)
         user_read.acknowledgment_status = ack.acknowledgment_status(r, latest)
         user_read.acknowledged_at = latest.created_at if latest is not None else None
@@ -463,6 +528,20 @@ def _invite_landing(role: Role) -> str | None:
     return None
 
 
+async def _finish_team_invite(db, user, current, request, *, classified_partner=False):
+    await db.refresh(user)
+    redirect = clerk_service.partner_invite_landing() if classified_partner else _invite_landing(user.role)
+    invitation = await clerk_service.invite_user(
+        email=user.email, name=user.name, role=user.role, redirect_url=redirect,
+        account_types=console_keys(user), account_status=getattr(user, "account_status", None) or "active",
+    )
+    user.last_invited_at = datetime.now(UTC)
+    user.last_invite_status = "sent" if invitation is not None else "failed"
+    user.last_invite_error = None if invitation is not None else "Clerk invitation was not accepted"
+    await _tell_clerk_and_record(db, user=user, actor=current, request=request, action="team_access.invited", before=None)
+    return await _with_company(db, user, UserRead.model_validate(user))
+
+
 @router.post(
     "",
     response_model=UserRead,
@@ -481,6 +560,13 @@ async def invite_user(
     isn't configured locally). Blocks role=CLIENT — borrowers are created via
     /clients.
     """
+    if body.partner_onboarding is not None:
+        try:
+            async with db.begin_nested():
+                member = await partner_team.invite(db, body, current)
+        except IntegrityError as exc:
+            raise HTTPException(409, "A matching account or firm changed. Refresh Teams before retrying.") from exc
+        return await _finish_team_invite(db, member, current, request, classified_partner=True)
     if body.role == Role.CLIENT:
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
@@ -519,6 +605,7 @@ async def invite_user(
         house = await house_company(db)
         referral_partner_company_id = house.id if house else None
 
+    await partner_team.reject_untyped_link(db, referral_partner_company_id, body.role)
     existing = (
         await db.execute(select(User).where(User.email == body.email.lower()))
     ).scalar_one_or_none()
@@ -552,26 +639,7 @@ async def invite_user(
         db.add(user)
 
     await db.flush()
-    await db.refresh(user)
-
-    # Fire-and-forget Clerk invitation. No-op when CLERK_SECRET_KEY is unset.
-    # Land them on the app they actually work in. Without this the invite goes
-    # to the desktop sign-up page, and a field rep or client signs in somewhere
-    # their role has no access and gets bounced with no explanation.
-    invitation = await clerk_service.invite_user(
-        email=body.email,
-        name=body.name,
-        role=body.role,
-        redirect_url=_invite_landing(body.role),
-        account_types=console_keys(user),
-        account_status=getattr(user, "account_status", None) or "active",
-    )
-    user.last_invited_at = datetime.now(UTC)
-    user.last_invite_status = "sent" if invitation is not None else "failed"
-    user.last_invite_error = None if invitation is not None else "Clerk invitation was not accepted"
-    await _tell_clerk_and_record(db, user=user, actor=current, request=request, action="team_access.invited", before=None)
-
-    return await _with_company(db, user, UserRead.model_validate(user))
+    return await _finish_team_invite(db, user, current, request)
 
 
 class TeamAccessActionResult(BaseModel):
@@ -614,7 +682,12 @@ async def resend_team_invite(
         email=user.email,
         name=user.name,
         role=user.role,
-        redirect_url=_invite_landing(user.role),
+        redirect_url=(
+            clerk_service.partner_invite_landing()
+            if user.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}
+            and await partner_team.portal_type(db, getattr(user, "referral_partner_company_id", None)) in partner_team.TEAM_PORTALS
+            else _invite_landing(user.role)
+        ),
         account_types=console_keys(user),
         account_status=user.account_status,
     )
@@ -783,10 +856,26 @@ async def update_user(
         await db.execute(
             select(User)
             .where(User.id == user_id)
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if user is None or user.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+    prior_company = user.referral_partner_company_id
+    prior_role = user.role
+    if body.partner_onboarding is not None:
+        await partner_team.attach_staff(db, user, body)
+        if user.referral_partner_company_id != prior_company:
+            record_access_event(
+                db, user_id=user.id, actor_user_id=current.id, action="team_access.partner_firm_attached",
+                reason=None, before_state={"company_id": str(prior_company) if prior_company else None},
+                after_state={"company_id": str(user.referral_partner_company_id), "role": str(user.role)},
+                metadata=request_metadata(
+                    ip_address=_request_ip(request), user_agent=request.headers.get("user-agent"),
+                ),
+            )
+        await db.flush()
+        return await _with_company(db, user, UserRead.model_validate(user))
     before = console_state(user)
     if body.role is not None:
         if body.role == Role.CLIENT:
@@ -840,6 +929,12 @@ async def update_user(
             if role_after in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER} and _is_house(company):
                 raise HTTPException(status.HTTP_400_BAD_REQUEST, "A partner belongs to their own company, not the house.")
         user.referral_partner_company_id = body.referral_partner_company_id
+    if user.referral_partner_company_id != prior_company or user.role != prior_role:
+        if prior_company is not None and prior_role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER, Role.BROKER}:
+            prior_type = await partner_team.portal_type(db, prior_company)
+            if prior_type in partner_team.TEAM_PORTALS or getattr(user, "referral_partner_company_admin", False):
+                raise HTTPException(409, "Review the current firm membership before changing this person's firm or role")
+        await partner_team.reject_untyped_link(db, user.referral_partner_company_id, user.role)
     if body.account_types is not None:
         requested_access = set(body.account_types)
         _check_console_grants(body.role or user.role, requested_access)

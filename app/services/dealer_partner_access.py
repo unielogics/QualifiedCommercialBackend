@@ -14,7 +14,7 @@ from app.models.contract_agreement import ContractAgreement
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.services.accounting_firm_agreements import (
-    approved_accounting_application,
+    approved_firm_owner_application,
     signed_company_scope,
 )
 
@@ -34,10 +34,10 @@ async def require_dealer_partner_standing(db: AsyncSession, user: User) -> None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Active referral partner role required")
 
     company_id = getattr(user, "referral_partner_company_id", None)
-    # Existing real estate originators retain their established onboarding outside new accounting enrollment.
+    # Existing real estate originators retain their established onboarding outside firm-owner enrollment.
     if user.role == Role.BROKER:
-        accounting_application = await approved_accounting_application(db, company_id) if company_id else None
-        if not accounting_application or not accounting_application.owner_agreement_required:
+        application = await approved_firm_owner_application(db, company_id) if company_id else None
+        if not application or not application.owner_agreement_required:
             return
 
     individual_signed = (

@@ -11,7 +11,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -26,16 +26,8 @@ from app.models.bucket import (
     BucketRequestedDocument,
     BucketUploadLink,
 )
-from app.models.professional_partner_application import (
-    ACCOUNTING_FIRM_TYPES,
-    ProfessionalPartnerApplication,
-)
+from app.models.professional_partner_application import ProfessionalPartnerApplication
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.models.referral_partner_company import (
-    KIND_HOUSE,
-    KIND_REFERRAL_PARTNER,
-    ReferralPartnerCompany,
-)
 from app.models.user import User
 from app.routers.buckets import _generate_passcode
 from app.routers.dealer_ai_intake import _hash_token, _new_public_token, _record_resume_email
@@ -166,6 +158,8 @@ class RescueDocumentStatusUpdate(BaseModel):
 
 
 class ProfessionalMemberCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     name: str = Field(min_length=2, max_length=160)
     email: EmailStr
     phone: str | None = Field(default=None, max_length=40)
@@ -178,6 +172,8 @@ class ProfessionalMemberRead(BaseModel):
     phone: str | None
     is_company_admin: bool
     active: bool
+    invitation_status: str | None = None
+    last_invited_at: datetime | None = None
 
 
 class ProfessionalMessageCreate(BaseModel):
@@ -695,60 +691,9 @@ async def decide_professional_partner_application(
     row.reviewed_by_id = user.id
     row.reviewed_at = datetime.now(UTC)
     if payload.decision == "approved":
-        # Sign-in and owner signing can already hold the member row. Keep the
-        # same member-then-company lock order when approving or moving an owner.
-        member = (
-            await db.execute(
-                select(User).where(func.lower(User.email) == row.contact_email.lower()).with_for_update()
-            )
-        ).scalar_one_or_none()
-        company = (
-            await db.execute(
-                select(ReferralPartnerCompany)
-                .where(func.lower(ReferralPartnerCompany.name) == row.company_name.lower())
-                .with_for_update()
-            )
-        ).scalar_one_or_none()
-        if company is not None and getattr(company, "kind", None) == KIND_HOUSE:
-            raise HTTPException(409, "A professional partner must belong to an external firm")
-        if company is None:
-            company = ReferralPartnerCompany(
-                name=row.company_name,
-                kind=KIND_REFERRAL_PARTNER,
-                notice_email=row.contact_email,
-                notice_attention=row.contact_name,
-                phone=row.contact_phone,
-            )
-            db.add(company)
-            await db.flush()
-        if member is not None and member.referral_partner_company_id not in {None, company.id}:
-            raise HTTPException(status.HTTP_409_CONFLICT, "This email is already linked to another organization")
-        if member is not None and member.role not in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
-            raise HTTPException(status.HTTP_409_CONFLICT, "This email already has another account role. Use a separate firm work email or ask QC to review account access; existing client access will not be replaced.")
-        partner_role = member.role if member is not None else (
-            Role.DEALER_PARTNER if row.firm_type in ACCOUNTING_FIRM_TYPES else Role.PROFESSIONAL_REFERRAL_PARTNER
-        )
-        if member is None:
-            member = User(
-                email=row.contact_email,
-                name=row.contact_name,
-                phone=row.contact_phone,
-                role=partner_role,
-                clerk_id=None,
-                referral_partner_company_id=company.id,
-                referral_partner_company_admin=True,
-                account_access_types=[],
-            )
-            db.add(member)
-        else:
-            member.deleted_at = None
-            member.role = partner_role
-            member.referral_partner_company_id = company.id
-            member.referral_partner_company_admin = True
-        await db.flush()
-        row.promoted_company_id = company.id
-        row.promoted_user_id = member.id
-        row.owner_agreement_required = row.firm_type in ACCOUNTING_FIRM_TYPES
+        from app.services.professional_partner_onboarding import promote
+
+        member = await promote(db, row)
         await db.execute(
             PublicUnderwritingIntake.__table__.update()
             .where(
@@ -756,12 +701,12 @@ async def decide_professional_partner_application(
                 PublicUnderwritingIntake.email == row.contact_email,
                 PublicUnderwritingIntake.referral_partner_company_id.is_(None),
             )
-            .values(referral_partner_company_id=company.id, source_user_id=member.id, source_kind="partner")
+            .values(referral_partner_company_id=row.promoted_company_id, source_user_id=member.id, source_kind="partner")
         )
         await clerk_service.invite_user(
             email=row.contact_email,
             name=row.contact_name,
-            role=partner_role,
+            role=member.role,
             redirect_url=None,
             account_types=[],
             account_status="active",
@@ -958,47 +903,15 @@ async def invite_professional_member(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> ProfessionalMemberRead:
+    from app.schemas.partner_workspace import MemberInvite
+    from app.services import partner_workspace
+
     company_id = await _require_partner(user, db)
-    if not user.referral_partner_company_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Firm administrator access required")
-    email = str(payload.email).strip().lower()
-    member = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
-    if member is not None and member.deleted_at is None:
-        raise HTTPException(status.HTTP_409_CONFLICT, "A user with that email already exists")
-    if member is None:
-        member = User(
-            email=email,
-            name=payload.name.strip(),
-            phone=payload.phone,
-            role=Role.PROFESSIONAL_REFERRAL_PARTNER,
-            clerk_id=None,
-            referral_partner_company_id=company_id,
-            referral_partner_company_admin=False,
-            account_access_types=[],
-        )
-        db.add(member)
-    else:
-        member.deleted_at = None
-        member.account_status = "active"
-        member.name = payload.name.strip()
-        member.phone = payload.phone
-        member.role = Role.PROFESSIONAL_REFERRAL_PARTNER
-        member.referral_partner_company_id = company_id
-        member.referral_partner_company_admin = False
-    await db.flush()
-    await clerk_service.invite_user(
-        email=email,
-        name=member.name,
-        role=Role.PROFESSIONAL_REFERRAL_PARTNER,
-        redirect_url=None,
-        account_types=[],
-        account_status="active",
+    member = await partner_workspace.invite_member(
+        db, user, MemberInvite(**payload.model_dump(), send_invitation=True), company_id,
     )
     await db.commit()
-    return ProfessionalMemberRead(
-        id=member.id, name=member.name, email=member.email, phone=member.phone,
-        is_company_admin=False, active=True,
-    )
+    return ProfessionalMemberRead(**member, is_company_admin=member["is_admin"])
 
 
 @partner_router.delete("/members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)

@@ -32,10 +32,10 @@ def session(db, user):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
 
 
-async def approved(db, company, actor, *, owner_required=True, hours_ago=1):
+async def approved(db, company, actor, *, owner_required=True, hours_ago=1, firm_type="cpa_firm"):
     application = ProfessionalPartnerApplication(
         company_name=company.name,
-        firm_type="cpa_firm",
+        firm_type=firm_type,
         contact_name="Taylor Accountant",
         contact_title="Managing Member",
         contact_email=actor.email,
@@ -210,3 +210,75 @@ async def test_unsigned_cpa_uses_owner_route_and_legacy_auto_signing_stays_publi
         assert fixed.status_code == 403
         auto = await api.post("/contracts/referral-protection/sign", json={**public, "company_name": "Unrelated Auto Brokerage"})
         assert auto.status_code == 201
+
+
+async def test_enrolled_broker_agency_uses_signed_owner_agreement_and_individual_staff_access(db, signing):
+    company = await firm(db, "Synthetic New Brokerage")
+    owner = await person(db, company, admin=True)
+    staff = await person(db, company, role=Role.BROKER)
+    other = await person(db, await firm(db, "Different Firm"), admin=True)
+    application = await approved(db, company, owner, firm_type="mortgage_brokerage")
+    staff_access = await db.scalar(select(ContractAgreement).where(
+        ContractAgreement.subject_id == staff.id, ContractAgreement.contract_type == ContractType.PLATFORM_ACCESS,
+    ))
+    await db.delete(staff_access)
+    await db.commit()
+
+    path = "/contracts/partner-onboarding/status"
+    async with session(db, other) as api:
+        assert (await api.get(path)).status_code == 404
+    async with session(db, staff) as api:
+        status = await api.get(path)
+        assert status.headers["cache-control"] == "private, no-store"
+        assert status.json() == {
+            "firm_name": company.name, "portal_type": "broker", "member_kind": "staff",
+            "platform_signed": False, "firm_signed": False, "workspace_ready": False,
+        }
+        assert (await api.get("/contracts/platform_access/status")).json()["required"]
+        assert (await api.get(OWNER_PATH + "/context")).status_code == 403
+        existing_public = {
+            "typed_name": "Synthetic Public Signer", "esign_consent": True,
+            "signature_data_url": SIGNATURE, "company_name": company.name,
+        }
+        assert (await api.post("/contracts/referral-protection/sign", json=existing_public)).status_code == 403
+
+    signing.verify.return_value = clerk_record(owner.email)
+    async with session(db, owner) as api:
+        assert (await api.get(path)).json()["member_kind"] == "owner"
+        context = (await api.get(OWNER_PATH + "/context")).json()
+        assert context["portal_type"] == "broker" and context["platform_access_signed"] is True
+        values = fields(company, application)
+        preview = (await api.post(OWNER_PATH + "/render", json={"field_values": values})).json()
+        signed = await api.post(OWNER_PATH + "/sign", json=sign_body(application, preview, values))
+        assert signed.status_code == 201, signed.text
+        assert (await api.get(path)).json()["workspace_ready"]
+        assert await partner_workspace.require_workspace(db, owner) == company
+
+    async with session(db, staff) as api:
+        after_owner = (await api.get(path)).json()
+        assert after_owner["firm_signed"] and not after_owner["workspace_ready"]
+        assert (await api.post("/contracts/platform-access/sign", json={
+            "typed_name": "Synthetic Broker Staff", "esign_consent": True, "signature_data_url": SIGNATURE,
+        })).status_code == 201
+        assert (await api.get(path)).json()["workspace_ready"]
+        assert await partner_workspace.require_workspace(db, staff) == company
+
+
+async def test_legacy_broker_agreement_and_unlinked_originator_keep_existing_access(db, signing):
+    company = await firm(db, "Legacy Approved Brokerage")
+    broker = await person(db, company, admin=True, role=Role.BROKER)
+    await approved(db, company, broker, owner_required=False, firm_type="real_estate_brokerage")
+    unlinked = await person(db, role=Role.BROKER)
+    await db.commit()
+
+    path = "/contracts/partner-onboarding/status"
+    async with session(db, broker) as api:
+        assert (await api.get(path)).json()["workspace_ready"]
+        assert (await api.get(OWNER_PATH + "/context")).status_code == 403
+        assert await partner_workspace.require_workspace(db, broker) == company
+    async with session(db, unlinked) as api:
+        assert (await api.get(path)).status_code == 404
+        assert not (await api.get("/contracts/platform_access/status")).json()["required"]
+        assert (await api.post("/contracts/platform-access/sign", json={
+            "typed_name": "Synthetic Unlinked Broker", "esign_consent": True, "signature_data_url": SIGNATURE,
+        })).status_code == 403

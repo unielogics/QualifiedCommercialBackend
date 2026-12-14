@@ -14,6 +14,7 @@ class Input(BaseModel):
 class MemberInvite(Input):
     name: str = Field(min_length=2, max_length=180)
     email: EmailStr
+    phone: str | None = Field(default=None, max_length=40)
     send_invitation: Literal[True]
 
 

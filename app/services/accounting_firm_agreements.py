@@ -1,4 +1,4 @@
-"""Resolve exact accounting-firm enrollment and company agreement evidence."""
+"""Resolve firm-owner enrollment and company agreement evidence."""
 
 from uuid import UUID
 
@@ -10,6 +10,7 @@ from app.enums import ContractSubjectType, ContractType, Role
 from app.models.contract_agreement import ContractAgreement
 from app.models.professional_partner_application import (
     ACCOUNTING_FIRM_TYPES,
+    BROKERAGE_FIRM_TYPES,
     ProfessionalPartnerApplication,
 )
 from app.models.user import User
@@ -21,14 +22,17 @@ def _latest_approved(statement, company_id, application):
         .where(
             application.promoted_company_id == company_id,
             application.status == "approved",
-            application.firm_type.in_(ACCOUNTING_FIRM_TYPES),
+            or_(
+                application.firm_type.in_(ACCOUNTING_FIRM_TYPES),
+                and_(application.firm_type.in_(BROKERAGE_FIRM_TYPES), application.owner_agreement_required.is_(True)),
+            ),
         )
         .order_by(func.coalesce(application.reviewed_at, application.created_at).desc(), application.id.desc())
         .limit(1)
     )
 
 
-async def approved_accounting_application(
+async def approved_firm_owner_application(
     db: AsyncSession, company_id: UUID,
 ) -> ProfessionalPartnerApplication | None:
     application = ProfessionalPartnerApplication

@@ -36,7 +36,7 @@ from app.models.user import User
 from app.schemas.partner_workspace import LeadRead, ProspectRead
 from app.services import dealer_partner_access, funding_requests
 from app.services.accounting_firm_agreements import (
-    approved_accounting_application,
+    approved_firm_owner_application,
     signed_company_agreement,
 )
 
@@ -130,7 +130,7 @@ async def require_workspace(db, user):
             ContractAgreement.subject_id == user.id,
             ContractAgreement.signed_at.is_not(None),
         ).limit(1))
-        application = await approved_accounting_application(db, company.id)
+        application = await approved_firm_owner_application(db, company.id)
         if not individual or not await signed_company_agreement(db, company.id, application):
             raise HTTPException(403, "Complete the firm and individual partner agreements")
     return company
@@ -506,8 +506,11 @@ async def link_converted_prospect(db, prospect_id, intake, user):
 
 
 def member_read(row):
-    return {"id": row.id, "name": row.name, "email": row.email, "active": live(row),
-        "is_admin": bool(row.referral_partner_company_admin)}
+    clerk_id = getattr(row, "clerk_id", None)
+    return {"id": row.id, "name": row.name, "email": row.email, "phone": getattr(row, "phone", None), "active": live(row),
+        "is_admin": bool(row.referral_partner_company_admin),
+        "invitation_status": "accepted" if clerk_id and not clerk_id.startswith("pending:") else getattr(row, "last_invite_status", None),
+        "last_invited_at": getattr(row, "last_invited_at", None)}
 
 
 async def members(db, user, company_id=None):
@@ -524,7 +527,10 @@ async def invite_member(db, user, payload, company_id=None):
     email = str(payload.email).casefold()
     if await db.scalar(select(User.id).where(func.lower(User.email) == email)):
         raise HTTPException(409, "That account already exists. QC must review any membership change")
+    from app.services.user_phone import store_phone
+
     row = User(email=email, name=payload.name, role=Role.PROFESSIONAL_REFERRAL_PARTNER,
+        phone=store_phone(getattr(payload, "phone", None)),
         referral_partner_company_id=company_id, referral_partner_company_admin=False,
         account_status="active", account_access_types=[])
     db.add(row)
@@ -532,9 +538,12 @@ async def invite_member(db, user, payload, company_id=None):
     # This endpoint is invoked only after an explicit invitation action. It is
     # never called by a read, prospect save, conversion or earnings operation.
     from app.services import clerk as clerk_service
-    await clerk_service.invite_user(email=email, name=row.name, role=row.role,
-        redirect_url=None, account_types=[], account_status="active")
-    audit(db, company_id, user, "member.invited", row.id)
+    invitation = await clerk_service.invite_user(email=email, name=row.name, role=row.role,
+        redirect_url=clerk_service.partner_invite_landing(), account_types=[], account_status="active")
+    row.last_invited_at = now()
+    row.last_invite_status = "sent" if invitation is not None else "failed"
+    row.last_invite_error = None if invitation is not None else "Clerk invitation was not accepted"
+    audit(db, company_id, user, "member.invited", row.id, after={"invitation_status": row.last_invite_status})
     return member_read(row)
 
 

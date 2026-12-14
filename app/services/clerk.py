@@ -20,6 +20,25 @@ from app.enums import Role
 log = logging.getLogger(__name__)
 
 
+def verified_primary_email(user: dict | None) -> str | None:
+    """Read the verified primary address from the Clerk user record."""
+    if not isinstance(user, dict) or not user.get("primary_email_address_id"):
+        return None
+    primary_id = user["primary_email_address_id"]
+    for address in user.get("email_addresses") or []:
+        if not isinstance(address, dict) or address.get("id") != primary_id:
+            continue
+        verification = address.get("verification")
+        value = address.get("email_address")
+        if isinstance(verification, dict) and verification.get("status") == "verified" and isinstance(value, str):
+            return value.strip().casefold() or None
+    return None
+
+
+def partner_invite_landing() -> str:
+    return f"{get_settings().frontend_app_url.rstrip('/')}/sign-up?role=partner"
+
+
 async def invite_user(
     email: str,
     name: str,

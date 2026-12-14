@@ -9,8 +9,8 @@ app.enums.ContractType, app.services.contract_templates).
     download URL for a given subject's latest signed certificate.
 
 Individual Platform Access signatures resolve to the authenticated user.
-Referral Protection standing resolves to the exact linked company. Approved
-accounting firms use their authenticated primary owner. Other companies can
+Referral Protection standing resolves to the exact linked company. Enrolled
+firms with a designated signer use their authenticated primary owner. Other companies can
 use the existing public form, which resolves the company by name.
 
 The three client-facing types (SBA_ENGAGEMENT, CLIENT_ENGAGEMENT,
@@ -29,7 +29,7 @@ import hashlib
 import json
 import secrets
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -42,6 +42,7 @@ from app.deps import CurrentUser, _fetch_clerk_user
 from app.enums import ContractSubjectType, ContractType, Role
 from app.models.agreement_counterparty import AgreementCounterparty
 from app.models.contract_agreement import ContractAgreement
+from app.models.professional_partner_application import BROKERAGE_FIRM_TYPES
 from app.models.public_contract_sign_session import PublicContractSignSession
 from app.models.referral_partner_company import (
     KIND_HOUSE,
@@ -51,7 +52,7 @@ from app.models.referral_partner_company import (
 from app.models.user import User
 from app.services import contract_templates as tpl
 from app.services.accounting_firm_agreements import (
-    approved_accounting_application,
+    approved_firm_owner_application,
     is_approved_owner,
     signed_company_agreement,
 )
@@ -63,6 +64,7 @@ router = APIRouter(prefix="/contracts", tags=["contracts"])
 _INDIVIDUAL_SCOPED = {ContractType.PLATFORM_ACCESS}
 _COMPANY_SCOPED = {ContractType.REFERRAL_PROTECTION}
 _ROUTABLE = _INDIVIDUAL_SCOPED | _COMPANY_SCOPED
+_REFERRAL_SIGNERS = {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}
 
 
 def _require_super_admin(user: User) -> None:
@@ -260,9 +262,20 @@ class ContractRenderRequest(BaseModel):
     field_values: dict[str, Any] = Field(default_factory=dict)
 
 
+class PartnerOnboardingStatus(BaseModel):
+    firm_name: str
+    portal_type: Literal["accountant", "broker"]
+    member_kind: Literal["owner", "staff"]
+    platform_signed: bool
+    firm_signed: bool
+    workspace_ready: bool
+
+
 class FirmOwnerContext(BaseModel):
     company_id: UUID
     company_name: str
+    portal_type: Literal["accountant", "broker"]
+    platform_access_signed: bool
     signer_name: str
     signer_email: str
     signer_title: str | None
@@ -368,6 +381,54 @@ async def _next_contract_number(db: AsyncSession, contract_type: ContractType) -
     return f"QC-{code}-{year}-{seq:05d}"
 
 
+async def _platform_access_signed(db: AsyncSession, user: User) -> bool:
+    return await db.scalar(select(ContractAgreement.id).where(
+        ContractAgreement.contract_type == ContractType.PLATFORM_ACCESS,
+        ContractAgreement.subject_type == ContractSubjectType.USER,
+        ContractAgreement.subject_id == user.id,
+        ContractAgreement.signed_at.is_not(None),
+    ).limit(1)) is not None
+
+
+async def _classified_firm(db: AsyncSession, user: User):
+    from app.services.partner_workspace import portal_type
+
+    company_id = user.referral_partner_company_id
+    company = await db.get(ReferralPartnerCompany, company_id) if company_id else None
+    if company is None or company.kind != KIND_REFERRAL_PARTNER:
+        return None
+    kind = await portal_type(db, company.id)
+    return (company, kind) if kind in {"accountant", "broker"} else None
+
+
+async def _can_sign_platform_access(db: AsyncSession, user: User) -> bool:
+    return user.role in _REFERRAL_SIGNERS or (
+        user.role == Role.BROKER and await _classified_firm(db, user) is not None
+    )
+
+
+@router.get("/partner-onboarding/status", response_model=PartnerOnboardingStatus)
+async def partner_onboarding_status(response: Response, user: CurrentUser, db: AsyncSession = Depends(get_db)):
+    response.headers["Cache-Control"] = "private, no-store"
+    if user.role not in _REFERRAL_SIGNERS | {Role.BROKER} or user.account_status != "active":
+        raise HTTPException(403, "An active partner firm account is required")
+    firm = await _classified_firm(db, user)
+    if firm is None:
+        raise HTTPException(404, "This account has no classified partner firm")
+    company, kind = firm
+    approval = await approved_firm_owner_application(db, company.id)
+    platform_signed = await _platform_access_signed(db, user)
+    firm_signed = await signed_company_agreement(db, company.id, approval) is not None
+    return PartnerOnboardingStatus(
+        firm_name=company.name,
+        portal_type=kind,
+        member_kind="owner" if approval is not None and is_approved_owner(user, approval) else "staff",
+        platform_signed=platform_signed,
+        firm_signed=firm_signed,
+        workspace_ready=platform_signed and firm_signed,
+    )
+
+
 @router.get("/{contract_type}/status", response_model=ContractStatus)
 async def contract_status(
     contract_type: ContractType,
@@ -375,7 +436,7 @@ async def contract_status(
     db: AsyncSession = Depends(get_db),
 ) -> ContractStatus:
     _require_routable(contract_type)
-    required = user.role in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}
+    required = await _can_sign_platform_access(db, user)
     owner_signing_required = False
     can_sign_as_owner = False
     show_signed_document = True
@@ -387,7 +448,7 @@ async def contract_status(
     else:  # company-scoped
         agreement = None
         if user.referral_partner_company_id is not None:
-            application = await approved_accounting_application(db, user.referral_partner_company_id)
+            application = await approved_firm_owner_application(db, user.referral_partner_company_id)
             agreement = await signed_company_agreement(db, user.referral_partner_company_id, application)
             if application is not None:
                 required |= user.role == Role.BROKER
@@ -444,7 +505,7 @@ async def sign_platform_access(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> ContractAgreement:
-    if user.role not in {Role.DEALER_PARTNER, Role.PROFESSIONAL_REFERRAL_PARTNER}:
+    if not await _can_sign_platform_access(db, user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Referral partner role required")
     return await _sign(
         db,
@@ -466,7 +527,7 @@ async def sign_referral_protection(
     """Public, token-free endpoint (the agreement.qualifiedcommercial.com
     portal) — no authenticated user. Resolves/creates the company by name."""
     company = await _find_or_create_company(db, payload)
-    if await approved_accounting_application(db, company.id) is not None:
+    if await approved_firm_owner_application(db, company.id) is not None:
         raise HTTPException(403, "The approved firm owner must sign in to complete this agreement")
     return await _sign(
         db,
@@ -483,17 +544,17 @@ async def _firm_owner(db: AsyncSession, user: User, *, lock: bool = False):
     if lock:
         user = await db.get(User, user.id, with_for_update=True, populate_existing=True)
     if user is None:
-        raise HTTPException(403, "Approved accounting firm owner access required")
+        raise HTTPException(403, "Approved firm owner access required")
     company_id = user.referral_partner_company_id
     company = (
         await db.get(ReferralPartnerCompany, company_id, with_for_update=lock, populate_existing=lock)
         if company_id else None
     )
     if company is None or company.kind != KIND_REFERRAL_PARTNER:
-        raise HTTPException(403, "Approved accounting firm owner access required")
-    application = await approved_accounting_application(db, company.id)
+        raise HTTPException(403, "Approved firm owner access required")
+    application = await approved_firm_owner_application(db, company.id)
     if application is None or not is_approved_owner(user, application):
-        raise HTTPException(403, "Approved accounting firm owner access required")
+        raise HTTPException(403, "Approved firm owner access required")
     return company, application
 
 
@@ -505,6 +566,8 @@ async def firm_owner_context(response: Response, user: CurrentUser, db: AsyncSes
     return FirmOwnerContext(
         company_id=company.id,
         company_name=company.name,
+        portal_type="broker" if application.firm_type in BROKERAGE_FIRM_TYPES else "accountant",
+        platform_access_signed=await _platform_access_signed(db, user),
         signer_name=application.contact_name,
         signer_email=application.contact_email,
         signer_title=application.contact_title,
@@ -998,7 +1061,7 @@ async def contract_certificate(
     _require_routable(contract_type)
     _require_super_admin(admin)
     if contract_type in _COMPANY_SCOPED:
-        application = await approved_accounting_application(db, subject_id)
+        application = await approved_firm_owner_application(db, subject_id)
         agreement = await signed_company_agreement(db, subject_id, application)
     else:
         agreement = await _latest_agreement(
