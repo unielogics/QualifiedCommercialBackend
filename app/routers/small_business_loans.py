@@ -52,6 +52,7 @@ from app.services import (
     funding_programs,
     funding_requests,
     middesk_prefill,
+    middesk_prefill_cache,
     quidity_client,
     quidity_submissions,
 )
@@ -365,7 +366,7 @@ async def business_prefill_availability(response: Response):
 
 
 @router.post(_PREFILL_PATH, response_model=middesk_prefill.PrefillResult)
-async def business_prefill(request: Request, response: Response):
+async def business_prefill(request: Request, response: Response, db: Annotated[AsyncSession, Depends(get_db)]):
     response.headers.update(_PREFILL_NO_STORE)
     settings = get_settings()
     key = middesk_prefill.configured_key(settings)
@@ -373,7 +374,7 @@ async def business_prefill(request: Request, response: Response):
         return middesk_prefill.PrefillResult(status="unavailable")
     ein = await _read_prefill_ein(request)
     _allow_prefill(request_context.client_ip(request), settings.middesk_prefill_daily_limit)
-    result = await middesk_prefill.lookup(ein, key)
+    result = await middesk_prefill_cache.lookup_cached(db, ein, key)
     industry = result.suggestions.industry if result.suggestions else None
     if industry and industry.naics and industry.naics not in naics_codes():
         industry.naics = None

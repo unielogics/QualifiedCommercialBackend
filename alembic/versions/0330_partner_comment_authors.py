@@ -4,8 +4,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0328_partner_comment_authors"
-down_revision = "0327_partner_file_comments"
+revision = "0330_partner_comment_authors"
+down_revision = "0329_middesk_prefill_cache_ttl"
 branch_labels = None
 depends_on = None
 

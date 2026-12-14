@@ -1,19 +1,28 @@
+import asyncio
 import json
-from datetime import date
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime, timedelta
+from threading import Event
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.config import Settings
+from app.db import get_db
+from app.models.middesk_prefill_cache import MiddeskPrefillCacheEntry
 from app.routers import small_business_loans
-from app.services import middesk_prefill
+from app.services import middesk_prefill, middesk_prefill_cache
 
 PATH = "/public/small-business-loans/fast-working-capital-loan/business-prefill"
 KEY = "mk_live_synthetic_test_fixture"
 EIN = "295010382"
+PROVIDER_LOOKUP = middesk_prefill.lookup
 
 
 def settings(**overrides):
@@ -29,7 +38,7 @@ def settings(**overrides):
 
 
 @pytest.fixture
-def route(monkeypatch):
+def route(monkeypatch, tmp_path):
     monkeypatch.setattr(small_business_loans, "get_settings", settings)
     monkeypatch.setattr(small_business_loans, "_PREFILL_MINUTE", type(small_business_loans._PREFILL_MINUTE)())
     monkeypatch.setattr(small_business_loans, "_PREFILL_DAY", type(small_business_loans._PREFILL_DAY)())
@@ -39,7 +48,25 @@ def route(monkeypatch):
         )
     )
     monkeypatch.setattr(middesk_prefill, "lookup", lookup)
-    app = FastAPI()
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'prefill.db'}")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with engine.begin() as connection:
+            await connection.run_sync(MiddeskPrefillCacheEntry.__table__.create)
+        try:
+            yield
+        finally:
+            await engine.dispose()
+
+    async def fixture_db():
+        async with sessions() as db:
+            yield db
+            await db.commit()
+
+    app = FastAPI(lifespan=lifespan)
+    app.dependency_overrides[get_db] = fixture_db
     app.include_router(small_business_loans.router)
     with TestClient(app) as client:
         yield client, lookup
@@ -67,6 +94,19 @@ def test_public_prefill_requires_opt_in_and_a_production_key(route, monkeypatch,
     assert result.json() == {"status": "unavailable", "suggestions": None}
     assert result.headers["cache-control"] == "no-store"
     lookup.assert_not_awaited()
+
+
+def test_staged_ultraflex_can_prefill_without_legacy_quidity_public_submission(route, monkeypatch):
+    client, lookup = route
+    monkeypatch.setattr(
+        small_business_loans, "get_settings",
+        lambda: settings(quidity_public_enabled=False, ultraflex_staged_enabled=True),
+    )
+
+    assert client.get(PATH).json() == {"enabled": True}
+    lookup.assert_not_awaited()
+    assert client.post(PATH, json={"ein": EIN}).json()["status"] == "matched"
+    lookup.assert_awaited_once_with(EIN, KEY)
 
 
 @pytest.mark.parametrize(
@@ -101,7 +141,9 @@ def test_production_key_loaded_from_settings_source(monkeypatch, tmp_path, sourc
     assert middesk_prefill.configured_key(config) == (value or None)
 
 
-def test_public_prefill_uses_one_normalized_ein_and_keeps_other_paths_unavailable(route):
+def test_public_prefill_reuses_normalized_ein_across_requests_and_keeps_other_paths_unavailable(
+    route,
+):
     client, lookup = route
     assert client.get(PATH).json() == {"enabled": True}
     lookup.assert_not_awaited()
@@ -120,10 +162,109 @@ def test_public_prefill_uses_one_normalized_ein_and_keeps_other_paths_unavailabl
             "industry": None,
         },
     }
+    repeat = client.post(PATH, json={"ein": EIN})
+    assert repeat.json() == application.json()
+    assert repeat.headers["cache-control"] == "no-store"
     lookup.assert_awaited_once_with(EIN, KEY)
     wrong_path = PATH.replace("fast-working-capital-loan", "jumbo-term-loan")
     assert client.post(wrong_path, json={"ein": EIN}).status_code == 404
     assert lookup.await_count == 1
+
+
+def test_public_prefill_pulls_different_eins_independently(route):
+    client, lookup = route
+    second = "295010383"
+    for ein in (EIN, second, EIN, second):
+        assert client.post(PATH, json={"ein": ein}).status_code == 200
+    assert [call.args for call in lookup.await_args_list] == [(EIN, KEY), (second, KEY)]
+
+
+def test_concurrent_requests_for_the_same_ein_share_one_pull(route, monkeypatch):
+    client, lookup = route
+    provider_started = Event()
+    both_admitted = Event()
+    allow = small_business_loans._allow_prefill
+    admitted = 0
+
+    def tracked_allow(*args):
+        nonlocal admitted
+        allow(*args)
+        admitted += 1
+        if admitted == 2:
+            both_admitted.set()
+
+    async def delayed_provider(*args):
+        provider_started.set()
+        assert await asyncio.to_thread(both_admitted.wait, 5)
+        await asyncio.sleep(0.05)
+        return lookup.return_value
+
+    lookup.side_effect = delayed_provider
+    monkeypatch.setattr(small_business_loans, "_allow_prefill", tracked_allow)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(client.post, PATH, json={"ein": EIN})
+        assert provider_started.wait(5)
+        second = workers.submit(client.post, PATH, json={"ein": "29-5010382"})
+        initial, repeat = first.result(timeout=5), second.result(timeout=5)
+
+    assert initial.json() == repeat.json() == lookup.return_value.model_dump(mode="json")
+    lookup.assert_awaited_once_with(EIN, KEY)
+
+
+@pytest.mark.parametrize(
+    ("status", "ttl"),
+    [
+        ("matched", timedelta(days=30)),
+        ("no_match", timedelta(hours=1)),
+        ("unavailable", timedelta(seconds=30)),
+    ],
+)
+def test_public_prefill_only_refreshes_after_result_expiry(route, monkeypatch, status, ttl):
+    client, lookup = route
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(middesk_prefill_cache, "_now", lambda: now)
+    initial = middesk_prefill.PrefillResult(
+        status=status, suggestions=lookup.return_value.suggestions if status == "matched" else None,
+    )
+    refreshed = middesk_prefill.PrefillResult(
+        status="matched", suggestions=middesk_prefill.BusinessSuggestions(legal_name="Refreshed LLC")
+    )
+    lookup.side_effect = [initial, refreshed]
+
+    assert client.post(PATH, json={"ein": EIN}).json() == initial.model_dump(mode="json")
+    now += ttl - timedelta(seconds=1)
+    assert client.post(PATH, json={"ein": EIN}).json() == initial.model_dump(mode="json")
+    lookup.assert_awaited_once_with(EIN, KEY)
+
+    now += timedelta(seconds=1)
+    assert client.post(PATH, json={"ein": EIN}).json() == refreshed.model_dump(mode="json")
+    assert lookup.await_count == 2
+
+
+def test_public_cache_stores_reviewable_fields_and_excludes_provider_identifiers(route, tmp_path):
+    client, lookup = route
+    raw = {
+        "names": [{"type": "legal", "name": "Synthetic LLC"}],
+        "tin": {"tin_type": "EIN", "tin": EIN},
+        "people": [{"name": "Never disclose", "email": "private@example.invalid"}],
+        "annual_revenue": 1000000,
+    }
+    async def projected_response(ein, key):
+        return await PROVIDER_LOOKUP(
+            ein, key, transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=raw)),
+        )
+
+    lookup.side_effect = projected_response
+
+    assert client.post(PATH, json={"ein": EIN}).json()["suggestions"]["legal_name"] == "Synthetic LLC"
+    with sqlite3.connect(tmp_path / "prefill.db") as db:
+        fingerprint, result = db.execute(
+            "SELECT fingerprint, result FROM middesk_prefill_cache"
+        ).fetchone()
+    assert len(fingerprint) == 64
+    assert json.loads(result)["suggestions"]["legal_name"] == "Synthetic LLC"
+    for private in (EIN, KEY, "private@example.invalid", "Never disclose", "annual_revenue"):
+        assert private not in fingerprint + result
 
 
 @pytest.mark.parametrize(("code", "expected"), [("541330", "541330"), ("999999", None)])
@@ -186,12 +327,12 @@ def test_public_prefill_limits_trusted_source_and_reopens_after_a_minute(route, 
     assert response.status_code == 429
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["retry-after"] == "60"
-    assert lookup.await_count == 6
+    assert lookup.await_count == 1
 
     now[0] += 60
     response = client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "2001:db8:0:1::99"})
     assert response.status_code == 200
-    assert lookup.await_count == 7
+    assert lookup.await_count == 1
 
 
 def test_public_prefill_caps_bursts_across_rotating_sources(route, monkeypatch):
@@ -202,7 +343,7 @@ def test_public_prefill_caps_bursts_across_rotating_sources(route, monkeypatch):
             PATH, json={"ein": EIN}, headers={"X-Forwarded-For": f"198.51.100.{index}"}
         )
         assert response.status_code == (200 if index <= 30 else 429)
-    assert lookup.await_count == 30
+    assert lookup.await_count == 1
 
 
 def test_public_prefill_global_daily_budget_is_independent_of_source(route, monkeypatch):
@@ -219,11 +360,11 @@ def test_public_prefill_global_daily_budget_is_independent_of_source(route, monk
     limited = client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "198.51.100.44"})
     assert limited.status_code == 429
     assert limited.headers["retry-after"] == str(86400 - 61)
-    assert lookup.await_count == 2
+    assert lookup.await_count == 1
 
     now[0] = 86500.0
     assert client.post(PATH, json={"ein": EIN}, headers={"X-Forwarded-For": "198.51.100.44"}).status_code == 200
-    assert lookup.await_count == 3
+    assert lookup.await_count == 1
 
 
 def address(labels, line1="123 Sample St"):

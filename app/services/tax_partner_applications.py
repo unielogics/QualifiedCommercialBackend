@@ -27,7 +27,7 @@ from app.models.tax_partner_application import (
     TaxPartnerStagedFile as File,
 )
 from app.schemas.tax_partner_application import CONSENT_TEXT, CONSENT_VERSION, ApplicationFields
-from app.services import middesk_prefill
+from app.services import middesk_prefill, middesk_prefill_cache
 from app.services import partner_workspace as partners
 from app.services import tax_application_storage as storage
 from app.services.tax_application_prefill import document_category
@@ -276,9 +276,9 @@ async def business_prefill(db, user, draft_id, payload):
         return middesk_prefill.PrefillResult(status="unavailable")
 
     authority_id = authority.id
-    result = await middesk_prefill.lookup(payload.ein.replace("-", ""), key)
+    result = await middesk_prefill_cache.lookup_cached(db, payload.ein.replace("-", ""), key, firm_id=row.company_id)
 
-    # Consent, membership, or the draft can change while the provider responds.
+    # Recheck access and revision after either a cache hit or a provider lookup.
     from app.models.user import User
 
     actor = await db.get(User, user_id, populate_existing=True)
