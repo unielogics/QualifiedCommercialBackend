@@ -92,6 +92,8 @@ class VerifyUccRequest(BaseModel):
 
 
 class VerifyUccFiling(BaseModel):
+    loan_principal_amount_cents: int | None = Field(default=None, strict=True, ge=0, le=9007199254740991)
+    liability_cents: int | None = Field(default=None, strict=True, ge=0, le=9007199254740991)
     filing_number: str | None = None
     status: str | None = None
     state: str | None = None

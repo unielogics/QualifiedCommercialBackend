@@ -9,9 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.deps import CurrentUser
 from app.enums import Role
+from app.schemas.middesk_ucc_tracking import UccTrackingRead, UccTrackingWrite
 from app.schemas.middesk_verify import VerifyAccessRequest, VerifyRead, VerifyRequest, VerifyRunRead
 from app.schemas.middesk_verify_research import VerifyOrdersRequest, VerifyUccRequest
 from app.services import application_profiles as profiles
+from app.services import middesk_ucc_tracking
 from app.services import middesk_verify as service
 
 router = APIRouter(prefix="/application-profiles", tags=["middesk-verify"])
@@ -107,3 +109,21 @@ async def download_verify_report(profile_id: UUID, run_id: UUID, user: CurrentUs
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.get("/{profile_id}/middesk/production/ucc-tracking", response_model=UccTrackingRead)
+async def read_ucc_tracking(profile_id: UUID, user: CurrentUser, db: Db, response: Response):
+    _staff(user)
+    response.headers["Cache-Control"] = "private, no-store"
+    return await middesk_ucc_tracking.read(db, profile_id, user)
+
+
+@router.put("/{profile_id}/middesk/production/ucc-tracking/{filing_key}", response_model=UccTrackingRead)
+async def save_ucc_tracking(
+    profile_id: UUID, filing_key: str, payload: UccTrackingWrite, user: CurrentUser, db: Db, response: Response,
+):
+    _staff(user)
+    response.headers["Cache-Control"] = "private, no-store"
+    result = await middesk_ucc_tracking.save(db, profile_id, user, filing_key, payload)
+    await db.commit()
+    return result

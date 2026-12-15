@@ -49,6 +49,7 @@ class FundingProgramCatalog(TimestampMixin, Base):
     aliases: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
     )
+    new_loan_ucc: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     display_order: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )

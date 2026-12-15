@@ -4,7 +4,37 @@ import json
 
 import pytest
 
+from app.services.middesk_verify_evidence import ucc_result
 from app.services.middesk_verify_products import product_results
+
+
+def test_ucc_summary_never_links_by_truncated_reference():
+    entry = {
+        "type": "ucc", "file_number": "A" * 81, "status_category": "active",
+        "secured_parties": [{"organization_name": "Fictional Advance LLC"}],
+    }
+    result = ucc_result({"status": "completed"}, {"id": "this", "liens": [entry]})
+    filing = result["filings"][0]
+    assert filing["filing_number"] is None
+    assert filing["secured_parties"] == ["Fictional Advance LLC"]
+    assert filing["status"] == "active"
+
+
+def test_ucc_summary_preserves_only_reported_amounts_for_this_business():
+    liens = [
+        {"type": "ucc", "file_number": "1", "loan_principal_amount_cents": 105051, "liability_cents": 0},
+        {"type": "ucc", "file_number": "2"},
+        {"type": "ucc", "file_number": "3", "loan_principal_amount_cents": True, "liability_cents": -5},
+        {"type": "ucc", "file_number": "4", "loan_principal_amount_cents": 102.5, "liability_cents": 2**53},
+        {"type": "ucc", "file_number": "5", "business_id": "other", "liability_cents": 123},
+        {"type": "federal", "liability_cents": 123},
+    ]
+    result = ucc_result({"status": "completed"}, {"id": "this", "liens": liens})
+    assert [(f["filing_number"], f["loan_principal_amount_cents"], f["liability_cents"])
+            for f in result["filings"]] == [
+        ("1", 105051, 0), ("2", None, None), ("3", None, None), ("4", None, None)
+    ]
+
 
 
 def _fields(record):
