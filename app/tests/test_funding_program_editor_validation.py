@@ -140,6 +140,7 @@ async def test_catalog_update_records_a_deterministic_reason_when_note_is_omitte
         name="Test program",
         short_description=None,
         display_order=10,
+        new_loan_ucc=True,
     )
     db = SimpleNamespace(add=Mock())
 
@@ -152,6 +153,8 @@ async def test_catalog_update_records_a_deterministic_reason_when_note_is_omitte
 
     activity = db.add.call_args.args[0]
     assert activity.payload["reason"] == "Program details and availability updated"
+    assert activity.payload["before"]["new_loan_ucc"] is True
+    assert activity.payload["new_loan_ucc"] is True
 
 
 def test_explicit_review_note_is_normalized_and_preserved_for_audit() -> None:

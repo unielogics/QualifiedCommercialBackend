@@ -521,6 +521,17 @@ async def public_catalog(db: AsyncSession) -> list[PublicFundingProgramCatalogIt
     ]
 
 
+async def new_loan_ucc_by_program(db: AsyncSession) -> dict[str, bool]:
+    """Current staff planning settings. A missing key means no decision was recorded."""
+    rows = await db.execute(
+        select(FundingProgramCatalog.program_key, FundingProgramCatalog.new_loan_ucc).where(
+            FundingProgramCatalog.status == "active",
+            FundingProgramCatalog.new_loan_ucc.is_not(None),
+        )
+    )
+    return {key: value for key, value in rows}
+
+
 async def admin_catalog(db: AsyncSession) -> list[FundingProgramCatalogItem]:
     rows = await catalog_rows(db, include_retired=True)
     program_ids = [row.id for row in rows]
@@ -584,6 +595,7 @@ async def admin_catalog(db: AsyncSession) -> list[FundingProgramCatalogItem]:
                 short_description=row.short_description,
                 aliases=list(row.aliases or []),
                 display_order=row.display_order,
+                new_loan_ucc=row.new_loan_ucc,
                 status=row.status,
                 scopes=[
                     FundingProgramScopeRead.model_validate(item) for item in scopes.get(row.id, [])
@@ -791,6 +803,7 @@ async def create_program(
         short_description=(payload.short_description or "").strip() or None,
         aliases=list(dict.fromkeys(payload.aliases)),
         display_order=payload.display_order,
+        new_loan_ucc=payload.new_loan_ucc,
         created_by_user_id=user.id,
     )
     db.add(row)
@@ -802,7 +815,7 @@ async def create_program(
             actor_label="super_admin",
             kind="funding_program.created",
             summary=f"Created funding program {row.name}",
-            payload={"program_key": row.program_key},
+            payload={"program_key": row.program_key, "new_loan_ucc": row.new_loan_ucc},
         )
     )
     return row
@@ -818,6 +831,7 @@ async def update_program(
         "name": program.name,
         "short_description": program.short_description,
         "display_order": program.display_order,
+        "new_loan_ucc": program.new_loan_ucc,
     }
     if payload.name is not None:
         program.name = payload.name.strip()
@@ -825,6 +839,8 @@ async def update_program(
         program.short_description = (payload.short_description or "").strip() or None
     if payload.display_order is not None:
         program.display_order = payload.display_order
+    if "new_loan_ucc" in payload.model_fields_set:
+        program.new_loan_ucc = payload.new_loan_ucc
     if payload.scopes is not None:
         await _replace_scopes(db, program, payload.scopes)
     db.add(
@@ -836,6 +852,7 @@ async def update_program(
             payload={
                 "program_key": program.program_key,
                 "before": before,
+                "new_loan_ucc": program.new_loan_ucc,
                 "reason": _audit_reason(
                     payload.reason,
                     "Program details and availability updated",

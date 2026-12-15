@@ -23,6 +23,7 @@ from app.schemas.financing_plan import (
 )
 from app.services import application_profiles, financial_cockpit, servicing_portfolio
 from app.services.financial_workspace import lock_financial_profile
+from app.services.funding_programs import new_loan_ucc_by_program
 from app.services.loan_schedule import build_schedule
 from app.services.local_time import firm_today
 
@@ -69,6 +70,7 @@ async def _record(db, profile, user, row, state):
         versions={key: state.versions[key] for key in state.loans},
         decisions=state.decisions,
         payoffs=state.payoffs,
+        new_loan_ucc_by_program=await new_loan_ucc_by_program(db),
         servicing=[
             ServicedLoan(
                 id=item["id"],

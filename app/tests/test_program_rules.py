@@ -124,6 +124,7 @@ async def test_catalog_patch_can_explicitly_clear_short_description() -> None:
         name="Working capital",
         short_description="Outdated",
         display_order=10,
+        new_loan_ucc=True,
     )
     db = SimpleNamespace(add=Mock())
 

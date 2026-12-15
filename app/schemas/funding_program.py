@@ -5,7 +5,7 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 from app.schemas.requirement_review import DocumentReviewChecks
 
@@ -216,6 +216,7 @@ class FundingProgramCatalogItem(BaseModel):
     short_description: str | None = None
     aliases: list[str] = Field(default_factory=list)
     display_order: int
+    new_loan_ucc: bool | None = None
     status: Literal["active", "retired"]
     scopes: list[FundingProgramScopeRead] = Field(default_factory=list)
     published_version: FundingProgramVersionRead | None = None
@@ -347,6 +348,7 @@ class FundingProgramCreate(BaseModel):
     short_description: str | None = Field(default=None, max_length=1000)
     aliases: list[str] = Field(default_factory=list, max_length=20)
     display_order: int = Field(default=100, ge=0, le=10000)
+    new_loan_ucc: StrictBool | None = None
     scopes: list[FundingProgramScopeWrite] = Field(min_length=1, max_length=20)
     confirmed: Literal[True]
 
@@ -509,6 +511,7 @@ class FundingProgramScopePatch(_OptionalReviewReason):
     name: str | None = Field(default=None, min_length=2, max_length=160)
     short_description: str | None = Field(default=None, max_length=1000)
     display_order: int | None = Field(default=None, ge=0, le=10000)
+    new_loan_ucc: StrictBool | None = None
     scopes: list[FundingProgramScopeWrite] | None = Field(default=None, min_length=1, max_length=20)
     confirmed: Literal[True]
 
@@ -522,7 +525,7 @@ class FundingProgramScopePatch(_OptionalReviewReason):
     @model_validator(mode="after")
     def _has_change(self) -> FundingProgramScopePatch:
         if not self.model_fields_set.intersection(
-            {"name", "short_description", "display_order", "scopes"}
+            {"name", "short_description", "display_order", "new_loan_ucc", "scopes"}
         ):
             raise ValueError("At least one catalog field must change")
         return self

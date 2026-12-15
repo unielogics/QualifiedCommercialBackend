@@ -141,6 +141,7 @@ class FinancingRecord(_Model):
     payoffs: dict[str, SavedPayoff]
     updated_at: datetime | None
     servicing: list[ServicedLoan]
+    new_loan_ucc_by_program: dict[str, bool] = Field(default_factory=dict)
 
 
 class FinancingHistoryEntry(_Model):

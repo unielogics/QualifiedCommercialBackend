@@ -197,12 +197,25 @@ def provider_order_id(order: dict) -> str | None:
     return None
 
 
+def _reported_cents(value: object) -> int | None:
+    # Preserve zero and reject floats, booleans, or values unsafe for JSON clients.
+    return value if type(value) is int and 0 <= value <= 9007199254740991 else None
+
+
 def _filing(row):
     documents = row.get("documents")
+    # A truncated number could incorrectly match a different debt link on refresh.
+    number = _text(row.get("file_number"), 81)
     return {
-        "filing_number": _text(row.get("file_number"), 80), "status": _text(row.get("status"), 80),
+        "loan_principal_amount_cents": _reported_cents(row.get("loan_principal_amount_cents")),
+        "liability_cents": _reported_cents(row.get("liability_cents")),
+        "filing_number": number if number and len(number) <= 80 else None,
+        "status": _text(row.get("status"), 80) or _text(row.get("status_category"), 80),
         "state": _state(row.get("state")), "filing_date": _date(row.get("filing_date")), "lapse_date": _date(row.get("lapse_date")),
-        "secured_parties": _strings(_text(party.get("name")) for party in _rows(row.get("secured_parties"), 20)),
+        "secured_parties": _strings(
+            _text(party.get("name")) or _text(party.get("organization_name"))
+            for party in _rows(row.get("secured_parties"), 20)
+        ),
         "collateral": _text(row.get("collateral"), 500), "collateral_type": _text(row.get("collateral_type"), 120),
         "document_count": len(documents) if isinstance(documents, list) else 0,
     }
