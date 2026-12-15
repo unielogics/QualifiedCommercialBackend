@@ -3,6 +3,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -38,6 +39,8 @@ async def pilot(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(service, "get_settings", lambda: settings)
     monkeypatch.setattr(provider, "get_settings", lambda: settings)
+    # This fixture omits the staff and alert tables covered by test_middesk_verify_alerts.
+    monkeypatch.setattr("app.services.middesk_verify_alerts.notify_completion", AsyncMock())
     data = {
         "object": "business", "id": str(business), "external_id": f"qc-verify-{run}",
         "status": "in_review", "name": "Example Co",
@@ -142,6 +145,7 @@ async def test_six_selections_five_orders_then_refresh_and_replay(pilot):
     response = await task
     assert response.headers["cache-control"] == "private, no-store"
     assert all(row["status"] == "pending" for row in results(response).values())
+    assert response.json()["sync"]["state"] == "pending" and response.json()["sync"]["next_sync_at"]
     assert len(pilot.posted) == 5
     assert {"product": "website", "subproducts": ["web_analysis", "industry_classification"]} in pilot.posted
     for key in ("tax_liens", "ucc_liens", "litigations", "bankruptcies"):

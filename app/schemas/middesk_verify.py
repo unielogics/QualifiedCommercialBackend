@@ -85,7 +85,14 @@ class VerifyFinding(BaseModel):
     label: str
 
 
+class VerifySyncRead(BaseModel):
+    state: Literal["pending", "retrying", "complete", "attention"]
+    last_synced_at: datetime | None
+    next_sync_at: datetime | None
+
+
 class VerifyRunRead(BaseModel):
+    sync: VerifySyncRead | None = None
     id: UUID
     provider_business_id: UUID | None = None
     status: VerifyStatus

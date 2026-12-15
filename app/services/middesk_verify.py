@@ -34,6 +34,7 @@ from app.schemas.middesk_verify import (
 from app.schemas.middesk_verify_research import VerifyOrdersRequest
 from app.services import middesk_verify_evidence as evidence
 from app.services import middesk_verify_orders as orders
+from app.services import middesk_verify_sync as sync
 from app.services.business_profile import of_intake, save_desk_address, sync_linked_bucket_name
 from app.services.middesk_verify_client import (
     PRODUCT,
@@ -210,6 +211,7 @@ def read_run(
             ucc = {**ucc, "status": "submission_unconfirmed"}
     return VerifyRunRead(
         id=run.id,
+        sync=sync.describe(run),
         provider_business_id=run.provider_business_id,
         details=research.get("details"),
         ucc=ucc,
@@ -386,7 +388,10 @@ async def start(
     await db.commit()
     try:
         data = await MiddeskVerifyClient().create(business, f"qc-verify-{run.id}")
-        apply_result(run, data)
+        await sync.save_snapshot(db, run, data)
+        if run.status in FINAL:
+            # Immediate Verify responses lack the separate connections endpoint.
+            sync.schedule(run, immediate=True)
     except VerifyProviderError as exc:
         run.status = "failed" if exc.rejected else "submission_unconfirmed"
     await db.commit()
@@ -413,24 +418,10 @@ async def refresh(db: AsyncSession, profile_id: UUID, run_id: UUID) -> VerifyRun
     if run.provider_business_id is None:
         return read_run(run)
     try:
-        client = MiddeskVerifyClient()
-        data = await client.retrieve(run.provider_business_id)
-        _association(run, data)
-        data = await orders.enrich(client, run.provider_business_id, data)
-        apply_result(run, data)
+        data, connections = await sync.fetch(run)
+        await sync.save_snapshot(db, run, data, connections)
     except VerifyProviderError:
         raise HTTPException(502, "Middesk could not refresh this verification. Try again shortly.") from None
-    research = run.research or {}
-    if run.status in FINAL and research.get("details") is not None:
-        try:
-            connections = await client.connections(run.provider_business_id)
-        except VerifyProviderError:
-            # Account permissions or a provider error can limit connections independently of Verify.
-            pass
-        else:
-            run.research = {
-                **research, "details": {**research["details"], **evidence.connections_for(connections)},
-            }
     await db.commit()
     await db.refresh(run)
     return read_run(run)
@@ -458,7 +449,7 @@ async def start_orders(
         if run.provider_updated_at and updated and _aware(run.provider_updated_at) > updated:
             raise VerifyProviderError()
         data = await orders.enrich(client, business_id, data, checking_web=any(key in orders.WEB for key in requested))
-        apply_result(run, data)
+        await sync.save_snapshot(db, run, data)
     except VerifyProviderError:
         raise HTTPException(502, "Middesk could not confirm the current orders. Refresh and try again.") from None
 
@@ -491,7 +482,7 @@ async def start_orders(
                 timestamp = _provider_timestamp(updated_data)
                 if run.provider_updated_at and timestamp and _aware(run.provider_updated_at) > timestamp:
                     raise VerifyProviderError()
-                apply_result(run, updated_data)
+                await sync.save_snapshot(db, run, updated_data)
                 # A provider-side rule might have created an order on update.
                 states = run.research["product_states"]
                 eligible = [key for key in eligible if states[key]["can_request"] and not orders.claimed(run, key)]
@@ -505,11 +496,13 @@ async def start_orders(
     # Serialize all order paths on the same PostgreSQL row. Persist the entire
     # selection before dispatch so even a lost response cannot repeat a charge.
     orders.reserve(run, eligible, user_id)
+    sync.schedule(run)
     await db.commit()
     groups = orders.groups(eligible)
     results = await asyncio.gather(*(orders.place(client, business_id, group) for group in groups))
     run = await _load_run(db, profile_id, run_id, lock=True)
     orders.reconcile(run, dict(zip(groups, results, strict=True)))
+    sync.schedule(run, immediate=any(status == "complete" for _, status in results))
     await db.commit()
     await db.refresh(run)
     return read_run(run)
