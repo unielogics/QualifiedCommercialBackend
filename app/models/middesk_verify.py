@@ -3,11 +3,38 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, ForeignKey, String, UniqueConstraint, Uuid
+from sqlalchemy import (
+    JSON,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    String,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
 from app.models._mixins import TimestampMixin
+
+
+class MiddeskVerifyAccess(Base):
+    """Per-file production access. Neither side of a grant can be reassigned."""
+
+    __tablename__ = "middesk_verify_access"
+    __table_args__ = (UniqueConstraint("intake_id", name="uq_middesk_verify_access_intake"),)
+
+    profile_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("application_profiles.id", ondelete="RESTRICT"), primary_key=True
+    )
+    intake_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("public_underwriting_intakes.id", ondelete="RESTRICT"), nullable=False
+    )
+    enabled_by_user_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    enabled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
 class MiddeskVerifyRun(TimestampMixin, Base):

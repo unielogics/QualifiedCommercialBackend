@@ -17,7 +17,8 @@ from app.db import get_db
 from app.deps import get_current_user
 from app.enums import Role
 from app.models.bucket import Bucket
-from app.models.middesk_verify import MiddeskVerifyRun
+from app.models.middesk_sandbox import MiddeskSandboxRun
+from app.models.middesk_verify import MiddeskVerifyAccess, MiddeskVerifyRun
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.routers import middesk_verify as routes
 from app.services import middesk_verify as service
@@ -104,7 +105,7 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
 ):
     profile_id, _settings = configured
     operator = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
-    profile = SimpleNamespace(id=profile_id, intake_id=uuid4())
+    profile = SimpleNamespace(id=profile_id, intake_id=uuid4(), dealer_id=None)
     bucket_id = uuid4()
     business_id = uuid4()
     calls = []
@@ -118,7 +119,9 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
     original_state = {"business_profile": declared, "desk_facts": {"industry": "other"}, "independent_fact": True}
 
     async def load_profile(db, requested_id, user):
-        assert requested_id == profile_id and user is operator
+        assert user is operator
+        if requested_id != profile_id:
+            return SimpleNamespace(id=requested_id, dealer_id=None, intake_id=None)
         return profile
 
     def respond(request):
@@ -188,6 +191,8 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
 
     try:
         async with engine.begin() as connection:
+            await connection.run_sync(MiddeskVerifyAccess.__table__.create)
+            await connection.run_sync(MiddeskSandboxRun.__table__.create)
             await connection.run_sync(MiddeskVerifyRun.__table__.create)
             await connection.run_sync(PublicUnderwritingIntake.__table__.create)
             await connection.run_sync(Bucket.__table__.create)
@@ -220,6 +225,7 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
             revision = state.json()["identity_revision"]
             assert len(revision) == 64
             assert state.json() == {
+                "intake_id": str(profile.intake_id),
                 "enabled": True, "products_enabled": True, "block_reason": None,
                 "business": {
                     "legal_name": None if missing_name else BUSINESS["legal_name"],
@@ -340,7 +346,7 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
 async def test_ucc_search_reuses_verify_and_keeps_exactly_one_reviewed_order(configured, monkeypatch, tmp_path, outcome):
     profile_id, _settings = configured
     operator = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
-    profile = SimpleNamespace(id=profile_id, intake_id=uuid4())
+    profile = SimpleNamespace(id=profile_id, intake_id=uuid4(), dealer_id=None)
     business_id, run_id, order_id = uuid4(), uuid4(), uuid4()
     provider_path = f"/v1/businesses/{business_id}"
     requests = []
@@ -434,6 +440,8 @@ async def test_ucc_search_reuses_verify_and_keeps_exactly_one_reviewed_order(con
 
     try:
         async with engine.begin() as connection:
+            await connection.run_sync(MiddeskVerifyAccess.__table__.create)
+            await connection.run_sync(MiddeskSandboxRun.__table__.create)
             await connection.run_sync(MiddeskVerifyRun.__table__.create)
         async with session.begin() as db:
             db.add(MiddeskVerifyRun(id=run_id, profile_id=profile_id, requested_by_user_id=operator.id,

@@ -7,17 +7,20 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.dealer_os.models import DealerBusiness
 from app.models.application_profile import ApplicationProfile
 from app.models.bucket import Bucket
-from app.models.middesk_verify import MiddeskVerifyRun
+from app.models.middesk_sandbox import MiddeskSandboxRun
+from app.models.middesk_verify import MiddeskVerifyAccess, MiddeskVerifyRun
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.schemas.middesk_verify import (
     ADDRESS_FIELDS,
+    VerifyActivation,
     VerifyAddress,
     VerifyAddressDefaults,
     VerifyBlock,
@@ -25,6 +28,7 @@ from app.schemas.middesk_verify import (
     VerifyIdentity,
     VerifyRead,
     VerifyRequest,
+    VerifyRestriction,
     VerifyRunRead,
 )
 from app.schemas.middesk_verify_research import VerifyOrdersRequest
@@ -46,18 +50,25 @@ TASK_STATUS = {"success": "match", "warning": "review", "failure": "no_match"}
 SEVERITY = {"match": 0, "review": 1, "no_match": 2}
 
 
-def configuration_issue(profile_id: UUID) -> VerifyBlock | None:
-    settings = get_settings()
+def _profile_ids(value: str) -> set[UUID] | None:
     try:
-        profile_ids = {UUID(value.strip()) for value in settings.middesk_verify_profile_ids.split(",") if value.strip()}
+        return {UUID(item.strip()) for item in value.split(",") if item.strip()}
     except ValueError:
-        profile_ids = set()
-    if profile_id not in profile_ids:
+        return None
+
+
+def configuration_issue(profile_id: UUID, *, granted: bool = False) -> VerifyBlock | None:
+    settings = get_settings()
+    listed = _profile_ids(settings.middesk_verify_profile_ids)
+    sandbox = _profile_ids(settings.middesk_sandbox_profile_ids)
+    if listed is None or sandbox is None or profile_id in sandbox:
         return "pilot_file_required"
     if not settings.middesk_verify_enabled:
         return "production_disabled"
     if not production_key(settings):
         return "credential_required"
+    if not granted and profile_id not in listed:
+        return "pilot_file_required"
     return None
 
 
@@ -90,6 +101,90 @@ def _read_identity(intake: PublicUnderwritingIntake | None) -> VerifyIdentity | 
         return VerifyIdentity(legal_name=legal_name, address_defaults=values or None)
     except ValidationError:
         return None
+
+
+def _restricted(reason: VerifyRestriction) -> VerifyRead:
+    return VerifyRead(block_reason="pilot_file_required", activation=VerifyActivation(state="restricted", reason=reason))
+
+
+async def access_block(
+    db: AsyncSession, profile: ApplicationProfile, *, admin: bool, lock: bool = False,
+) -> VerifyRead | None:
+    """Apply the same master, file and lineage checks to reads and every order path."""
+    sandbox = _profile_ids(get_settings().middesk_sandbox_profile_ids)
+    if sandbox and profile.id in sandbox:
+        # The dashboard uses the unadorned pilot block to load the sandbox panel.
+        return VerifyRead(block_reason="pilot_file_required")
+    issue = configuration_issue(profile.id)
+    if issue in {"production_disabled", "credential_required"}:
+        return VerifyRead(block_reason=issue)
+    if issue and configuration_issue(profile.id, granted=True):
+        return _restricted("configuration")  # Malformed configuration can never be overridden.
+    if lock and issue and profile.intake_id is not None:
+        # A relink or second admin must wait until the grant or order claim is durable.
+        await db.refresh(profile, with_for_update=True)
+    if profile.dealer_id is not None:
+        active = select(DealerBusiness.id).where(
+            DealerBusiness.id == profile.dealer_id, DealerBusiness.is_training.is_(False),
+            DealerBusiness.archived_at.is_(None),
+        )
+        if await db.scalar(active.with_for_update() if lock else active) is None:
+            return _restricted("dealer")
+    if issue and profile.intake_id is not None:
+        # Legacy handoffs can predate the profile's direct dealer link.
+        handoff = select(DealerBusiness.id).where(
+            DealerBusiness.handoff_intake_id == profile.intake_id,
+            or_(DealerBusiness.is_training.is_(True), DealerBusiness.archived_at.is_not(None)),
+        )
+        if await db.scalar(handoff) is not None:
+            return _restricted("dealer")
+    if await db.scalar(select(MiddeskSandboxRun.id).where(MiddeskSandboxRun.profile_id == profile.id).limit(1)):
+        return _restricted("sandbox_history")
+    grants = (await db.scalars(select(MiddeskVerifyAccess).where(or_(
+        MiddeskVerifyAccess.profile_id == profile.id, MiddeskVerifyAccess.intake_id == profile.intake_id,
+    )))).all()
+    if any(row.profile_id != profile.id or row.intake_id != profile.intake_id for row in grants):
+        return _restricted("relinked")
+    if not issue:
+        # Operator-configured files retain access to historical receipts.
+        return None
+    intake = await _load_intake(db, profile, lock=lock)
+    if intake is None:
+        return VerifyRead(block_reason=issue, activation=VerifyActivation(state="intake_required"))
+    if intake.archived_at is not None or intake.delete_requested_at is not None:
+        return _restricted("archived")
+    if grants:
+        return None
+    return VerifyRead(
+        block_reason=issue,
+        activation=VerifyActivation(state="can_enable" if admin else "admin_required", intake_id=intake.id),
+        business=_read_identity(intake),
+    )
+
+
+async def enable_access(
+    db: AsyncSession, profile: ApplicationProfile, user_id: UUID, intake_id: UUID,
+) -> VerifyRead:
+    """Grant only the reviewed profile/intake pair. Never place an order or save identity data."""
+    block = await access_block(db, profile, admin=True, lock=True)
+    if profile.intake_id != intake_id:
+        raise HTTPException(409, "The linked intake changed. Reopen this file.")
+    if block:
+        if block.block_reason in {"production_disabled", "credential_required"}:
+            raise HTTPException(503, "Live Middesk verification is unavailable.")
+        if not block.activation or block.activation.state != "can_enable":
+            raise HTTPException(409, "Live Middesk verification cannot be enabled for this file.")
+        # PostgreSQL serializes requests on the profile lock. The unique constraints
+        # are a second guard against a concurrent claim through either side.
+        try:
+            async with db.begin_nested():
+                db.add(MiddeskVerifyAccess(profile_id=profile.id, intake_id=intake_id, enabled_by_user_id=user_id))
+                await db.flush()
+        except IntegrityError:
+            grant = await db.get(MiddeskVerifyAccess, profile.id)
+            if grant is None or grant.intake_id != intake_id:
+                raise HTTPException(409, "The file access changed. Reopen this file.") from None
+    return await read(db, profile, can_save_name=True)
 
 
 def digest(business: VerifyBusiness | VerifyIdentity) -> str:
@@ -134,10 +229,15 @@ async def read(db: AsyncSession, profile: ApplicationProfile, *, can_save_name: 
     run = await db.scalar(select(MiddeskVerifyRun).where(MiddeskVerifyRun.profile_id == profile.id))
     if run is not None:
         return VerifyRead(enabled=True, products_enabled=True, run=read_run(run))
-    business = _read_identity(await _load_intake(db, profile))
+    intake = await _load_intake(db, profile)
+    if intake is None:
+        return VerifyRead(block_reason="business_identity_required", activation=VerifyActivation(state="intake_required"))
+    business = _read_identity(intake)
     if business is None or (business.legal_name is None and not can_save_name):
-        return VerifyRead(enabled=False, block_reason="business_identity_required")
-    return VerifyRead(enabled=True, products_enabled=True, business=business, identity_revision=digest(business))
+        return VerifyRead(block_reason="business_identity_required", business=business, intake_id=intake.id)
+    return VerifyRead(
+        enabled=True, products_enabled=True, business=business, identity_revision=digest(business), intake_id=intake.id,
+    )
 
 
 def _association(run: MiddeskVerifyRun, data: dict) -> UUID:
