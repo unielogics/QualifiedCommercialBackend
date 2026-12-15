@@ -195,6 +195,9 @@ def reconcile(run: MiddeskVerifyRun, receipts: dict[tuple[str, ...], tuple[str |
     claims = dict(research["order_claims"])
     states = dict(research["product_states"])
     for group, (order_id, status) in receipts.items():
+        # An immediate completion receipt has no evidence. Wait for the business GET.
+        if status == "complete":
+            status = "pending"
         for key in group:
             if claims[key].get("order_id"):
                 continue  # A concurrent refresh already saw the order and its results.

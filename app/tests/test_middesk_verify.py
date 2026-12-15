@@ -4,6 +4,7 @@ import asyncio
 import json
 from copy import deepcopy
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -48,6 +49,8 @@ def configured(monkeypatch):
     )
     monkeypatch.setattr(service, "get_settings", lambda: settings)
     monkeypatch.setattr(provider, "get_settings", lambda: settings)
+    # This fixture omits the staff and alert tables covered by test_middesk_verify_alerts.
+    monkeypatch.setattr("app.services.middesk_verify_alerts.notify_completion", AsyncMock())
     return profile_id, settings
 
 
@@ -286,6 +289,10 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
             run = create.json()
             expected_status = {"accepted": "pending", "timeout": "submission_unconfirmed", "rejected": "failed"}
             assert run["status"] == expected_status[provider_outcome]
+            if provider_outcome == "accepted":
+                assert run["sync"]["state"] == "pending" and run["sync"]["next_sync_at"]
+            else:
+                assert run["sync"] is None
             assert run["suggested_products"] == request.get("products", [])
             assert run["business_address_saved"] is legacy_address
             assert run["business_name_saved"] is missing_name
@@ -321,7 +328,7 @@ async def test_review_order_and_refresh_use_only_the_exact_saved_identity(
                     ("POST", "/v1/businesses"), ("GET", f"/v1/businesses/{business_id}"),
                     ("GET", f"/v1/businesses/{business_id}/connections"),
                     ("GET", f"/v1/businesses/{business_id}"),
-                    ("GET", f"/v1/businesses/{business_id}/connections"),
+                    # The stale pending response must not trigger another connections fetch.
                     ("GET", f"/v1/businesses/{business_id}/pdf"),
                 ]
         async with session() as db:

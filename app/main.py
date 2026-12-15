@@ -106,6 +106,7 @@ from app.routers import (
     meta,
     middesk_sandbox,
     middesk_verify,
+    middesk_verify_webhook,
     notifications,
     operating_plan,
     operator_files,
@@ -460,5 +461,6 @@ for r in [
     middesk_sandbox.router,
     middesk_sandbox.webhook_router,
     middesk_verify.router,
+    middesk_verify_webhook.router,
 ]:
     app.include_router(r, prefix=api_prefix, dependencies=[Depends(blueprint_capability_guard)])

@@ -15,7 +15,12 @@ def _preserve_provider_key_blanks(source):
     unfiltered = copy(source)
     unfiltered.env_ignore_empty = False
     values = unfiltered._load_env_vars()
-    for field in ("quidity_flex_api_key", "middesk_production_key", "middesk_verify_api_key"):
+    for field in (
+        "quidity_flex_api_key",
+        "middesk_production_key",
+        "middesk_verify_api_key",
+        "middesk_production_webhook_secret",
+    ):
         name = source.env_prefix + field
         if not source.case_sensitive:
             name = name.lower()
@@ -57,6 +62,7 @@ class Settings(BaseSettings):
     middesk_verify_enabled: bool = False
     middesk_verify_profile_ids: str = ""
     middesk_verify_api_key: SecretStr | None = None
+    middesk_production_webhook_secret: SecretStr = SecretStr("")
 
     # Public UltraFlex business prefill.
     middesk_prefill_enabled: bool = False
