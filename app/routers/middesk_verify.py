@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.deps import CurrentUser
 from app.enums import Role
-from app.schemas.middesk_verify import VerifyRead, VerifyRequest, VerifyRunRead
+from app.schemas.middesk_verify import VerifyAccessRequest, VerifyRead, VerifyRequest, VerifyRunRead
 from app.schemas.middesk_verify_research import VerifyOrdersRequest, VerifyUccRequest
 from app.services import application_profiles as profiles
 from app.services import middesk_verify as service
@@ -25,21 +25,36 @@ def _staff(user) -> None:
 
 async def _scoped(db: AsyncSession, profile_id: UUID, user):
     _staff(user)
-    if issue := service.configuration_issue(profile_id):
-        if issue == "pilot_file_required":
+    profile = await profiles.load_profile(db, profile_id, user)
+    if block := await service.access_block(db, profile, admin=user.role == Role.SUPER_ADMIN, lock=True):
+        if block.block_reason == "pilot_file_required":
             raise HTTPException(404, "Live Middesk verification is unavailable for this file.")
         raise HTTPException(503, "Live Middesk verification is unavailable.")
-    return await profiles.load_profile(db, profile_id, user)
+    return profile
 
 
 @router.get("/{profile_id}/middesk/production", response_model=VerifyRead)
 async def read_verify(profile_id: UUID, user: CurrentUser, db: Db, response: Response):
     _staff(user)
     response.headers["Cache-Control"] = "private, no-store"
-    if issue := service.configuration_issue(profile_id):
-        return VerifyRead(enabled=False, block_reason=issue)
     profile = await profiles.load_profile(db, profile_id, user)
-    return await service.read(db, profile, can_save_name=user.role == Role.SUPER_ADMIN)
+    admin = user.role == Role.SUPER_ADMIN
+    if block := await service.access_block(db, profile, admin=admin):
+        return block
+    return await service.read(db, profile, can_save_name=admin)
+
+
+@router.post("/{profile_id}/middesk/production/access", response_model=VerifyRead)
+async def enable_verify(
+    profile_id: UUID, payload: VerifyAccessRequest, user: CurrentUser, db: Db, response: Response,
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    if user.role != Role.SUPER_ADMIN:
+        raise HTTPException(403, "Only a Super Admin can enable live verification.")
+    if not payload.confirmed:
+        raise HTTPException(422, "Confirm enabling live verification on this file.")
+    profile = await profiles.load_profile(db, profile_id, user)
+    return await service.enable_access(db, profile, user.id, payload.intake_id)
 
 
 @router.post("/{profile_id}/middesk/production/runs", response_model=VerifyRunRead)

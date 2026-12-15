@@ -53,7 +53,7 @@ class Settings(BaseSettings):
     # Production Middesk APIs use this credential. None permits legacy Prefill configuration.
     middesk_production_key: SecretStr | None = None
 
-    # Production Verify orders are explicitly enabled for a small file allowlist.
+    # Production Verify requires this master switch plus an explicit profile ID or a file-specific staff grant.
     middesk_verify_enabled: bool = False
     middesk_verify_profile_ids: str = ""
     middesk_verify_api_key: SecretStr | None = None

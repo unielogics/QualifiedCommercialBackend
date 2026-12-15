@@ -101,7 +101,25 @@ class VerifyRunRead(BaseModel):
     updated_at: datetime
 
 
+class VerifyAccessRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    intake_id: UUID
+    confirmed: bool = Field(strict=True)
+
+
+VerifyRestriction = Literal["configuration", "dealer", "sandbox_history", "relinked", "archived"]
+
+
+class VerifyActivation(BaseModel):
+    reason: VerifyRestriction | None = Field(default=None, exclude_if=lambda value: value is None)
+    state: Literal["can_enable", "admin_required", "intake_required", "restricted"]
+    intake_id: UUID | None = None
+
+
 class VerifyRead(BaseModel):
+    intake_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    activation: VerifyActivation | None = Field(default=None, exclude_if=lambda value: value is None)
     enabled: bool = False
     products_enabled: bool = False
     block_reason: VerifyBlock | None = None

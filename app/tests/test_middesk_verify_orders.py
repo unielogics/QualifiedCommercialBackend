@@ -14,7 +14,8 @@ from app.config import Settings
 from app.db import get_db
 from app.deps import get_current_user
 from app.enums import Role
-from app.models.middesk_verify import MiddeskVerifyRun
+from app.models.middesk_sandbox import MiddeskSandboxRun
+from app.models.middesk_verify import MiddeskVerifyAccess, MiddeskVerifyRun
 from app.routers import middesk_verify as routes
 from app.schemas.middesk_verify_research import PRODUCTS
 from app.services import middesk_verify as service
@@ -88,7 +89,7 @@ async def pilot(monkeypatch, tmp_path):
 
     async def load_profile(db, profile_id, operator):
         assert profile_id == profile and operator is user
-        return SimpleNamespace(id=profile)
+        return SimpleNamespace(id=profile, intake_id=None, dealer_id=None)
 
     monkeypatch.setattr(routes.profiles, "load_profile", load_profile)
     monkeypatch.setattr(service, "MiddeskVerifyClient", lambda: provider.MiddeskVerifyClient(transport=httpx.MockTransport(respond)))
@@ -105,6 +106,8 @@ async def pilot(monkeypatch, tmp_path):
     app.dependency_overrides[get_db] = database
     try:
         async with engine.begin() as connection:
+            await connection.run_sync(MiddeskVerifyAccess.__table__.create)
+            await connection.run_sync(MiddeskSandboxRun.__table__.create)
             await connection.run_sync(MiddeskVerifyRun.__table__.create)
         async with session.begin() as db:
             db.add(MiddeskVerifyRun(
