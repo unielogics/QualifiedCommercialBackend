@@ -112,6 +112,30 @@ async def test_live_receipt_required_and_projection_is_internal_only(db):
     assert await plaid_monitoring.bulk_monitoring(db, [profile], set()) == {}
 
 
+async def test_monitoring_ignores_deleted_handoff_and_keeps_a_live_one(db):
+    from app.services import application_profiles as profiles
+
+    staff = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
+    intake, _, _ = await _file(db)
+    stale_id = uuid4()
+    dealer = DealerBusiness(id=uuid4(), name="Synthetic dealer", handoff_intake_id=stale_id)
+    linked = DealerBusiness(id=uuid4(), name="Handed off", handoff_intake_id=intake.id)
+    db.add_all([dealer, linked])
+    item, _, _ = _bank(db, dealer, dealer=True)
+    item.update_mode_reason = "no_bank_accounts"
+    await db.flush()
+    rows = {row.dealer_id: row for row in await operator_files._dealer_rows(staff, db)}
+    assert rows[linked.id].intake_id == intake.id
+    assert rows[linked.id].linked_intake_ids == [intake.id]
+    row = rows[dealer.id]
+    assert row.intake_id is None and row.linked_intake_ids == []
+    await operator_files._decorate_pipeline_state([row], staff, db)
+    assert row.plaid_monitoring.status == "reconnect"
+    profile = await profiles.resolve_profile(db, "dealer", dealer.id, staff)
+    assert profile.dealer_id == dealer.id and profile.intake_id is None
+    assert dealer.handoff_intake_id == stale_id
+
+
 async def test_dealer_without_snapshot_and_no_cross_item_receipts(db):
     owner = DealerBusiness(id=uuid4(), name="Synthetic dealer")
     db.add(owner)
