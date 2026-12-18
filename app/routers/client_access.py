@@ -17,9 +17,9 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 
 from app.config import get_settings
 from app.db import get_db
@@ -35,7 +35,7 @@ from app.models.application_profile import ApplicationProfile
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
-from app.models.user_access import UserAccessEvent
+from app.models.user_access import UserAccessEvent, UserProductAccess
 from app.services import clerk as clerk_service
 from app.services import client_signins
 from app.services.application_profiles import resolve_profile
@@ -61,7 +61,9 @@ class ProductEntitlement(BaseModel):
 
 
 class AuditBusinessScope(BaseModel):
-    profile_id: UUID
+    # Some Audit clients predate ApplicationProfile. Their explicit
+    # dealer_user_id association remains independently selectable.
+    profile_id: UUID | None
     dealer_id: UUID | None = None
     business_name: str
     vertical: str
@@ -106,6 +108,13 @@ class ClientAccessDirectoryResponse(BaseModel):
     sources: list[str] = Field(default_factory=list)
 
 
+class ClientRights(BaseModel):
+    client_id: UUID
+    phone: str | None
+    account_types: list[ProductAccountType]
+    login_state: str
+
+
 class AccessHistoryItem(BaseModel):
     id: UUID
     action: str
@@ -129,7 +138,7 @@ class ClientAccessDetail(BaseModel):
 class ClientAccessInviteRequest(BaseModel):
     subject_kind: Literal["client", "intake"]
     subject_id: UUID
-    email: str
+    email: str = Field(max_length=320)
     name: str | None = None
     account_types: list[ProductAccountType]
     audit_profile_ids: list[UUID] = Field(default_factory=list)
@@ -156,6 +165,7 @@ class ClientAccessUpdateRequest(BaseModel):
     account_types: list[ProductAccountType]
     account_status: Literal["active", "suspended"] = "active"
     audit_profile_ids: list[UUID] = Field(default_factory=list)
+    audit_dealer_ids: list[UUID] = Field(default_factory=list)
     reason: str = Field(min_length=3, max_length=500)
 
     @field_validator("account_types")
@@ -173,6 +183,7 @@ class AccessMutationResult(BaseModel):
     clerk_synced: bool = False
     sessions_revoked: bool = False
     audit_scope_ids: list[UUID] = Field(default_factory=list)
+    audit_dealer_ids: list[UUID] = Field(default_factory=list)
 
 
 class AccessReasonRequest(BaseModel):
@@ -199,7 +210,7 @@ def _login_state(
         return "passcode" if signins.count else "no_login"
     if user.account_status == "suspended":
         return "suspended"
-    if user.clerk_id:
+    if user.clerk_id and not user.clerk_id.startswith("pending:"):
         return "active"
     if user.last_invite_status == "failed":
         return "invite_failed"
@@ -346,9 +357,21 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
     result: list[ClientAccessDirectoryRow] = []
     for client in clients:
         user = users.get(client.user_id) if client.user_id else None
-        subject_profiles = profiles_by_client.get(client.id, [])
+        user_dealers = dealers_by_user.get(user.id, []) if user else []
         subject_intakes = intakes_by_client.get(client.id, [])
+        # Granting Funding promotes an Audit-only login to a Client row.
+        # Continue to show its explicitly linked businesses, without moving
+        # their application profiles or adopting records by email.
+        subject_profiles = list({p.id: p for p in [
+            *profiles_by_client.get(client.id, []),
+            *(p for d in user_dealers for p in profiles_by_dealer.get(d.id, [])),
+            *(p for i in subject_intakes for p in profiles_by_intake.get(i.id, []) if not p.client_id),
+        ]}.values())
         businesses = profile_businesses(subject_profiles)
+        for dealer in user_dealers:
+            name = dealer.legal_name or dealer.name
+            if name and name not in businesses:
+                businesses.append(name)
         for intake in subject_intakes:
             if intake.business_name and intake.business_name not in businesses:
                 businesses.append(intake.business_name)
@@ -362,6 +385,8 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
             [
                 str(client.id), client.name or "", client.email or "", client.phone or "",
                 client.source_channel or "", *(businesses or []),
+                str(user.id) if user else "", user.email if user else "", user.name if user else "",
+                *(d.case_ref or "" for d in user_dealers),
                 *(str(p.id) for p in subject_profiles),
                 *(str(p.intake_id or "") for p in subject_profiles),
                 *(str(p.primary_bucket_id or "") for p in subject_profiles),
@@ -385,7 +410,6 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
         if normalized and normalized not in searchable:
             continue
         products = sorted(assigned_product_values(user)) if user else []
-        user_dealers = dealers_by_user.get(user.id, []) if user else []
         signins = client_signins.summary_for(
             bucket_ids=[
                 *(profile.primary_bucket_id for profile in subject_profiles),
@@ -447,7 +471,8 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
                 login_state=_login_state(user, signins),
                 account_types=[ProductAccountType(value) for value in products],
                 account_status=user.account_status if user else None,
-                file_count=len(subject_profiles) + len(unprofiled_intakes),
+                file_count=len(subject_profiles) + len(unprofiled_intakes)
+                + sum(not profiles_by_dealer.get(d.id) for d in user_dealers),
                 last_active_at=max(activity_candidates),
                 passcode_signin_count=signins.count,
                 room_pin_signin_count=signins.room_count,
@@ -556,7 +581,7 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
                 login_state=_login_state(external_user, signins),
                 account_types=[ProductAccountType(value) for value in products],
                 account_status=external_user.account_status,
-                file_count=len(subject_profiles),
+                file_count=len(assigned_dealers),
                 last_active_at=client_signins.latest(
                     external_user.last_seen_at or external_user.updated_at, signins.last_at
                 ),
@@ -594,6 +619,34 @@ def _matches_filters(
     return True
 
 
+@router.get("/client-rights", response_model=list[ClientRights])
+async def client_rights(
+    user: CurrentUser, db: AsyncSession = Depends(get_db),
+) -> list[ClientRights]:
+    """The super-admin Clients table needs every login, but no files or history."""
+    _require_super_admin(user)
+    rows = await db.execute(
+        select(Client.id, Client.phone, User)
+        .outerjoin(User, and_(
+            Client.user_id == User.id, User.deleted_at.is_(None), User.role.in_(tuple(_EXTERNAL_ROLES)),
+        ))
+        .options(
+            load_only(User.role, User.deleted_at, User.clerk_id, User.account_status, User.last_invite_status),
+            selectinload(User.product_accesses).load_only(UserProductAccess.product, UserProductAccess.enabled),
+        )
+        .order_by(Client.id)
+    )
+    return [
+        ClientRights(
+            client_id=client_id,
+            phone=phone,
+            account_types=sorted(assigned_product_values(login)) if login else [],
+            login_state=_login_state(login),
+        )
+        for client_id, phone, login in rows
+    ]
+
+
 @router.get("", response_model=ClientAccessDirectoryResponse)
 async def list_client_access(
     user: CurrentUser,
@@ -625,18 +678,18 @@ async def list_client_access(
 
 
 async def _resolve_subject(
-    db: AsyncSession, subject_kind: str, subject_id: UUID
+    db: AsyncSession, subject_kind: str, subject_id: UUID, *, for_update: bool = False,
 ) -> tuple[Client | None, PublicUnderwritingIntake | None]:
     if subject_kind == "client":
-        client = await db.get(Client, subject_id)
+        client = await db.get(Client, subject_id, with_for_update=for_update)
         if client is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Client access subject not found")
         return client, None
     if subject_kind == "intake":
-        intake = await db.get(PublicUnderwritingIntake, subject_id)
+        intake = await db.get(PublicUnderwritingIntake, subject_id, with_for_update=for_update)
         if intake is None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Client access subject not found")
-        client = await db.get(Client, intake.client_id) if intake.client_id else None
+        client = await db.get(Client, intake.client_id, with_for_update=for_update) if intake.client_id else None
         return client, intake
     if subject_kind == "user":
         target = (
@@ -667,7 +720,7 @@ async def _ensure_subject_client(
     if intake is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "A Funding client record is required")
     client = Client(
-        name=intake.full_name,
+        name=intake.full_name[:160],
         email=intake.email.strip().lower(),
         phone=intake.phone,
         source_channel="public_intake",
@@ -676,15 +729,47 @@ async def _ensure_subject_client(
         client_experience_mode_reason="public_intake_access_enabled",
         client_experience_mode_locked_by="firm",
     )
+    profile = (await db.execute(
+        select(ApplicationProfile).where(ApplicationProfile.intake_id == intake.id).with_for_update()
+    )).scalar_one_or_none()
+    if profile is not None and profile.client_id is not None:
+        raise HTTPException(409, "This file already has a Funding client. Review that client before inviting.")
     db.add(client)
     await db.flush()
     intake.client_id = client.id
-    await db.execute(
-        ApplicationProfile.__table__.update()
-        .where(ApplicationProfile.intake_id == intake.id)
-        .values(client_id=client.id)
-    )
+    if profile is not None:
+        profile.client_id = client.id
+    await db.flush()
     return client
+
+
+def _scope_conditions(
+    client: Client | None, intake: PublicUnderwritingIntake | None, user_id: UUID | None,
+) -> list:
+    """Only an explicit client, intake or dealer link can authorize a scope."""
+    conditions = []
+    if client:
+        conditions.append(ApplicationProfile.client_id == client.id)
+        client_intakes = select(PublicUnderwritingIntake.id).where(PublicUnderwritingIntake.client_id == client.id)
+        conditions.append(and_(
+            ApplicationProfile.client_id.is_(None), ApplicationProfile.intake_id.in_(client_intakes),
+        ))
+    elif intake:
+        conditions.append(and_(
+            ApplicationProfile.client_id.is_(None), ApplicationProfile.intake_id == intake.id,
+        ))
+    if user_id:
+        assigned_dealer_ids = select(DealerBusiness.id).where(DealerBusiness.dealer_user_id == user_id)
+        conditions.append(ApplicationProfile.dealer_id.in_(assigned_dealer_ids))
+    return conditions
+
+
+def _active_audit_businesses(user_id: UUID):
+    return select(DealerBusiness).where(
+        DealerBusiness.dealer_user_id == user_id,
+        DealerBusiness.archived_at.is_(None),
+        DealerBusiness.is_training.is_(False),
+    )
 
 
 async def _profile_scope_options(
@@ -694,16 +779,7 @@ async def _profile_scope_options(
     intake: PublicUnderwritingIntake | None,
     user_id: UUID | None,
 ) -> list[AuditBusinessScope]:
-    conditions = []
-    if client:
-        conditions.append(ApplicationProfile.client_id == client.id)
-    if intake:
-        conditions.append(ApplicationProfile.intake_id == intake.id)
-    if user_id:
-        assigned_dealer_ids = select(DealerBusiness.id).where(
-            DealerBusiness.dealer_user_id == user_id
-        )
-        conditions.append(ApplicationProfile.dealer_id.in_(assigned_dealer_ids))
+    conditions = _scope_conditions(client, intake, user_id)
     profiles = (
         (await db.execute(select(ApplicationProfile).where(or_(*conditions)))).scalars().all()
         if conditions
@@ -728,7 +804,16 @@ async def _profile_scope_options(
     result = []
     for profile in profiles:
         dealer = dealers.get(profile.dealer_id) if profile.dealer_id else None
+        if profile.dealer_id and (
+            not dealer or dealer.archived_at or dealer.is_training
+            or dealer.dealer_user_id not in (None, user_id)
+        ):
+            continue
         source_intake = intakes.get(profile.intake_id) if profile.intake_id else intake
+        if source_intake and client and source_intake.client_id not in (None, client.id) and not (
+            dealer and user_id and dealer.dealer_user_id == user_id
+        ):
+            continue
         label = (
             (dealer.legal_name or dealer.name if dealer else None)
             or (source_intake.business_name if source_intake else None)
@@ -748,7 +833,16 @@ async def _profile_scope_options(
                 enabled_for_user=bool(dealer and user_id and dealer.dealer_user_id == user_id),
             )
         )
-    return result
+    if user_id:
+        for dealer in (await db.scalars(_active_audit_businesses(user_id))).all():
+            if dealer.id in dealer_ids:
+                continue
+            result.append(AuditBusinessScope(
+                profile_id=None, dealer_id=dealer.id, business_name=dealer.legal_name or dealer.name,
+                vertical=dealer.lead_type, source_kind="dealer", source_id=dealer.id,
+                bucket_id=dealer.bucket_id, enabled_for_user=True,
+            ))
+    return sorted(result, key=lambda option: (option.business_name.casefold(), str(option.profile_id or option.dealer_id)))
 
 
 async def _detail(
@@ -759,6 +853,21 @@ async def _detail(
         (row for row in rows if row.subject_kind == subject_kind and row.subject_id == subject_id),
         None,
     )
+    if subject is None and subject_kind == "user":
+        # A Funding grant may have just created the linked Client. Resolve
+        # the original login URL by its immutable user id, never by email.
+        subject = next((row for row in rows if row.user_id == subject_id), None)
+        if subject:
+            subject_kind, subject_id = subject.subject_kind, subject.subject_id
+    if subject is None and subject_kind == "intake":
+        # An invitation may have converted the orphan intake to a client row.
+        linked_id = await db.scalar(select(PublicUnderwritingIntake.client_id).where(
+            PublicUnderwritingIntake.id == subject_id,
+        ))
+        if linked_id:
+            subject = next((row for row in rows if row.client_id == linked_id), None)
+            if subject:
+                subject_kind, subject_id = subject.subject_kind, subject.subject_id
     if subject is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Client access subject not found")
     client, intake = await _resolve_subject(db, subject_kind, subject_id)
@@ -892,7 +1001,7 @@ async def get_client_access_detail(
     return await _detail(db, subject_kind, subject_id)
 
 
-async def _load_or_create_external_user(
+async def _create_external_user(
     db: AsyncSession,
     *,
     client: Client,
@@ -900,39 +1009,19 @@ async def _load_or_create_external_user(
     name: str,
     products: set[str],
 ) -> User:
-    existing = (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.product_accesses), selectinload(User.client))
-            .where(func.lower(User.email) == email)
-        )
-    ).scalar_one_or_none()
-    if existing and existing.role not in _EXTERNAL_ROLES:
+    if client.user_id:
+        raise HTTPException(409, "This client already has a login. Edit its access instead.")
+    if await db.scalar(select(User.id).where(func.lower(User.email) == email).limit(1)):
         raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            f"That email belongs to a {existing.role.value} account and cannot be reused.",
+            409, "This email already belongs to a login. Review that login before granting access.",
         )
-    if existing and existing.client is not None and existing.client.id != client.id:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "That login is already linked to another Funding client record.",
-        )
-    if existing:
-        existing.deleted_at = None
-        existing.account_status = "active"
-        existing.name = name or existing.name
-        target = existing
-    else:
-        target = User(
-            email=email,
-            name=name,
-            role=Role.CLIENT if "funding" in products else Role.DEALER,
-            account_status="active",
-        )
-        db.add(target)
-        await db.flush()
-    if client.user_id and client.user_id != target.id:
-        raise HTTPException(status.HTTP_409_CONFLICT, "This client already has another login.")
+    target = User(
+        email=email, name=name[:160], product_accesses=[],
+        role=Role.CLIENT if "funding" in products else Role.DEALER,
+        account_status="active",
+    )
+    db.add(target)
+    await db.flush()
     client.user_id = target.id
     await db.flush()
     return target
@@ -965,27 +1054,20 @@ async def _assign_audit_scopes(
     intake: PublicUnderwritingIntake | None,
     profile_ids: list[UUID],
     actor: User,
+    dealer_ids: Collection[UUID] = (),
 ) -> list[UUID]:
-    if not profile_ids:
+    if not profile_ids and not dealer_ids:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            422,
             "Select at least one business file when enabling Audit.",
         )
     await _ensure_profiles_exist(db, client=client, intake=intake, actor=actor)
-    conditions = []
-    if client:
-        conditions.append(ApplicationProfile.client_id == client.id)
-    if intake:
-        conditions.append(ApplicationProfile.intake_id == intake.id)
-    assigned_dealer_ids = select(DealerBusiness.id).where(
-        DealerBusiness.dealer_user_id == target.id
-    )
-    conditions.append(ApplicationProfile.dealer_id.in_(assigned_dealer_ids))
+    conditions = _scope_conditions(client, intake, target.id)
     profiles = (
         await db.execute(
             select(ApplicationProfile).where(
                 ApplicationProfile.id.in_(profile_ids), or_(*conditions)
-            )
+            ).order_by(ApplicationProfile.id).with_for_update()
         )
     ).scalars().all()
     if len({profile.id for profile in profiles}) != len(set(profile_ids)):
@@ -1004,13 +1086,28 @@ async def _assign_audit_scopes(
     } if intake_ids else {}
     previously_assigned = (
         await db.execute(
-            select(DealerBusiness).where(DealerBusiness.dealer_user_id == target.id)
+            _active_audit_businesses(target.id).order_by(DealerBusiness.id).with_for_update()
         )
     ).scalars().all()
-    selected_dealer_ids: set[UUID] = set()
+    # A raw dealer ID can only retain an already assigned legacy business
+    # without an application profile. It cannot claim a new file.
+    selected_dealer_ids = set(dealer_ids)
+    if selected_dealer_ids and (
+        not selected_dealer_ids.issubset({dealer.id for dealer in previously_assigned})
+        or await db.scalar(select(ApplicationProfile.id).where(
+            ApplicationProfile.dealer_id.in_(selected_dealer_ids),
+        ).limit(1))
+    ):
+        raise HTTPException(409, "Audit businesses changed. Reload this client and select the current files.")
     for profile in profiles:
         source_intake = intakes.get(profile.intake_id) if profile.intake_id else intake
-        dealer = await db.get(DealerBusiness, profile.dealer_id) if profile.dealer_id else None
+        dealer = await db.get(DealerBusiness, profile.dealer_id, with_for_update=True, populate_existing=True) if profile.dealer_id else None
+        if profile.dealer_id and (not dealer or dealer.archived_at or dealer.is_training):
+            raise HTTPException(409, "A selected Audit business is unavailable.")
+        if source_intake and client and source_intake.client_id not in (None, client.id) and not (
+            dealer and dealer.dealer_user_id == target.id
+        ):
+            raise HTTPException(409, "A selected file belongs to another Funding client.")
         if dealer is not None and dealer.dealer_user_id not in (None, target.id):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
@@ -1065,9 +1162,9 @@ async def _assign_audit_scopes(
                 funding_purpose=(
                     legacy_funding_purpose(funding_intent)
                     if funding_intent is not None
-                    else profile.funding_category
+                    else (profile.funding_category or "")[:48] or None
                 ),
-                industry=profile.industry or "other",
+                industry=(profile.industry or "other")[:48],
                 entity_type=profile.entity_type,
                 naics_code=profile.naics_code,
                 naics_label=profile.naics_label,
@@ -1080,7 +1177,7 @@ async def _assign_audit_scopes(
             dealer.audit_client_since = dealer.audit_client_since or datetime.now(UTC)
             if dealer.bucket_id is None:
                 dealer.bucket_id = profile.primary_bucket_id
-        if client is not None and profile.client_id is None:
+        if client and not profile.client_id and source_intake and source_intake.client_id == client.id:
             profile.client_id = client.id
         selected_dealer_ids.add(dealer.id)
     for dealer in previously_assigned:
@@ -1088,17 +1185,6 @@ async def _assign_audit_scopes(
             dealer.dealer_user_id = None
     await db.flush()
     return [profile.id for profile in profiles]
-
-
-async def _clear_audit_scopes(db: AsyncSession, *, target: User) -> None:
-    dealers = (
-        await db.execute(
-            select(DealerBusiness).where(DealerBusiness.dealer_user_id == target.id)
-        )
-    ).scalars().all()
-    for dealer in dealers:
-        dealer.dealer_user_id = None
-    await db.flush()
 
 
 def _client_ip(request: Request) -> str | None:
@@ -1114,7 +1200,10 @@ async def _apply_access(
     actor: User,
     reason: str,
 ) -> None:
+    current = {row.product: row.enabled for row in target.product_accesses}
     for product in ProductAccountType:
+        if current.get(product.value) == (product.value in products):
+            continue
         await set_product_access(
             db,
             user=target,
@@ -1135,10 +1224,10 @@ async def invite_client_access(
 ) -> AccessMutationResult:
     _require_super_admin(user)
     before = None
-    client, intake = await _resolve_subject(db, body.subject_kind, body.subject_id)
+    client, intake = await _resolve_subject(db, body.subject_kind, body.subject_id, for_update=True)
     client = await _ensure_subject_client(db, client=client, intake=intake)
     products = {product.value for product in body.account_types}
-    target = await _load_or_create_external_user(
+    target = await _create_external_user(
         db,
         client=client,
         email=body.email,
@@ -1156,8 +1245,6 @@ async def invite_client_access(
             profile_ids=body.audit_profile_ids,
             actor=user,
         )
-    else:
-        await _clear_audit_scopes(db, target=target)
     await _apply_access(db, target=target, products=products, actor=user, reason=body.reason)
     invitation_sent = False
     if target.clerk_id is None:
@@ -1221,52 +1308,65 @@ async def update_client_access(
             select(User)
             .options(selectinload(User.product_accesses), selectinload(User.client))
             .where(User.id == user_id, User.deleted_at.is_(None))
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if target is None or target.role not in _EXTERNAL_ROLES:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Client login not found")
     products = {product.value for product in body.account_types}
-    if body.account_status == "active" and not products:
+    account_status = body.account_status if "account_status" in body.model_fields_set else target.account_status
+    if account_status == "active" and not products:
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            422,
             "An active client login must have Funding, Audit, or both.",
         )
     before = access_state(target)
     client = target.client
+    scopes = await _profile_scope_options(db, client=client, intake=None, user_id=target.id)
+    current_profiles = [s.profile_id for s in scopes if s.enabled_for_user and s.profile_id]
+    current_dealers = [s.dealer_id for s in scopes if s.enabled_for_user and s.dealer_id and not s.profile_id]
+    before["audit_profile_ids"] = [str(value) for value in current_profiles]
+    before["audit_dealer_ids"] = [str(value) for value in current_dealers]
     if "funding" in products and client is None:
         client = Client(
             user_id=target.id,
-            name=target.name,
+            name=target.name or target.email.split("@", 1)[0][:160],
             email=target.email,
+            phone=target.phone,
             source_channel="admin_access",
             client_experience_mode="self_directed",
         )
         db.add(client)
         await db.flush()
         target.client = client
-    audit_scope_ids: list[UUID] = []
-    if "audit" in products:
+    # The product is the access switch. Keep business associations through
+    # suspension and removal so an administrator can restore the same scope.
+    # Only an explicit selection replaces the corresponding set of links.
+    audit_scope_ids = current_profiles
+    audit_dealer_ids = current_dealers
+    if "audit" in products and account_status == "active":
+        selected_profiles = body.audit_profile_ids if "audit_profile_ids" in body.model_fields_set else current_profiles
+        if "audit_dealer_ids" in body.model_fields_set:
+            audit_dealer_ids = list(dict.fromkeys(body.audit_dealer_ids))
         audit_scope_ids = await _assign_audit_scopes(
             db,
             target=target,
             client=client,
             intake=None,
-            profile_ids=body.audit_profile_ids,
+            profile_ids=selected_profiles,
+            dealer_ids=audit_dealer_ids,
             actor=user,
         )
-    else:
-        await _clear_audit_scopes(db, target=target)
     await _apply_access(db, target=target, products=products, actor=user, reason=body.reason)
     was_suspended = target.account_status == "suspended"
-    target.account_status = body.account_status
-    target.suspended_at = datetime.now(UTC) if body.account_status == "suspended" else None
-    target.suspended_by_user_id = user.id if body.account_status == "suspended" else None
+    target.account_status = account_status
+    suspended = account_status == "suspended"
     sessions_revoked = False
-    if was_suspended != (body.account_status == "suspended"):
-        await clerk_service.set_user_suspended(
-            target.clerk_id or "", body.account_status == "suspended"
-        )
-    if body.account_status == "suspended":
+    if was_suspended != suspended:
+        target.suspended_at = datetime.now(UTC) if suspended else None
+        target.suspended_by_user_id = user.id if suspended else None
+        await clerk_service.set_user_suspended(target.clerk_id or "", suspended)
+    if suspended:
         sessions_revoked = await clerk_service.revoke_user_sessions(target.clerk_id or "")
     clerk_synced = await clerk_service.update_user_access_metadata(
         target.clerk_id or "",
@@ -1279,10 +1379,13 @@ async def update_client_access(
         db,
         user_id=target.id,
         actor_user_id=user.id,
-        action="client_access.suspended" if body.account_status == "suspended" else "client_access.updated",
+        action="client_access.suspended" if suspended else "client_access.updated",
         reason=body.reason,
         before_state=before,
-        after_state={**after, "audit_profile_ids": [str(value) for value in audit_scope_ids]},
+        after_state={
+            **after, "audit_profile_ids": [str(value) for value in audit_scope_ids],
+            "audit_dealer_ids": [str(value) for value in audit_dealer_ids],
+        },
         metadata=request_metadata(
             ip_address=_client_ip(request), user_agent=request.headers.get("user-agent")
         ),
@@ -1296,6 +1399,7 @@ async def update_client_access(
         clerk_synced=clerk_synced,
         sessions_revoked=sessions_revoked,
         audit_scope_ids=audit_scope_ids,
+        audit_dealer_ids=audit_dealer_ids,
     )
 
 
@@ -1317,12 +1421,14 @@ async def resend_client_invite(
     ).scalar_one_or_none()
     if target is None or target.role not in _EXTERNAL_ROLES:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Client login not found")
-    if target.clerk_id:
+    if target.clerk_id and not target.clerk_id.startswith("pending:"):
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "This login is already active; revoke sessions instead of resending an invitation.",
         )
     products = sorted(assigned_product_values(target))
+    if target.account_status != "active" or not products:
+        raise HTTPException(409, "Restore active product access before resending an invitation.")
     invited = await clerk_service.invite_user(
         email=target.email,
         name=target.name,

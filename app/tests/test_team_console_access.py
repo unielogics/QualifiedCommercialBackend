@@ -48,6 +48,24 @@ def _db(existing_user):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", [Role.DEALER, Role.CLIENT])
+async def test_client_rights_cannot_be_changed_through_employee_actions(role):
+    external = _staffer(role=role)
+    db = _db(external)
+    with pytest.raises(HTTPException) as edit:
+        await users_router.update_user(external.id, users_router.UserPatch(role=Role.BROKER), _request(), db, current=_actor())
+    with pytest.raises(HTTPException) as remove:
+        await users_router.revoke_user(external.id, db, current=_actor())
+    assert edit.value.status_code == remove.value.status_code == 400
+    assert external.role == role and external.deleted_at is None
+    db.flush.assert_not_awaited()
+    operator = _staffer()
+    with pytest.raises(HTTPException) as change:
+        await users_router.update_user(operator.id, users_router.UserPatch(role=role), _request(), _db(operator), current=_actor())
+    assert change.value.status_code == 400 and operator.role == Role.BROKER
+
+
+@pytest.mark.asyncio
 async def test_a_console_change_syncs_clerk_and_records_an_access_event():
     staffer = _staffer()
     db = _db(staffer)

@@ -60,7 +60,7 @@ async def invite_user(
             "Clerk invite skipped (CLERK_SECRET_KEY unset) — local user row created only."
         )
         return None
-    public_metadata: dict = {"role": role.value, "name": name}
+    public_metadata: dict = {"role": str(role), "name": name}
     if account_types is not None:
         public_metadata["account_types"] = sorted(set(account_types))
         public_metadata["account_status"] = account_status
@@ -115,7 +115,7 @@ async def update_user_access_metadata(
                 },
                 json={
                     "public_metadata": {
-                        "role": role.value,
+                        "role": str(role),
                         "account_types": sorted(set(account_types)),
                         "account_status": account_status,
                     }

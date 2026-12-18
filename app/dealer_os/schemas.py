@@ -2198,6 +2198,7 @@ class AIInsightsAccept(BaseModel):
 class DealerInvite(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     name: str | None = None
+    confirmed_existing_user_id: UUID | None = None
 
 
 class DealerInviteResult(BaseModel):

@@ -116,6 +116,7 @@ from app.services import clerk as clerk_service
 from app.services.user_access import (
     access_state,
     assigned_product_values,
+    ensure_legacy_product_access,
     record_access_event,
     set_product_access,
     synchronize_external_compatibility_role,
@@ -3401,7 +3402,7 @@ async def convert_to_audit(
             except HTTPException as exc:
                 # The conversion itself must not fail because the email clashes
                 # with a staff account; report it and let the desk fix the email.
-                invite_error = str(exc.detail)
+                invite_error = exc.detail["message"] if isinstance(exc.detail, dict) and "message" in exc.detail else str(exc.detail)
         else:
             invite_error = "No email on the file to invite. Add one and invite from the file."
 
@@ -4200,6 +4201,7 @@ async def _invite_dealer_login_core(
     name: str | None,
     *,
     actor: User | None,
+    confirmed_existing_user_id: UUID | None = None,
 ) -> DealerInviteResult:
     """Create-or-link the client's Capital OS login and send the Clerk invite.
 
@@ -4208,49 +4210,84 @@ async def _invite_dealer_login_core(
     compatibility. File access still requires this DealerBusiness's explicit
     ``dealer_user_id`` link. Flushes; the caller commits."""
     email = email.strip().lower()
-    existing = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if "@" not in email or len(email) > 320:
+        raise HTTPException(422, "Enter a valid login email address.")
+    is_admin = actor is not None and actor.role == Role.SUPER_ADMIN
+    if confirmed_existing_user_id is not None and not is_admin:
+        raise HTTPException(403, "Only a super-admin can confirm an existing login.")
+    matches = (await db.scalars(
+        select(User).where(func.lower(User.email) == email).limit(2).with_for_update()
+    )).all()
+    if len(matches) > 1:
+        raise HTTPException(409, "This address requires review in People & access.")
+    existing = matches[0] if matches else None
+    # Refresh under lock before making any assignment. In particular, two
+    # staff members inviting different addresses cannot replace each other.
+    dealer = await db.get(DealerBusiness, dealer.id, with_for_update=True, populate_existing=True)
+    if dealer is None or dealer.archived_at is not None or dealer.is_training:
+        raise HTTPException(409, "This business is unavailable for a client login.")
+    if confirmed_existing_user_id is not None and (existing is None or existing.id != confirmed_existing_user_id):
+        raise HTTPException(409, "The login changed. Review the email address and try again.")
+    if dealer.dealer_user_id and (not existing or existing.id != dealer.dealer_user_id):
+        raise HTTPException(409, "This business already has a login. Contact a super-admin to review access.")
+
+    # A funding file may already have a different account despite an empty
+    # dealer_user_id. Never use its contact email to transfer that file.
+    profile_clients = select(ApplicationProfile.client_id).where(ApplicationProfile.dealer_id == dealer.id)
+    profile_intakes = select(ApplicationProfile.intake_id).where(ApplicationProfile.dealer_id == dealer.id)
+    intake_clients = select(PublicUnderwritingIntake.client_id).where(or_(
+        PublicUnderwritingIntake.id.in_(profile_intakes),
+        PublicUnderwritingIntake.id == dealer.handoff_intake_id,
+    ))
+    owners = set((await db.scalars(select(Client.user_id).where(
+        Client.user_id.is_not(None), or_(Client.id.in_(profile_clients), Client.id.in_(intake_clients)),
+    ))).all())
+    if owners and (existing is None or owners != {existing.id}):
+        raise HTTPException(409, "This file is linked to another login. Contact a super-admin to review access.")
     clerk_sent = False
-    if existing is not None and existing.deleted_at is None:
-        if existing.role not in (Role.CLIENT, Role.DEALER):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"That email belongs to an existing {existing.role.value} account and cannot be reused.",
-            )
+    if existing is not None:
+        if existing.deleted_at or existing.account_status != "active" or existing.role not in (Role.CLIENT, Role.DEALER):
+            raise HTTPException(409, "This login cannot receive an invitation. Contact a super-admin to review access.")
+        if not dealer.dealer_user_id and confirmed_existing_user_id is None:
+            if not is_admin:
+                raise HTTPException(409, "A super-admin must review this address before linking the business.")
+            raise HTTPException(409, {
+                "code": "confirm_existing_login",
+                "user_id": str(existing.id),
+                "message": "This email already has a client login. Confirm the account on the business's login card before linking it.",
+            })
+        if "audit" not in assigned_product_values(existing) and existing.product_accesses and await db.scalar(
+            select(DealerBusiness.id).where(DealerBusiness.dealer_user_id == existing.id).limit(1)
+        ):
+            raise HTTPException(409, "Restore Audit in People & access after reviewing the assigned businesses.")
+        if not existing.product_accesses:
+            await ensure_legacy_product_access(db, existing)
         target, result_status = existing, "linked"
     else:
-        if existing is not None:  # soft-deleted: resurrect as dealer
-            existing.deleted_at = None
-            existing.name = name or existing.name
-            existing.role = Role.DEALER
-            existing.clerk_id = None
-            existing.account_status = "active"
-            target = existing
-        else:
-            target = User(
-                email=email,
-                name=name or f"{dealer.name} owner",
-                role=Role.DEALER,
-                clerk_id=None,
-            )
-            db.add(target)
+        target = User(
+            email=email, name=(name or f"{dealer.name} owner")[:160],
+            role=Role.DEALER, clerk_id=None, product_accesses=[],
+        )
+        db.add(target)
         await db.flush()
         result_status = "invited"
     before_access = access_state(target)
-    await set_product_access(
-        db,
-        user=target,
-        product="audit",
-        enabled=True,
-        actor_user_id=actor.id if actor else None,
-        reason="Audit client invitation",
-    )
+    if "audit" not in assigned_product_values(target):
+        await set_product_access(
+            db,
+            user=target,
+            product="audit",
+            enabled=True,
+            actor_user_id=actor.id if actor else None,
+            reason="Audit client invitation",
+        )
     synchronize_external_compatibility_role(target, assigned_product_values(target))
     if result_status == "invited":
         sent = await clerk_service.invite_user(
             email=email,
             name=target.name or dealer.name,
             role=target.role,
-            redirect_url="https://audit.qualifiedcommercial.com/sign-in",
+            redirect_url=f"{get_settings().audit_app_url.rstrip('/')}/sign-in",
             account_types=sorted(assigned_product_values(target)),
             account_status=target.account_status,
         )
@@ -4277,7 +4314,8 @@ async def _invite_dealer_login_core(
             **access_state(target),
             "audit_dealer_ids": [str(dealer.id)],
         },
-        metadata={"source": "dealer_os_invite", "dealer_id": str(dealer.id)},
+        metadata={"source": "dealer_os_invite", "dealer_id": str(dealer.id),
+                  "confirmed_existing_login": confirmed_existing_user_id is not None},
     )
     await db.flush()
     return DealerInviteResult(status=result_status, email=email, user_id=target.id, clerk_sent=clerk_sent)
@@ -4310,7 +4348,8 @@ async def invite_dealer_login(
         effect="Create or link the client login and send a live account invitation.",
     )
     result = await _invite_dealer_login_core(
-        db, dealer, payload.email, payload.name, actor=user
+        db, dealer, payload.email, payload.name, actor=user,
+        confirmed_existing_user_id=payload.confirmed_existing_user_id,
     )
     await db.commit()
     return result
