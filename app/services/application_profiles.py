@@ -1243,8 +1243,10 @@ async def resolve_profile(
                 (source.intake_state or {}).get("funding_intent") or source.loan_purpose
             )
         else:
+            from app.dealer_os.services.handoff import find_existing_handoff
+
             profile.dealer_id = source.id
-            profile.intake_id = source.handoff_intake_id
+            profile.intake_id = await find_existing_handoff(db, source)
             profile.primary_bucket_id = source.bucket_id
             profile.vertical = application_vertical_for(
                 getattr(source, "lead_type", None)

@@ -903,9 +903,12 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
     if user.role not in INTERNAL_ROLES and user.role != Role.FIELD_REP and not is_audit_client(user):
         return []
     stmt = (
-        select(DealerBusiness, DealerRepLead, User)
+        # The dealer handoff UUID survives deletion of a funding intake.
+        # Only expose a navigable funding link while its target exists.
+        select(DealerBusiness, DealerRepLead, User, PublicUnderwritingIntake.id)
         .outerjoin(DealerRepLead, DealerRepLead.dealer_id == DealerBusiness.id)
         .outerjoin(User, User.id == DealerBusiness.owner_user_id)
+        .outerjoin(PublicUnderwritingIntake, PublicUnderwritingIntake.id == DealerBusiness.handoff_intake_id)
         .where(DealerBusiness.is_training.is_(False))
         .order_by(DealerBusiness.updated_at.desc())
     )
@@ -914,10 +917,10 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
     if is_audit_client(user):
         stmt = stmt.where(DealerBusiness.dealer_user_id == user.id)
     pairs = list((await db.execute(stmt)).all())
-    bucket_ids = {dealer.bucket_id for dealer, _rep, _owner in pairs if dealer.bucket_id}
+    bucket_ids = {dealer.bucket_id for dealer, _rep, _owner, _intake_id in pairs if dealer.bucket_id}
     buckets = await _bucket_map(db, bucket_ids)
     rows: list[UnifiedFileRow] = []
-    for dealer, rep, owner in pairs:
+    for dealer, rep, owner, intake_id in pairs:
         vertical = _dealer_vertical(dealer)
         bucket = buckets.get(dealer.bucket_id)
         working_key = REP_STATUS_TO_WORKING.get(
@@ -927,7 +930,7 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
         normalized = working.label
         health, health_tone = _health(normalized, rep.status if rep else dealer.status)
         linked_bucket_ids = [bucket.id] if bucket else []
-        linked_intake_ids = [dealer.handoff_intake_id] if dealer.handoff_intake_id else []
+        linked_intake_ids = [intake_id] if intake_id else []
         rows.append(
             UnifiedFileRow(
                 id=f"dealer:{dealer.id}",
@@ -940,7 +943,7 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 phone=dealer.phone,
                 bucket_id=dealer.bucket_id,
                 dealer_id=dealer.id,
-                intake_id=dealer.handoff_intake_id,
+                intake_id=intake_id,
                 vertical=vertical,  # type: ignore[arg-type]
                 vertical_label=VERTICAL_LABELS[vertical],
                 origin="rep" if rep else "console",
