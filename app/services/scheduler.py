@@ -509,6 +509,15 @@ def start_scheduler() -> None:
         max_instances=1,
     )
     scheduler.add_job(
+        _wrap(job_plaid_report_recovery),
+        "interval",
+        minutes=10,
+        id="plaid_report_recovery",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+    scheduler.add_job(
         _wrap(job_plaid_cleanup),
         "interval",
         minutes=5,
@@ -1499,6 +1508,15 @@ async def job_application_plaid_refresh() -> None:
     result = await refresh_due()
     if result["items"]:
         log.info("application_plaid_refresh: synced %s item(s)", result["items"])
+
+
+async def job_plaid_report_recovery() -> None:
+    """Recover existing requests if the webhook or its background task was lost."""
+    from app.services.application_plaid_sync import recover_asset_reports
+
+    recovered = await recover_asset_reports()
+    if recovered:
+        log.info("plaid_report_recovery: ingested %s report(s)", recovered)
 
 
 async def job_plaid_cleanup() -> None:

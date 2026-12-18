@@ -2390,9 +2390,14 @@ async def send_application_room_reminder(
         ).limit(1))).scalar_one_or_none()
         if recent is not None:
             raise HTTPException(429, "An invitation was just sent. Please wait a minute before resending.", headers={"Retry-After": "60"})
-    if payload.purpose == "use_of_funds" and not client_room.link_is_usable(link):
+    if payload.purpose in {"use_of_funds", "bank_connect", "business_banking"} and not client_room.link_is_usable(link):
         raise HTTPException(status.HTTP_409_CONFLICT, "This file has no usable application room")
     query, purpose = _room_reminder_copy(payload.purpose)
+    if payload.purpose in {"bank_connect", "business_banking"} and profile.intake_id:
+        from app.services.blueprint_verification import mobile
+
+        if mobile(await db.get(PublicUnderwritingIntake, profile.intake_id)):
+            purpose = "connect the business bank through Plaid (read-only)"
     email = profiles.normalized_email(str(payload.recipient_email) if payload.recipient_email else link.recipient_email)
     phone = profiles.normalized_phone(payload.recipient_phone)
     channels = ", ".join(
@@ -3991,15 +3996,7 @@ def _score_band(score: int | None) -> str | None:
 async def _application_consent_row(
     db: AsyncSession, profile_id: UUID
 ) -> ApplicationBankConsent | None:
-    return (
-        await db.execute(
-            select(ApplicationBankConsent).where(
-                ApplicationBankConsent.profile_id == profile_id,
-                ApplicationBankConsent.granted.is_(True),
-                ApplicationBankConsent.revoked_at.is_(None),
-            ).order_by(ApplicationBankConsent.created_at.desc()).limit(1)
-        )
-    ).scalar_one_or_none()
+    return await plaid_policy.application_consent(db, profile_id)
 
 
 async def _application_consent_granted(
@@ -4014,10 +4011,7 @@ async def _application_consent_granted(
     if row is None:
         return False
     required = set(required_products or ["assets"])
-    version_allowed = row.disclosure_version == dealer_bank_consent.BANK_DISCLOSURE_VERSION or (
-        row.disclosure_version == "2026-08-24-assets-v1" and required <= {"assets"}
-    )
-    return version_allowed and required <= set(row.product_scope or [])
+    return required.issubset(plaid_policy.products_for_consent(row.disclosure_version, row.product_scope))
 
 
 async def _public_bank_invitation(
@@ -4731,7 +4725,7 @@ async def public_application_room_consent(
         profile,
         None,
         "bank.consent.application_room",
-        "Client authorized LLC banking from the application room",
+        "Client authorized LLC banking from the application room" if payload.granted else "Client withdrew bank access authorization",
         target_type="upload_link",
         target_id=link.id,
     )
@@ -4910,12 +4904,15 @@ async def public_application_room_link_token(
     policy = plaid_policy.from_owner(profile)
     if not await _application_consent_granted(db, profile.id, policy.selected_products):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Accept the bank disclosure before continuing")
-    value = await plaid_client.create_link_token(
-        dealer_id=str(profile.id),
-        dealer_name=await _profile_plaid_display_name(db, profile),
-        requested_products=policy.selected_products,
-        redirect_override=plaid_client.room_redirect_uri() or None,
-    )
+    try:
+        value = await plaid_client.create_link_token(
+            dealer_id=str(profile.id),
+            dealer_name=await _profile_plaid_display_name(db, profile),
+            requested_products=policy.selected_products,
+            redirect_override=plaid_client.room_redirect_uri(),
+        )
+    except plaid_client.PlaidUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     return ApplicationPlaidLinkTokenRead(link_token=value)
 
 
@@ -5004,16 +5001,19 @@ async def public_application_room_update_link_token(
     if not await _application_consent_granted(db, profile.id, policy.selected_products):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Accept the current bank disclosure before continuing")
     item = await _profile_plaid_item(db, profile, item_id)
-    value = await plaid_client.create_update_link_token(
-        access_token=plaid_lifecycle.decrypted_access_token(item),
-        client_user_id=str(profile.id),
-        display_name=await _profile_plaid_display_name(db, profile),
-        redirect_override=plaid_client.room_redirect_uri() or None,
-        account_selection_enabled=(
-            payload.account_selection_enabled or item.update_mode_account_selection
-        ),
-        add_products=plaid_policy.pending_products(item, policy),
-    )
+    try:
+        value = await plaid_client.create_update_link_token(
+            access_token=plaid_lifecycle.decrypted_access_token(item),
+            client_user_id=str(profile.id),
+            display_name=await _profile_plaid_display_name(db, profile),
+            redirect_override=plaid_client.room_redirect_uri(),
+            account_selection_enabled=(
+                payload.account_selection_enabled or item.update_mode_account_selection
+            ),
+            add_products=plaid_policy.pending_products(item, policy),
+        )
+    except plaid_client.PlaidUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     return ApplicationPlaidLinkTokenRead(link_token=value)
 
 
@@ -5180,7 +5180,11 @@ async def public_bank_verification_consent(
         consenter_name=payload.consenter_name, ip_address=_client_ip(request),
         user_agent=(request.headers.get("user-agent") or "")[:400] or None,
     ))
-    await profiles.log_profile_action(db, profile, None, "bank.consent.secure_room", "Client authorized bank evidence from the secure verification room", target_type="verification_invitation", target_id=invitation.id)
+    await profiles.log_profile_action(
+        db, profile, None, "bank.consent.secure_room",
+        "Client authorized bank evidence from the secure verification room" if payload.granted else "Client withdrew bank access authorization",
+        target_type="verification_invitation", target_id=invitation.id,
+    )
     await db.commit()
     for item in await _profile_plaid_items(db, profile):
         if item.status == "active":
@@ -5196,12 +5200,15 @@ async def public_bank_verification_link_token(
     policy = plaid_policy.from_owner(profile)
     if not await _application_consent_granted(db, profile.id, policy.selected_products):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Accept the bank disclosure before continuing")
-    value = await plaid_client.create_link_token(
-        dealer_id=str(profile.id),
-        dealer_name=await _profile_plaid_display_name(db, profile),
-        requested_products=policy.selected_products,
-        redirect_override=plaid_client.room_redirect_uri() or None,
-    )
+    try:
+        value = await plaid_client.create_link_token(
+            dealer_id=str(profile.id),
+            dealer_name=await _profile_plaid_display_name(db, profile),
+            requested_products=policy.selected_products,
+            redirect_override=plaid_client.room_redirect_uri(),
+        )
+    except plaid_client.PlaidUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     return ApplicationPlaidLinkTokenRead(link_token=value)
 
 
@@ -5226,7 +5233,7 @@ async def public_bank_verification_update_link_token(
             access_token=plaid_lifecycle.decrypted_access_token(item),
             client_user_id=str(profile.id),
             display_name=await _profile_plaid_display_name(db, profile),
-            redirect_override=plaid_client.room_redirect_uri() or None,
+            redirect_override=plaid_client.room_redirect_uri(),
             account_selection_enabled=account_selection,
             add_products=plaid_policy.pending_products(item, policy),
         )
@@ -5539,16 +5546,18 @@ async def update_application_plaid_settings(
     items = await _profile_plaid_items(db, profile)
     if profile.dealer_id:
         consent_valid = await dealer_bank_consent.has_consent(
-            db, profile.dealer_id, proposed.selected_products
+            db, profile.dealer_id, effective.selected_products
         )
     else:
         consent_valid = await _application_consent_granted(
-            db, profile.id, proposed.selected_products
+            db, profile.id, effective.selected_products
         )
     authorized_ids: list[UUID] = []
     pending_ids: list[str] = []
     for item in items:
-        if not before.statements_enabled and proposed.statements_enabled:
+        if item.status == "revoked":
+            continue
+        if not before.statements_enabled and effective.statements_enabled:
             item.plaid_unavailable_products = [
                 value
                 for value in plaid_policy.unavailable_products(item)
@@ -5558,8 +5567,9 @@ async def update_application_plaid_settings(
             await plaid_policy.reconcile_item(db, item)
         except plaid_client.PlaidUnavailable as exc:
             item.error = str(exc)[:500]
-        missing = plaid_policy.pending_products(item, proposed)
-        item.update_mode_reason = plaid_policy.update_reason(missing) or item.update_mode_reason
+        missing = plaid_policy.pending_products(item, effective)
+        if item.status == "active":
+            item.update_mode_reason = plaid_policy.update_reason(missing) or item.update_mode_reason
         if missing:
             pending_ids.append(str(item.id))
         elif item.status == "active" and consent_valid:
@@ -5660,7 +5670,9 @@ async def grant_application_bank_consent(
     _require_profile_bank_client(profile, user)
     policy, _policy_owner = await plaid_policy.for_profile(db, profile)
     disclosure = dealer_bank_consent.disclosure(policy.selected_products)
-    if profile.dealer_id:
+    if profile.dealer_id and not payload.granted:
+        await dealer_bank_consent.revoke(db, dealer_id=profile.dealer_id)
+    elif profile.dealer_id:
         await dealer_bank_consent.record(
             db,
             dealer_id=profile.dealer_id,
@@ -5689,7 +5701,10 @@ async def grant_application_bank_consent(
             )
         )
     consent_action = "bank.consent.client" if profile.dealer_id else "bank.consent"
-    await profiles.log_profile_action(db, profile, user, consent_action, "Recorded bank statement access authorization")
+    await profiles.log_profile_action(
+        db, profile, user, consent_action,
+        "Recorded bank statement access authorization" if payload.granted else "Withdrew bank access authorization",
+    )
     await db.commit()
     for item in await _profile_plaid_items(db, profile):
         if item.status != "active":
@@ -5717,11 +5732,14 @@ async def create_application_plaid_link_token(
     )
     if not consent:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Record bank access authorization before opening Plaid")
-    token = await plaid_client.create_link_token(
-        dealer_id=str(profile.id),
-        dealer_name=await _profile_plaid_display_name(db, profile),
-        requested_products=policy.selected_products,
-    )
+    try:
+        token = await plaid_client.create_link_token(
+            dealer_id=str(profile.id),
+            dealer_name=await _profile_plaid_display_name(db, profile),
+            requested_products=policy.selected_products,
+        )
+    except plaid_client.PlaidUnavailable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
     return ApplicationPlaidLinkTokenRead(link_token=token)
 
 
@@ -5820,7 +5838,7 @@ async def _profile_plaid_item(
     item = (
         await db.execute(select(model).where(model.id == item_id, predicate))
     ).scalar_one_or_none()
-    if item is None or item.status == "removed":
+    if item is None or item.status == "removed" or item.environment != plaid_client.environment():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Bank connection not found")
     return item
 
@@ -5941,8 +5959,12 @@ async def update_application_bank(
     if payload.auto_refresh is not None and user.role != Role.SUPER_ADMIN:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a super admin may change automatic refresh")
     item = await _profile_plaid_item(db, profile, item_id)
+    if item.status == "revoked":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Reconnect this bank before updating it")
     if payload.auto_refresh is not None:
         item.auto_refresh = payload.auto_refresh
+        if payload.auto_refresh and item.next_refresh_at is None and item.status == "active":
+            item.next_refresh_at = datetime.now(UTC)
     if payload.is_primary_operating is True:
         await _make_primary(db, profile, item)
     elif payload.is_primary_operating is False and item.is_primary_operating:
@@ -6054,7 +6076,9 @@ async def _profile_asset_report(
     )
     report = (
         await db.execute(
-            select(PlaidAssetReport).where(PlaidAssetReport.id == report_id, predicate)
+            select(PlaidAssetReport).where(
+                PlaidAssetReport.id == report_id, predicate, PlaidAssetReport.environment == plaid_client.environment()
+            )
         )
     ).scalar_one_or_none()
     if report is None:

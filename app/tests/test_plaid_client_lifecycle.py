@@ -178,6 +178,10 @@ async def test_completed_update_invalidates_cached_asset_report(monkeypatch):
         invalidated.update(db=target_db, item=target_item, strict=strict)
 
     monkeypatch.setattr(plaid_policy, "for_item", fake_for_item)
+    async def fake_consented_products(_db, _item):
+        return ["assets"]
+
+    monkeypatch.setattr(plaid_policy, "consented_products", fake_consented_products)
     monkeypatch.setattr(plaid_policy, "reconcile_item", fake_reconcile)
     monkeypatch.setattr(plaid_client, "accounts_get", fake_accounts_get)
     monkeypatch.setattr(plaid_lifecycle, "remove_reports_for_item", fake_remove_reports)

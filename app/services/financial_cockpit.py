@@ -355,7 +355,7 @@ def _statement_record(
         "low_balance": _num(source.get("low_daily_balance")),
         "deposit_count": _int(source.get("number_of_deposits")),
         "nsf": _int(source.get("nsf_or_overdraft_count")),
-        "returned_checks": _int(source.get("returned_check_count")),
+        "returned_checks": _int(source.get("returned_check_count", source.get("returned_payment_count"))),
         "negative_days": negative_days,
         "negative_dates": negative_dates,
         "overdraft_items": items,
@@ -507,6 +507,42 @@ def account_key_of(facts: Any) -> str:
     return file_account_identity(facts if isinstance(facts, dict) else {})[0]
 
 
+def _bank_sources(item: dict[str, Any]):
+    """An Assets file contains separate ledgers. A consolidated PDF still has one primary account."""
+    facts = item.get("key_facts")
+    if not isinstance(facts, dict) or facts.get("source") != "plaid_assets":
+        yield item
+        return
+    ledgers: dict[tuple[str, str], list[dict]] = {}
+    for row in facts.get("months") or []:
+        if not isinstance(row, dict) or row.get("transaction_period_complete") is False:
+            # Do not project a partial month into cash flow or annual estimates.
+            continue
+        bank = str(row.get("bank") or facts.get("bank") or "")
+        digits = _entry_last4(row) or _entry_last4(facts)
+        ledgers.setdefault((bank, digits), []).append({
+            **row,
+            "statement_period": row.get("statement_period") or row.get("month"),
+        })
+    for (bank, digits), rows in ledgers.items():
+        yield {**item, "key_facts": {**facts, "bank": bank, "account_last4": digits, "months": rows}}
+
+
+def selected_bank_months(payload: dict | None, counted: list[str] | None) -> set[str]:
+    """Only include months from the selected accounts in a shared Plaid report."""
+    from app.services.bucket_evidence import statement_months_from_analysis
+
+    if not isinstance(payload, dict):
+        return set()
+    facts = payload.get("key_facts")
+    if not counted or not isinstance(facts, dict) or facts.get("source") != "plaid_assets":
+        return statement_months_from_analysis(payload)
+    return set().union(*(
+        statement_months_from_analysis(source)
+        for source in _bank_sources(payload) if account_key_of(source["key_facts"]) in counted
+    ))
+
+
 def bank_file_counted(analysis_payload: Any, counted: list[str] | None) -> bool:
     """Does a statement's account count on the file? Every account counts
     until the desk chooses; after that only the chosen keys do. A statement
@@ -515,6 +551,8 @@ def bank_file_counted(analysis_payload: Any, counted: list[str] | None) -> bool:
     if not counted:
         return True
     facts = analysis_payload.get("key_facts") if isinstance(analysis_payload, dict) else None
+    if isinstance(facts, dict) and facts.get("source") == "plaid_assets":
+        return bool(selected_bank_months(analysis_payload, counted))
     key = account_key_of(facts)
     chosen = set(counted)
     if key in chosen:
@@ -630,9 +668,8 @@ def bank_months(
     per_account: dict[str, dict[str, dict[str, Any]]] = {}
     labels: dict[str, str] = {}
     members: dict[str, set[str]] = {}
-    for item in analyses:
-        if "bank_statement" not in _classes(item):
-            continue
+    statements = (item for item in analyses if "bank_statement" in _classes(item))
+    for item in (source for statement in statements for source in _bank_sources(statement)):
         (key, label, _digits), records = _file_month_records(item)
         if not records:
             continue
@@ -645,11 +682,27 @@ def bank_months(
             labels[key] = label
         members.setdefault(key, set()).add(key)
         for record in records:
+            if item["key_facts"].get("source") == "plaid_assets":
+                # Prefer a later complete refresh over an earlier version of
+                # the same ledger. Keep reviewed PDF precedence unchanged.
+                record["_plaid_as_of"] = str(item.get("document_created_at") or item.get("analyzed_at") or "")
+                if item.get("provider") == "plaid":
+                    raw = next((row for row in item["key_facts"]["months"]
+                                if row.get("month") == record["month"] and row.get("transaction_period_complete") is True), None)
+                    if raw:
+                        record["plaid_balance_days"] = _int(raw.get("balance_days_observed")) or 0
+                        record["plaid_currency"] = raw.get("currency")
             record["file_id"] = str(item.get("file_id") or "")
             record["file_name"] = str(item.get("file_name") or "")
             record["accepted"] = bool(item.get("accepted"))
             slot = per_account.setdefault(key, {})
             prior = slot.get(record["month"])
+            if prior and "_plaid_as_of" in prior and "_plaid_as_of" in record:
+                if record["_plaid_as_of"] > prior["_plaid_as_of"]:
+                    slot[record["month"]] = record
+                    continue
+                if record["_plaid_as_of"] < prior["_plaid_as_of"]:
+                    continue
             if (
                 prior is None
                 or _populated(record) > _populated(prior)
@@ -727,6 +780,7 @@ def bank_months(
         subs: dict[str, dict[str, Any]] = {}
         for month_key in sorted(months):
             record = dict(months[month_key])
+            record.pop("_plaid_as_of", None)
             file_id = record.pop("file_id", None)
             file_name = record.pop("file_name", "")
             for other in record.pop("other_accounts", None) or []:
@@ -2937,6 +2991,7 @@ def _analysis_rows(
                 "file_name": file.file_name,
                 "content_hash": getattr(analysis, "content_hash", None) or getattr(file, "content_hash", None),
                 "analysis_id": str(analysis.id) if getattr(analysis, "id", None) else None,
+                "provider": getattr(analysis, "provider", None),
                 "financial_fact_citations": payload.get("financial_fact_citations"),
                 "classification": classification,
                 "classifications": sorted(classifications),

@@ -106,7 +106,9 @@ def _month_facts(month: dict) -> dict:
     return {
         "month": month.get("month"),
         "statement_period": month.get("month"),
+        "currency": month.get("currency"),
         "total_deposits_and_credits": month.get("total_deposits"),
+        "number_of_deposits": month.get("number_of_deposits"),
         "total_withdrawals_and_debits": month.get("total_withdrawals"),
         "beginning_balance": month.get("beginning_balance"),
         "ending_balance": month.get("ending_balance"),
@@ -157,43 +159,12 @@ def asset_report_key_facts(account_rows: list[dict], observed_months: list[str])
     return facts
 
 
-async def ingest_asset_report(
-    db: AsyncSession, asset_report_id: str
-) -> PlaidAssetReport:
-    """Retain a standalone Funding Asset Report PDF and normalized JSON."""
-    report = (
-        await db.execute(
-            select(PlaidAssetReport)
-            .where(PlaidAssetReport.asset_report_id == asset_report_id)
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if report is None or report.profile_id is None:
-        raise ValueError("Standalone Funding Asset Report not found")
-    if report.ingested_at is not None and report.bucket_file_id is not None:
-        return report
-    profile = await db.get(ApplicationProfile, report.profile_id)
-    if profile is None or profile.primary_bucket_id is None:
-        raise ValueError("Asset Report is not linked to an evidence bucket")
-    policy, _owner = await plaid_policy.for_profile(db, profile)
-    if not policy.assets_enabled:
-        await plaid_lifecycle.remove_asset_report(db, report, strict=False)
-        await db.flush()
-        return report
-    token = plaid_client.decrypt_token(report.encrypted_asset_report_token)
-    if not token:
-        raise plaid_client.PlaidUnavailable("Asset Report token is unavailable")
-    payload = await plaid_client.asset_report_get(token)
-    pdf = await plaid_client.asset_report_pdf(token)
-    if not pdf.startswith(b"%PDF-"):
-        raise plaid_client.PlaidUnavailable("Plaid returned an invalid Asset Report PDF")
+async def attach_asset_analysis(
+    db: AsyncSession, report: PlaidAssetReport, file: BucketFile, normalized: list[dict], pdf: bytes
+) -> list[str]:
+    """Use the same verified, per-account evidence for standalone and mirrored files."""
+    from app.services import bucket_ai
 
-    from app.dealer_os.services.plaid_assets import normalize_asset_report
-    from app.services.bucket_ai import CURRENT_FILE_ANALYSIS_VERSION
-
-    normalized = normalize_asset_report(payload)
-    if not normalized:
-        raise plaid_client.PlaidUnavailable("Plaid returned no usable Asset Report accounts")
     monthly_rows: list[dict] = []
     account_rows: list[dict] = []
     for account in normalized:
@@ -207,44 +178,24 @@ async def ingest_asset_report(
             if re.fullmatch(r"\d{4}-\d{2}", str(row.get("month") or ""))
         }
     )
-    digest = hashlib.sha256(pdf).hexdigest()
-    file_id = uuid4()
-    filename = f"Plaid Asset Report {report.created_at:%Y-%m-%d}.pdf"
-    prefix = get_settings().buckets_s3_prefix.strip("/")
-    key = f"{prefix}/plaid-assets/{profile.primary_bucket_id}/{file_id}-{filename}"
-    await _put_pdf(key, pdf)
-    # The same checklist row an uploaded statement is routed to, linked at
-    # birth: the report's analysis is written whole below, so nothing would
-    # otherwise reconcile it and the requirement stayed "requested".
-    slot = await bank_statement_slot(db, profile.primary_bucket_id)
+    slot = await bank_statement_slot(db, file.bucket_id)
     institutions = sorted({str((row.get("account") or {}).get("institution") or "").strip() for row in account_rows} - {""})
-    file = BucketFile(
-        id=file_id,
-        bucket_id=profile.primary_bucket_id,
-        requested_document_id=slot.id if slot is not None else None,
-        file_name=filename,
-        s3_key=key,
-        content_type="application/pdf",
-        size_bytes=len(pdf),
-        uploaded_by_name="Plaid Assets",
-        status="uploaded",
-        content_hash=digest,
-        extraction_status="completed",
-        source_kind="plaid",
-        source_detail=(" / ".join(institutions) or "Plaid Assets")[:200],
-    )
-    db.add(file)
-    await db.flush()
+    file.content_hash = hashlib.sha256(pdf).hexdigest()
+    file.extraction_status = "completed"
+    file.source_kind = "plaid"
+    file.source_detail = (" / ".join(institutions) or "Plaid Assets")[:200]
     if slot is not None:
+        file.requested_document_id = slot.id
         slot.status = "uploaded"
     analysis = BucketFileAnalysis(
         bucket_file_id=file.id,
         bucket_id=file.bucket_id,
-        content_hash=digest,
-        analysis_version=CURRENT_FILE_ANALYSIS_VERSION,
+        content_hash=file.content_hash,
+        analysis_version=bucket_ai.CURRENT_FILE_ANALYSIS_VERSION,
         provider="plaid",
         model="assets-json",
         status="completed",
+        usability_status="usable",
         classification="bank_statement",
         confidence="high",
         summary=(
@@ -262,10 +213,69 @@ async def ingest_asset_report(
     )
     db.add(analysis)
     report.bucket_file_id = file.id
-    report.status = "ingested"
-    report.ingested_at = _now()
-    report.error = None
-    plaid_lifecycle.queue_report_cleanup(report)
+    await db.flush()
+    # Assets supply their own analysis. Replay the normal completed-analysis
+    # path for all affected profiles without a second model or Plaid request.
+    # Never discard the archive if a downstream projection is unavailable.
+    try:
+        async with db.begin_nested():
+            await bucket_ai._reconcile_analysis_consumers(db, file=file, analysis=analysis)
+    except Exception:  # noqa: BLE001
+        logger.exception("Plaid analysis projection failed report=%s", report.id)
+    return observed_months
+
+
+async def ingest_asset_report(
+    db: AsyncSession, asset_report_id: str
+) -> PlaidAssetReport:
+    """Retain a standalone Funding Asset Report PDF and normalized JSON."""
+    report = (
+        await db.execute(
+            select(PlaidAssetReport)
+            .where(PlaidAssetReport.asset_report_id == asset_report_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if report is None or report.profile_id is None:
+        raise ValueError("Standalone Funding Asset Report not found")
+    if report.ingested_at is not None:
+        return report
+    profile = await db.get(ApplicationProfile, report.profile_id)
+    if profile is None or profile.primary_bucket_id is None:
+        raise ValueError("Asset Report is not linked to an evidence bucket")
+    policy, _owner = await plaid_policy.for_profile(db, profile)
+    if not policy.assets_enabled:
+        await plaid_lifecycle.remove_asset_report(db, report, strict=False)
+        await db.flush()
+        return report
+    sources = await plaid_lifecycle.authorized_report_items(db, report)
+    if not sources:
+        return report
+    from app.dealer_os.services.plaid_assets import retrieve_asset_report
+
+    retrieved = await retrieve_asset_report(report, sources)
+    if retrieved is None:
+        return report
+    payload, normalized, pdf = retrieved
+    file_id = uuid4()
+    filename = f"Plaid Asset Report {report.created_at:%Y-%m-%d}.pdf"
+    prefix = get_settings().buckets_s3_prefix.strip("/")
+    key = f"{prefix}/plaid-assets/{profile.primary_bucket_id}/{file_id}-{filename}"
+    await _put_pdf(key, pdf)
+    file = BucketFile(
+        id=file_id,
+        bucket_id=profile.primary_bucket_id,
+        file_name=filename,
+        s3_key=key,
+        content_type="application/pdf",
+        size_bytes=len(pdf),
+        uploaded_by_name="Plaid Assets",
+        status="uploaded",
+        source_kind="plaid",
+    )
+    db.add(file)
+    plaid_lifecycle.record_asset_delivery(report, sources, payload)
+    observed_months = await attach_asset_analysis(db, report, file, normalized, pdf)
     await log_profile_action(
         db,
         profile,
@@ -277,41 +287,106 @@ async def ingest_asset_report(
         metadata={
             "asset_report_id": report.asset_report_id,
             "months": observed_months,
-            "account_count": len(account_rows),
+            "account_count": len(normalized),
         },
     )
     await db.flush()
     return report
 
 
-async def ingest_asset_report_background(asset_report_id: str) -> None:
+async def ingest_asset_report_background(asset_report_id: str) -> bool:
+    """One transaction per report. The webhook and recovery job may race."""
     from app.db import SessionLocal
 
-    try:
-        async with SessionLocal() as db:
-            report = (
-                await db.execute(
-                    select(PlaidAssetReport).where(
-                        PlaidAssetReport.asset_report_id == asset_report_id
-                    )
-                )
-            ).scalar_one_or_none()
+    outstanding = select(PlaidAssetReport).where(
+        PlaidAssetReport.asset_report_id == asset_report_id,
+        PlaidAssetReport.environment == plaid_client.environment(),
+        PlaidAssetReport.status.in_(("pending", "ready", "ingest_error")),
+        PlaidAssetReport.ingested_at.is_(None),
+        PlaidAssetReport.removed_at.is_(None),
+        PlaidAssetReport.provider_removal_requested_at.is_(None),
+    ).with_for_update(skip_locked=True)
+    async with SessionLocal() as db:
+        try:
+            report = (await db.execute(outstanding)).scalar_one_or_none()
             if report is None:
-                return
+                return False
             if report.dealer_id is not None:
                 from app.dealer_os.services.plaid_assets import ingest_asset_report as ingest_dealer
 
                 await ingest_dealer(db, asset_report_id)
             else:
                 await ingest_asset_report(db, asset_report_id)
-                profile = await db.get(ApplicationProfile, report.profile_id) if report.profile_id else None
-                if profile is not None:
-                    from app.dealer_os.services import application_precall
+            ingested = report.ingested_at is not None
+            if not ingested and report.status not in {"removed", "error"} and not report.provider_removal_requested_at:
+                report.status = "error"
+                report.error = "Review bank authorization and product settings before retrieving this report."
+                report.updated_at = _now()
+            if ingested and report.profile_id:
+                from app.dealer_os.services import application_precall
 
-                    await application_precall.on_progress(db, profile, commit=False)
+                try:
+                    async with db.begin_nested():
+                        profile = await db.get(ApplicationProfile, report.profile_id)
+                        if profile is not None:
+                            await application_precall.on_progress(db, profile, commit=False)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Plaid precall update failed report=%s", asset_report_id)
             await db.commit()
-    except Exception:  # noqa: BLE001
-        logger.exception("Plaid Asset Report ingestion failed report=%s", asset_report_id)
+            return ingested
+        except Exception as exc:  # noqa: BLE001
+            await db.rollback()
+            waiting = isinstance(exc, plaid_client.PlaidUnavailable) and exc.code == "PRODUCT_NOT_READY"
+            if not waiting:
+                logger.exception("Plaid Asset Report ingestion failed report=%s", asset_report_id)
+            # A concurrent worker may already have completed or cancelled it.
+            report = (await db.execute(outstanding)).scalar_one_or_none()
+            if report is not None:
+                if waiting and report.status == "pending":
+                    if _now() - report.created_at >= timedelta(days=1):
+                        report.status = "error"
+                        report.error = "Plaid did not finish this report within a day."
+                elif _now() - report.created_at >= timedelta(days=1):
+                    report.status = "error"
+                    report.error = "Could not save the Plaid report. Review bank access and evidence storage."
+                else:
+                    report.status = "ingest_error"
+                    report.error = "Could not save the Plaid report. Retrieval will retry."
+                report.updated_at = _now()
+                await db.commit()
+            return False
+
+
+async def recover_asset_reports(*, limit: int = MAX_ITEMS_PER_TICK) -> int:
+    """Recover missed callbacks or interrupted workers. Never order a new report."""
+    from app.db import SessionLocal
+
+    if not plaid_client.enabled() or not plaid_client.assets_enabled():
+        return 0
+    now = _now()
+    async with SessionLocal() as db:
+        ids = list((await db.execute(
+            select(PlaidAssetReport.asset_report_id).where(
+                PlaidAssetReport.environment == plaid_client.environment(),
+                PlaidAssetReport.ingested_at.is_(None),
+                PlaidAssetReport.removed_at.is_(None),
+                PlaidAssetReport.provider_removal_requested_at.is_(None),
+                PlaidAssetReport.encrypted_asset_report_token.is_not(None),
+                or_(
+                    and_(PlaidAssetReport.status.in_(("ready", "pending")),
+                         PlaidAssetReport.updated_at <= now - timedelta(minutes=5)),
+                    and_(PlaidAssetReport.status == "ingest_error",
+                         PlaidAssetReport.updated_at <= now - timedelta(hours=1)),
+                ),
+            ).order_by(PlaidAssetReport.updated_at, PlaidAssetReport.id).limit(limit)
+        )).scalars().all())
+    count = 0
+    for report_id in ids:
+        try:
+            count += int(await ingest_asset_report_background(report_id))
+        except Exception:  # noqa: BLE001
+            logger.exception("Plaid report recovery failed report=%s", report_id)
+    return count
 
 
 async def sync_item(
@@ -359,6 +434,7 @@ async def sync_item(
         and item.update_mode_reason
         and item.update_mode_reason not in plaid_policy.PRODUCT_UPDATE_REASONS
     ):
+        item.next_refresh_at = None
         return {"pulled": 0, "skipped": 1, "failed": 0}
     policy = plaid_policy.refresh_policy(item, policy, consented)
     statements_collectible = policy.statements_enabled
@@ -371,11 +447,15 @@ async def sync_item(
     asset_pulled = asset_skipped = asset_failed = 0
 
     if policy.assets_enabled:
+        # Serialise the lookup and order across simultaneous first pulls from
+        # several banks so they cannot order duplicate billable reports.
+        await db.get(ApplicationProfile, profile.id, with_for_update=True)
         asset_items = list(
             (
                 await db.execute(
                     select(ApplicationPlaidItem).where(
                         ApplicationPlaidItem.profile_id == profile.id,
+                        or_(ApplicationPlaidItem.id == item.id, ApplicationPlaidItem.auto_refresh.is_(True)),
                         or_(
                             ApplicationPlaidItem.status == "active",
                             and_(
@@ -389,15 +469,16 @@ async def sync_item(
                 )
             ).scalars().all()
         )
-        for asset_item in asset_items:
-            if asset_item.status == "error":
-                asset_item.status = "active"
-                asset_item.error = None
         asset_items = [
             asset_item
             for asset_item in asset_items
             if "assets" in plaid_policy.item_products(asset_item)
+            and asset_item.update_mode_reason != plaid_policy.NO_BANK_ACCOUNTS
         ]
+        for asset_item in asset_items:
+            if asset_item.status == "error":
+                asset_item.status = "active"
+                asset_item.error = None
         latest = (
             await db.execute(
                 select(PlaidAssetReport)
@@ -405,6 +486,7 @@ async def sync_item(
                     PlaidAssetReport.profile_id == profile.id,
                     PlaidAssetReport.environment == plaid_client.environment(),
                     PlaidAssetReport.removed_at.is_(None),
+                    or_(PlaidAssetReport.ingested_at.is_not(None), PlaidAssetReport.provider_removal_requested_at.is_(None)),
                 )
                 .order_by(PlaidAssetReport.created_at.desc())
                 .limit(1)
@@ -415,12 +497,9 @@ async def sync_item(
             latest is not None
             and sorted(latest.source_item_ids or []) == source_ids
             and (
-                (
-                    latest.status in {"pending", "ready"}
-                    and _now() - latest.created_at < timedelta(days=1)
-                )
+                latest.status in {"pending", "ready", "ingest_error"}
                 or (
-                    latest.status == "ingested"
+                    latest.status in {"ingested", "error"}
                     and _now() - latest.created_at
                     < timedelta(days=plaid_client.REFRESH_EVERY_DAYS)
                 )
@@ -434,37 +513,34 @@ async def sync_item(
                     profile_id=profile.id,
                     days_requested=210,
                 )
-                await db.commit()
+            await db.commit()
         except plaid_client.PlaidUnavailable as exc:
             asset_failed = 1
             if not statements_collectible:
                 item.status = "error"
                 item.error = str(exc)[:500]
-                item.last_pulled_at = _now()
                 item.next_refresh_at = _now() + timedelta(days=1)
                 await db.flush()
                 return {"pulled": 0, "skipped": 0, "failed": 1}
         else:
             asset_pulled = 0 if current else 1
             asset_skipped = 1 if current else 0
+            asset_failed = int(latest.status in {"error", "ingest_error"})
             if not statements_collectible:
-                item.status = "active"
-                item.error = None
-                item.last_pulled_at = _now()
-                item.next_refresh_at = _now() + timedelta(
-                    days=plaid_client.REFRESH_EVERY_DAYS
-                )
+                # A request or cache hit isn't new evidence. Only successful
+                # ingestion stamps last_pulled_at. Manual retries must not
+                # keep pushing the next monthly refresh into the future.
+                anchor = latest.created_at if current else _now()
+                item.next_refresh_at = anchor + timedelta(days=plaid_client.REFRESH_EVERY_DAYS)
                 await db.flush()
-                return {
-                    "pulled": 0 if current else 1,
-                    "skipped": 1 if current else 0,
-                    "failed": 0,
-                }
+                return {"pulled": asset_pulled, "skipped": asset_skipped, "failed": asset_failed}
 
     token = plaid_client.decrypt_token(item.encrypted_access_token)
     if not token:
         item.status = "error"
         item.error = "Stored bank credentials could not be read; reconnect the bank"
+        item.update_mode_reason = "item_login_required"
+        item.next_refresh_at = None
         await db.flush()
         return {"pulled": 0, "skipped": 0, "failed": 1}
     if scheduled and item.statements_refresh_state != "ready":
@@ -482,7 +558,6 @@ async def sync_item(
             }
         item.statements_refresh_state = "pending"
         item.statements_refresh_requested_at = _now()
-        item.last_pulled_at = _now()
         item.next_refresh_at = _now() + timedelta(days=1)
         await db.flush()
         return {
@@ -495,20 +570,22 @@ async def sync_item(
         listing = await plaid_client.statements_list(token)
         if listing.get("institution_name") and not item.institution_name:
             item.institution_name = str(listing["institution_name"])[:160]
-        if not item.accounts_label:
+    except plaid_client.PlaidUnavailable as exc:
+        item.status = "error"
+        item.error = str(exc)[:500]
+        item.next_refresh_at = _now() + timedelta(days=1)
+        await db.flush()
+        return {"pulled": asset_pulled, "skipped": asset_skipped, "failed": asset_failed + 1}
+    if not item.accounts_label:
+        try:
             accounts = await plaid_client.accounts_get(token)
             labels = [
                 " ".join(part for part in (account.get("name"), f"..{account['mask']}" if account.get("mask") else None) if part)
                 for account in accounts
             ]
             item.accounts_label = (" | ".join(labels))[:200] or None
-    except plaid_client.PlaidUnavailable as exc:
-        item.status = "error"
-        item.error = str(exc)[:500]
-        item.last_pulled_at = _now()
-        item.next_refresh_at = _now() + timedelta(days=1)
-        await db.flush()
-        return {"pulled": 0, "skipped": 0, "failed": 1}
+        except plaid_client.PlaidUnavailable:
+            pass  # The display label is optional; retain downloaded statements.
     item.statements_refresh_state = None
     item.statements_refresh_requested_at = None
 
@@ -531,6 +608,7 @@ async def sync_item(
     # and a stale ORM object would have poisoned every later statement.
     slot = await bank_statement_slot(db, profile.primary_bucket_id) if fresh else None
     slot_id = slot.id if slot is not None else None
+    item_id = item.id
     for statement in fresh[:MAX_STATEMENTS_PER_SYNC]:
         try:
             raw = await plaid_client.statements_download(token, statement["statement_id"])
@@ -592,19 +670,28 @@ async def sync_item(
             await db.commit()
             pulled += 1
         except Exception:  # noqa: BLE001
-            logger.exception("application Plaid statement sync failed item=%s", item.id)
+            logger.exception("application Plaid statement sync failed item=%s", item_id)
             await db.rollback()
-            item = await db.get(ApplicationPlaidItem, item.id)
+            item = await db.get(ApplicationPlaidItem, item_id)
             profile = await db.get(ApplicationProfile, item.profile_id) if item else None
             failed += 1
-            if item is None or profile is None:
+            if item is None or profile is None or item.status in {"removed", "revoked"}:
                 break
-    item = await db.get(ApplicationPlaidItem, item.id)
-    if item is not None:
-        item.status = "active"
-        item.error = None
-        item.last_pulled_at = _now()
-        item.next_refresh_at = _now() + timedelta(days=plaid_client.REFRESH_EVERY_DAYS)
+    item = await db.get(ApplicationPlaidItem, item_id, with_for_update=True)
+    if item is not None and item.status not in {"removed", "revoked"} and not (
+        item.status == "error" and item.update_mode_reason
+    ):
+        retry = bool(failed or asset_failed or len(fresh) > MAX_STATEMENTS_PER_SYNC)
+        item.status = "error" if failed or asset_failed else "active"
+        if failed or asset_failed:
+            item.error = "Some bank evidence could not be collected. Review the connection."
+        elif not item.update_mode_reason:
+            item.error = None
+        if pulled:
+            item.last_pulled_at = _now()
+        if failed or len(fresh) > MAX_STATEMENTS_PER_SYNC:
+            item.statements_refresh_state = "ready"
+        item.next_refresh_at = _now() + timedelta(days=1 if retry else plaid_client.REFRESH_EVERY_DAYS)
         await db.flush()
     return {
         "pulled": pulled + asset_pulled,
@@ -645,7 +732,7 @@ async def refresh_due() -> dict[str, int]:
                         ApplicationPlaidItem.auto_refresh.is_(True),
                         ApplicationPlaidItem.next_refresh_at.is_not(None),
                         ApplicationPlaidItem.next_refresh_at <= _now(),
-                    ).limit(MAX_ITEMS_PER_TICK)
+                    ).order_by(ApplicationPlaidItem.next_refresh_at).limit(MAX_ITEMS_PER_TICK)
                 )
             ).scalars().all()
         )

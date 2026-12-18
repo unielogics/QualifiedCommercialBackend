@@ -220,7 +220,7 @@ async def create_link_token(
     """
     today = date.today()
     available = set(products())
-    selected = set(requested_products or products())
+    selected = set(requested_products) if requested_products is not None else available
     if not selected or not selected.issubset(_SUPPORTED_PRODUCTS):
         raise PlaidUnavailable("At least one supported Plaid product is required")
     unavailable = selected - available
@@ -232,6 +232,9 @@ async def create_link_token(
     # without Statements does not block a valid Assets connection.
     initial_products = sorted(selected - {"statements"}) if "assets" in selected else ["statements"]
     optional_products = ["statements"] if selected == {"assets", "statements"} else []
+    # An explicit empty override means the public room has no registered
+    # return URL. Only an omitted override may use the authenticated app.
+    redirect = redirect_uri() if redirect_override is None else redirect_override
     resp = await _post(
         "/link/token/create",
         {
@@ -260,11 +263,7 @@ async def create_link_token(
             "language": "en",
             # Only present once the URI is registered with Plaid — see
             # redirect_uri() for why sending it early is worse than omitting it.
-            **(
-                {"redirect_uri": redirect_override or redirect_uri()}
-                if (redirect_override or redirect_uri())
-                else {}
-            ),
+            **({"redirect_uri": redirect} if redirect else {}),
             **({"webhook": webhook_url()} if webhook_url() else {}),
         },
     )
@@ -283,7 +282,10 @@ async def create_update_link_token(
     account_selection_enabled: bool = False,
     add_products: list[str] | None = None,
 ) -> str:
-    requested_products = [value for value in (add_products or []) if value in _SUPPORTED_PRODUCTS]
+    requested_products = list(add_products or [])
+    if requested_products and not set(requested_products).issubset(products()):
+        raise PlaidUnavailable("Selected Plaid product is unavailable")
+    redirect = redirect_uri() if redirect_override is None else redirect_override
     payload: dict[str, Any] = {
         "client_name": client_name(),
         "user": {"client_user_id": client_user_id},
@@ -291,11 +293,7 @@ async def create_update_link_token(
         "country_codes": ["US"],
         "language": "en",
         "update": {"account_selection_enabled": account_selection_enabled},
-        **(
-            {"redirect_uri": redirect_override or redirect_uri()}
-            if (redirect_override or redirect_uri())
-            else {}
-        ),
+        **({"redirect_uri": redirect} if redirect else {}),
     }
     if requested_products:
         payload["products"] = requested_products
@@ -389,11 +387,11 @@ async def statements_download(access_token: str, statement_id: str) -> bytes:
 
 
 async def accounts_get(access_token: str) -> list[dict[str, Any]]:
-    """-> [{name, mask}] for the row label ("Plaid Checking ··1111")."""
+    """Account labels and account types for verifying an update-mode selection."""
     resp = await _post("/accounts/get", {"access_token": access_token})
     out = []
     for a in resp.json().get("accounts") or []:
-        out.append({"name": a.get("name") or a.get("official_name"), "mask": a.get("mask")})
+        out.append({"name": a.get("name") or a.get("official_name"), "mask": a.get("mask"), "type": a.get("type")})
     return out
 
 

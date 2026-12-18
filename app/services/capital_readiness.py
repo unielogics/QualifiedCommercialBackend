@@ -2674,6 +2674,34 @@ def _underwriting_assumption_stamp(profile: ApplicationProfile) -> str:
     }, sort_keys=True).encode()).hexdigest()
 
 
+def _plaid_observations(cockpit: dict[str, Any]) -> dict[str, Any]:
+    """Informational readings for the latest complete month across the counted ledgers."""
+    bank = cockpit.get("bank") or {}
+    months = bank.get("months") or []
+    accounts = [a for a in bank.get("accounts") or [] if a.get("counted")]
+    if not months or not accounts:
+        return {}
+    period = months[-1]["month"]
+    readings = [r for account in accounts for r in account.get("series") or [] if r.get("month") == period]
+    if len(readings) != len(accounts) or not all("plaid_balance_days" in r for r in readings):
+        return {}
+    days = calendar.monthrange(*map(int, period.split("-")))[1]
+    values = {}
+    currencies = {r.get("plaid_currency") for r in readings}
+    if currencies == {"USD"} and all(r["plaid_balance_days"] == days for r in readings):
+        if all(r.get("average_balance") is not None for r in readings):
+            values["average_daily_balance"] = round(sum(r["average_balance"] for r in readings), 2)
+        # The low days of two accounts need not coincide.
+        if len(readings) == 1 and readings[0].get("low_balance") is not None:
+            values["low_balance"] = readings[0]["low_balance"]
+    if all(r.get("deposit_count") is not None for r in readings):
+        values["deposit_frequency"] = sum(r["deposit_count"] for r in readings)
+    if not values:
+        return {}
+    return {"period": period, "values": values, "currency": "USD" if currencies == {"USD"} else None,
+            "file_ids": sorted({f for row in readings for f in row.get("file_ids") or []})}
+
+
 async def load_financial_authority(db: AsyncSession, profile: ApplicationProfile) -> dict[str, Any]:
     """Read current business operands without promoting a draft or an estimate."""
     from app.services.financial_calculation_policy import financial_authority
@@ -2684,7 +2712,12 @@ async def load_financial_authority(db: AsyncSession, profile: ApplicationProfile
         return financial_authority({})
     from app.services.financial_cockpit import load_cockpit
 
-    return financial_authority(await load_cockpit(db, profile))
+    cockpit = await load_cockpit(db, profile)
+    authority = financial_authority(cockpit)
+    observations = _plaid_observations(cockpit)
+    if observations:
+        authority["plaid_observations"] = observations
+    return authority
 
 
 def snapshot_authority_matches(
@@ -2698,6 +2731,7 @@ def snapshot_authority_matches(
                    if isinstance(item, dict) and item.get("kind") == "financial_calculation_authority"), None)
     return bool(getattr(row, "formula_version", None) == FORMULA_VERSION
                 and authority_matches(stored, authority)
+                and stored.get("plaid_observations") == authority.get("plaid_observations")
                 and stored.get("underwriting_assumption_stamp") == _underwriting_assumption_stamp(profile))
 
 
@@ -3541,6 +3575,10 @@ async def recompute(
         fact = next((fact_map.get(alias) for alias in aliases if fact_map.get(alias)), None)
         value = _decimal(_normalized_fact_value(fact)) if fact is not None else None
         accepted_debt_metric = key == "monthly_debt_payments" and accepted_debt is not None
+        observations = authority.get("plaid_observations") or {}
+        from_plaid = fact is None and key in observations.get("values", {})
+        if from_plaid:
+            value = _decimal(observations["values"][key])
         if accepted_debt_metric:
             value = financial_version_selection.debt_schedule_monthly(accepted_debt.body)
             fact = None
@@ -3559,6 +3597,8 @@ async def recompute(
                     "fact_id": str(fact.id) if fact is not None else None,
                     "fact_status": "accepted" if fact is not None else None,
                     "threshold_policy": None,
+                    **({"kind": "plaid_assets", "period": observations["period"],
+                        "currency": observations.get("currency") if unit == "currency" else None} if from_plaid else {}),
                     **({"kind": "accepted_debt_schedule", "version_id": str(accepted_debt.id)} if accepted_debt_metric else {}),
                 },
             )

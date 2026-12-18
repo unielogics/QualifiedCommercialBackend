@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.dealer_os.models import DealerDocument, DealerPlaidItem
+from app.dealer_os.models import DealerBusiness, DealerDocument, DealerPlaidItem
 from app.dealer_os.services import plaid_client
-from app.models.application_profile import ApplicationPlaidItem, PlaidAssetReport
+from app.models.application_profile import (
+    ApplicationPlaidItem,
+    ApplicationProfile,
+    PlaidAssetReport,
+)
 from app.models.bucket import BucketFile
 from app.services import plaid_policy
 
@@ -27,6 +31,8 @@ def active_environment(item: PlaidItem) -> bool:
 
 
 def decrypted_access_token(item: PlaidItem) -> str:
+    if item.status in {"removed", "revoked"}:
+        raise plaid_client.PlaidUnavailable("Reconnect this bank to authorize access")
     if not active_environment(item):
         raise plaid_client.PlaidUnavailable(
             f"This is a {item.environment} connection and cannot be used in "
@@ -41,6 +47,9 @@ def decrypted_access_token(item: PlaidItem) -> str:
 async def complete_update(db: AsyncSession, item: PlaidItem) -> None:
     token = decrypted_access_token(item)
     policy, _owner = await plaid_policy.for_item(db, item)
+    granted = await plaid_policy.consented_products(db, item)
+    if not policy.selected_products or not set(policy.selected_products).issubset(granted):
+        raise plaid_client.PlaidUnavailable("Accept the current bank disclosure before continuing")
     requested_products = plaid_policy.pending_products(item, policy)
     state = await plaid_policy.reconcile_item(db, item)
     error = (state.get("item") or {}).get("error") or state.get("error")
@@ -55,6 +64,14 @@ async def complete_update(db: AsyncSession, item: PlaidItem) -> None:
     ):
         plaid_policy.mark_optional_statements_unavailable(item, policy)
     accounts = await plaid_client.accounts_get(token)
+    if policy.assets_enabled and not any(
+        row.get("type") in {None, "depository"} for row in accounts
+    ):
+        item.status = "active"
+        plaid_policy.request_account_selection(item)
+        raise plaid_client.PlaidUnavailable(plaid_policy.SELECT_ACCOUNT_MESSAGE)
+    if item.update_mode_reason == plaid_policy.NO_BANK_ACCOUNTS:
+        item.update_mode_reason = plaid_policy.update_reason(plaid_policy.pending_products(item, policy))
     labels = [
         f"{row.get('name') or 'Account'} ··{row.get('mask')}"
         if row.get("mask")
@@ -86,7 +103,7 @@ async def owner_asset_reports(
         (
             await db.execute(
                 select(PlaidAssetReport)
-                .where(owner_filter)
+                .where(owner_filter, PlaidAssetReport.environment == plaid_client.environment())
                 .order_by(PlaidAssetReport.created_at.desc())
             )
         )
@@ -105,10 +122,17 @@ async def create_asset_report(
 ) -> PlaidAssetReport:
     if (profile_id is None) == (dealer_id is None):
         raise ValueError("Exactly one Asset Report owner is required")
+    if not 0 <= days_requested <= 210:
+        raise plaid_client.PlaidUnavailable("The bank disclosure allows up to 210 days of Assets history")
     usable = [
         item
         for item in items
         if item.status == "active"
+        and item.update_mode_reason != plaid_policy.NO_BANK_ACCOUNTS
+        and (
+            (profile_id is not None and isinstance(item, ApplicationPlaidItem) and item.profile_id == profile_id)
+            or (dealer_id is not None and isinstance(item, DealerPlaidItem) and item.dealer_id == dealer_id)
+        )
         and active_environment(item)
         and "assets" in plaid_policy.item_products(item)
     ]
@@ -116,8 +140,29 @@ async def create_asset_report(
         raise plaid_client.PlaidUnavailable(
             "Authorize Plaid Assets on at least one healthy bank connection first"
         )
-    access_tokens = [decrypted_access_token(item) for item in usable]
     owner_id = profile_id or dealer_id
+    # Manual confirmation can race an initial background sync, a scheduled
+    # pull, or another button press. Reuse the same in-flight report.
+    await db.get(ApplicationProfile if profile_id else DealerBusiness, owner_id, with_for_update=True)
+    owner_filter = (
+        PlaidAssetReport.profile_id == profile_id if profile_id
+        else PlaidAssetReport.dealer_id == dealer_id
+    )
+    pending = (await db.execute(
+        select(PlaidAssetReport).where(
+            owner_filter,
+            PlaidAssetReport.environment == plaid_client.environment(),
+            PlaidAssetReport.days_requested == days_requested,
+            PlaidAssetReport.status.in_(("pending", "ready", "ingest_error")),
+            PlaidAssetReport.removed_at.is_(None),
+            PlaidAssetReport.provider_removal_requested_at.is_(None),
+        ).order_by(PlaidAssetReport.created_at.desc())
+    )).scalars().all()
+    source_ids = sorted(str(item.id) for item in usable)
+    for existing in pending:
+        if sorted(existing.source_item_ids or []) == source_ids:
+            return existing
+    access_tokens = [decrypted_access_token(item) for item in usable]
     report_id, report_token = await plaid_client.asset_report_create(
         access_tokens,
         client_report_id=str(owner_id),
@@ -131,7 +176,7 @@ async def create_asset_report(
         environment=plaid_client.environment(),
         status="pending",
         days_requested=days_requested,
-        source_item_ids=[str(item.id) for item in usable],
+        source_item_ids=source_ids,
     )
     db.add(report)
     await db.flush()
@@ -140,6 +185,78 @@ async def create_asset_report(
 
 def queue_report_cleanup(report: PlaidAssetReport) -> None:
     report.provider_removal_requested_at = report.provider_removal_requested_at or _now()
+
+
+async def authorized_report_items(db: AsyncSession, report: PlaidAssetReport) -> list[PlaidItem]:
+    """Re-check the whole aggregate before retrieving anything from Plaid.
+
+    A webhook or retry may arrive after a disconnect, a policy change or a
+    newer refusal. We cannot retrieve a subset of an existing report.
+    """
+    if (
+        report.environment != plaid_client.environment()
+        or report.status not in {"pending", "ready", "ingest_error"}
+        or report.ingested_at or report.removed_at or report.provider_removal_requested_at
+        or not report.source_item_ids or report.days_requested > 210
+    ):
+        return []
+    model = DealerPlaidItem if report.dealer_id else ApplicationPlaidItem
+    owner = (
+        DealerPlaidItem.dealer_id == report.dealer_id if report.dealer_id
+        else ApplicationPlaidItem.profile_id == report.profile_id
+    )
+    source_ids = {UUID(str(value)) for value in report.source_item_ids}
+    sources = list((await db.execute(
+        select(model).where(
+            owner, model.id.in_(source_ids), model.environment == report.environment,
+            model.status.in_(("active", "error")), model.encrypted_access_token.is_not(None),
+        ).execution_options(populate_existing=True)
+    )).scalars().all())
+    if len(sources) != len(source_ids) or any(
+        "assets" not in plaid_policy.item_products(item) for item in sources
+    ):
+        return []
+    if "assets" not in await plaid_policy.consented_products(db, sources[0]):
+        return []
+    return sources
+
+
+def record_asset_delivery(
+    report: PlaidAssetReport, sources: list[PlaidItem], payload: dict
+) -> None:
+    """Only acknowledge Items actually represented in a delivered report.
+
+    Plaid allows partial aggregate reports. A separate statements refresh,
+    login error or a paused connection must keep its own state and deadline.
+    """
+    delivered = {
+        row.get("item_id") for row in (payload.get("report") or payload).get("items", [])
+        if any(account.get("type") in {None, "depository"} for account in row.get("accounts") or [])
+    }
+    missing_history = {
+        (warning.get("cause") or {}).get("item_id") for warning in payload.get("warnings") or []
+        if warning.get("warning_code") == "TRANSACTIONS_UNAVAILABLE"
+    }
+    now = _now()
+    report.status = "ingested"
+    report.ready_at = report.ready_at or now
+    report.ingested_at = now
+    report.error = None
+    for item in sources:
+        if item.status != "active":
+            continue
+        if item.item_id not in delivered:
+            report.error = "Plaid returned partial bank history. Review the connection or upload statements."
+            plaid_policy.request_account_selection(item)
+            continue
+        if item.item_id in missing_history or None in missing_history:
+            report.error = "Plaid returned partial bank history. Review the connection or upload statements."
+            item.error = report.error
+            continue
+        item.last_pulled_at = now
+        if item.auto_refresh and not item.statements_refresh_state and not item.error:
+            item.next_refresh_at = now + timedelta(days=plaid_client.REFRESH_EVERY_DAYS)
+    queue_report_cleanup(report)
 
 
 async def _remove_provider_report(report: PlaidAssetReport) -> None:
@@ -219,8 +336,6 @@ async def retained_report_pdf(db: AsyncSession, report: PlaidAssetReport) -> byt
         if doc is not None and doc.dealer_id == report.dealer_id:
             key = doc.s3_key
     elif report.bucket_file_id and report.profile_id:
-        from app.models.application_profile import ApplicationProfile
-
         profile = await db.get(ApplicationProfile, report.profile_id)
         file = await db.get(BucketFile, report.bucket_file_id)
         if (
@@ -247,6 +362,14 @@ async def report_pdf(db: AsyncSession, report: PlaidAssetReport) -> bytes:
         return archived
     if report.environment != plaid_client.environment():
         raise plaid_client.PlaidUnavailable("Asset Report belongs to another Plaid environment")
+    # Previously stored evidence remains readable after revocation. A fresh
+    # provider retrieval must still have permission for the whole aggregate.
+    sources = await authorized_report_items(db, report)
+    if not sources:
+        raise plaid_client.PlaidUnavailable("No authorized report download is available")
+    policy, owner = await plaid_policy.for_item(db, sources[0])
+    if not owner or not policy.assets_enabled:
+        raise plaid_client.PlaidUnavailable("Asset Reports are disabled for this file")
     token = plaid_client.decrypt_token(report.encrypted_asset_report_token)
     if not token:
         raise plaid_client.PlaidUnavailable("The archived Asset Report is temporarily unavailable")
@@ -314,7 +437,10 @@ async def remove_reports_for_item(
     item_key = str(item.id)
     for report in reports:
         if item_key in (report.source_item_ids or []):
-            await remove_asset_report(db, report, strict=strict)
+            # A failed report with no archived evidence must not prevent the
+            # user from disconnecting. Keep the archive guard and provider
+            # cleanup request intact even when revocation proceeds.
+            await remove_asset_report(db, report, strict=strict and report.status != "error")
 
 
 async def disconnect_item(

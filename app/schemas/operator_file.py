@@ -120,6 +120,15 @@ class UnifiedActionDefinition(BaseModel):
     confirmation_label: str
 
 
+class PlaidMonitoring(BaseModel):
+    status: Literal["reconnect", "error", "overdue", "paused", "pending", "active", "disconnected"]
+    connection_count: int
+    auto_refresh_count: int
+    last_evidence_at: datetime | None
+    next_refresh_at: datetime | None
+    latest_report_status: str | None
+
+
 class UnifiedFileRow(BaseModel):
     experience_mode: Literal["application", "blueprint"] = "application"
     blueprint_revision: int | None = None
@@ -171,6 +180,7 @@ class UnifiedFileRow(BaseModel):
     approved_dscr: float | None = None
     funding_opportunity: dict | None = None
     capital_readiness: dict | None = None
+    plaid_monitoring: PlaidMonitoring | None = None
     capital_readiness_score: float | None = None
     capital_readiness_band: str | None = None
     capital_readiness_review_status: str | None = None

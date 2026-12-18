@@ -2369,6 +2369,8 @@ def _coverage_for_files(
     required_months = _configured_period_count(requirement, "months")
     required_years = _configured_period_count(requirement, "years")
     if required_months:
+        from app.services.financial_cockpit import selected_bank_months
+
         months: set[str] = set()
         unknown_period_files = 0
         for file in files:
@@ -2377,7 +2379,7 @@ def _coverage_for_files(
                 file_months.add(file.statement_period)
             analysis = analyses.get(file.id)
             file_months.update(
-                statement_months_from_analysis(analysis.analysis if analysis else None)
+                selected_bank_months(analysis.analysis if analysis else None, counted_accounts)
             )
             if file_months:
                 months.update(file_months)

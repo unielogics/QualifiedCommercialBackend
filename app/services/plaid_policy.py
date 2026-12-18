@@ -27,6 +27,21 @@ from app.models.application_profile import (
 PlaidItem = DealerPlaidItem | ApplicationPlaidItem
 PRODUCT_ORDER = ("assets", "statements")
 PRODUCT_UPDATE_REASONS = {"add_assets", "add_statements", "add_products"}
+NO_BANK_ACCOUNTS = "no_bank_accounts"
+SELECT_ACCOUNT_MESSAGE = (
+    "Plaid returned no usable business bank history. Select a business checking "
+    "account, connect another bank, or upload statements."
+)
+
+
+def request_account_selection(item: PlaidItem) -> None:
+    if item.status != "active":
+        return
+    item.update_mode_reason = NO_BANK_ACCOUNTS
+    item.update_mode_account_selection = True
+    item.error = SELECT_ACCOUNT_MESSAGE
+    if "statements" not in item_products(item) and not item.statements_refresh_state:
+        item.next_refresh_at = None
 
 
 class InvalidPlaidPolicy(ValueError):
@@ -143,6 +158,19 @@ async def for_item(
     return await for_profile(db, owner)
 
 
+async def application_consent(db: AsyncSession, profile_id) -> ApplicationBankConsent | None:
+    """A newer refusal or revocation takes priority over every earlier grant."""
+    row = (
+        await db.execute(
+            select(ApplicationBankConsent)
+            .where(ApplicationBankConsent.profile_id == profile_id)
+            .order_by(ApplicationBankConsent.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return row if row and row.granted and row.revoked_at is None else None
+
+
 async def consented_products(db: AsyncSession, item: PlaidItem) -> list[str]:
     """Read the owner's active consent independently of the file's preferences."""
     from app.dealer_os.services import bank_consent
@@ -153,21 +181,16 @@ async def consented_products(db: AsyncSession, item: PlaidItem) -> list[str]:
             return []
         version, scope = consent.version, consent.product_scope
     else:
-        row = (
-            await db.execute(
-                select(ApplicationBankConsent)
-                .where(
-                    ApplicationBankConsent.profile_id == item.profile_id,
-                    ApplicationBankConsent.granted.is_(True),
-                    ApplicationBankConsent.revoked_at.is_(None),
-                )
-                .order_by(ApplicationBankConsent.created_at.desc())
-                .limit(1)
-            )
-        ).scalar_one_or_none()
+        row = await application_consent(db, item.profile_id)
         if row is None:
             return []
         version, scope = row.disclosure_version, row.product_scope
+
+    return products_for_consent(version, scope)
+
+
+def products_for_consent(version: str | None, scope: Iterable[object] | None) -> list[str]:
+    from app.dealer_os.services import bank_consent
 
     products = _clean_products(scope)
     if version == bank_consent.BANK_DISCLOSURE_VERSION:
@@ -210,6 +233,8 @@ def refresh_policy(
             item.status = "active"
             item.error = None
     allowed = selected & permitted
+    if item.update_mode_reason == NO_BANK_ACCOUNTS:
+        allowed.discard("assets")
     return PlaidProductPolicy("assets" in allowed, "statements" in allowed)
 
 
@@ -237,10 +262,14 @@ def mark_optional_statements_unavailable(
 def authorization_state(item: PlaidItem, policy: PlaidProductPolicy) -> str:
     if item.status == "removed":
         return "removed"
+    if item.status == "revoked":
+        return "attention_required"
     if item.plaid_products_checked_at is None:
         return "checking"
     selected = set(policy.selected_products)
     reason = getattr(item, "update_mode_reason", None)
+    if reason == NO_BANK_ACCOUNTS and policy.assets_enabled:
+        return "attention_required"
     if pending_products(item, policy) or (
         (reason == "add_assets" and "assets" in selected)
         or (reason == "add_statements" and "statements" in selected)
@@ -267,6 +296,8 @@ def update_reason(missing: Iterable[str]) -> str | None:
 
 async def reconcile_item(db: AsyncSession, item: PlaidItem) -> dict:
     """Persist /item/get's authoritative product and error state."""
+    if item.status in {"removed", "revoked"} or item.environment != plaid_client.environment():
+        raise plaid_client.PlaidUnavailable("Reconnect this bank to authorize access")
     token = plaid_client.decrypt_token(item.encrypted_access_token)
     if not token:
         item.status = "error"
@@ -295,7 +326,7 @@ async def reconcile_item(db: AsyncSession, item: PlaidItem) -> dict:
             or "Bank connection needs attention"
         )[:500]
         item.update_mode_reason = str(error.get("error_code") or "item_error").lower()[:32]
-    else:
+    elif item.update_mode_reason != NO_BANK_ACCOUNTS:
         policy, _owner = await for_item(db, item)
         missing = pending_products(item, policy)
         item.status = "active"

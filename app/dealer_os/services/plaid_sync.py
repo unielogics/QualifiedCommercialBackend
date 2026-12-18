@@ -41,19 +41,30 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-async def _bookkeep(db: AsyncSession, item_pk, *, error: str | None, retry_days: int) -> None:
+async def _bookkeep(
+    db: AsyncSession, item_pk, *, error: str | None, retry_days: int,
+    pulled: bool = False, retry_download: bool = False,
+) -> None:
     """Stamp the item's sync outcome in its OWN short transaction, immune to
     whatever state the sync loop left the session in."""
     await db.rollback()  # clear any in-flight state first
     item = (
-        await db.execute(select(DealerPlaidItem).where(DealerPlaidItem.id == item_pk))
+        await db.execute(select(DealerPlaidItem).where(DealerPlaidItem.id == item_pk).with_for_update())
     ).scalar_one_or_none()
     if item is None or item.status in {"removed", "revoked"}:
         return
-    item.last_pulled_at = _now()
+    if item.update_mode_reason == plaid_policy.NO_BANK_ACCOUNTS and "statements" not in plaid_policy.item_products(item):
+        return
+    if item.status == "error" and item.update_mode_reason:
+        return
+    if pulled:
+        item.last_pulled_at = _now()
+    if retry_download:
+        item.statements_refresh_state = "ready"
     item.next_refresh_at = _now() + timedelta(days=retry_days)
     item.status = "error" if error else "active"
-    item.error = (error or None) and error[:500]
+    if error or not item.update_mode_reason:
+        item.error = (error or None) and error[:500]
     await log_action(
         db,
         item.dealer_id,
@@ -112,6 +123,7 @@ async def sync_item(
         and item.update_mode_reason
         and item.update_mode_reason not in plaid_policy.PRODUCT_UPDATE_REASONS
     ):
+        item.next_refresh_at = None
         return {"pulled": 0, "skipped": 1, "failed": 0}
     policy = plaid_policy.refresh_policy(item, policy, consented)
     statements_collectible = policy.statements_enabled
@@ -130,14 +142,13 @@ async def sync_item(
             report, created = await plaid_assets.ensure_asset_report(
                 db,
                 dealer_id=dealer_id,
+                trigger_id=item_pk,
             )
             await db.commit()
             if report.status in {"ready", "ingest_error"}:
-                await plaid_assets.ingest_asset_report(db, report.asset_report_id)
+                report = await plaid_assets.ingest_asset_report(db, report.asset_report_id)
                 await db.commit()
-                report_status = "ingested"
-            else:
-                report_status = report.status
+            report_status = report.status
         except Exception as exc:
             logger.exception(
                 "dealer-os plaid: asset report refresh failed for item %s", item_label
@@ -147,21 +158,15 @@ async def sync_item(
                 await _bookkeep(db, item_pk, error=str(exc), retry_days=1)
                 return {"pulled": 0, "skipped": 0, "failed": 1}
         else:
-            asset_pulled = 1 if created or report_status == "ingested" else 0
+            asset_pulled = int(created)
             asset_skipped = 0 if created else 1
-            asset_failed = 1 if report_status == "error" else 0
+            asset_failed = int(report_status in {"error", "ingest_error"})
             if not statements_collectible:
                 await _bookkeep(
                     db,
                     item_pk,
-                    error=(
-                        report.error
-                        if report_status == "error"
-                        else None
-                    ),
-                    retry_days=(
-                        1 if report_status in {"pending", "error"} else plaid_client.REFRESH_EVERY_DAYS
-                    ),
+                    error=report.error if report_status == "error" else None,
+                    retry_days=plaid_client.REFRESH_EVERY_DAYS,
                 )
                 return {
                     "pulled": asset_pulled,
@@ -190,7 +195,6 @@ async def sync_item(
             }
         item.statements_refresh_state = "pending"
         item.statements_refresh_requested_at = _now()
-        item.last_pulled_at = _now()
         # Safety retry if Plaid never delivers a webhook. The next scheduled
         # run requests again; no PDFs are downloaded until completion.
         item.next_refresh_at = _now() + timedelta(days=1)
@@ -290,7 +294,13 @@ async def sync_item(
             await db.rollback()  # reset for the next statement
             failed += 1
 
-    await _bookkeep(db, item_pk, error=None, retry_days=plaid_client.REFRESH_EVERY_DAYS)
+    retry_download = bool(failed or len(fresh) > len(capped))
+    await _bookkeep(
+        db, item_pk,
+        error="Some bank evidence could not be collected. Review the connection." if failed or asset_failed else None,
+        retry_days=1 if retry_download or asset_failed else plaid_client.REFRESH_EVERY_DAYS,
+        pulled=bool(pulled), retry_download=retry_download,
+    )
     logger.info(
         "dealer-os plaid: item %s pulled=%d skipped=%d failed=%d",
         item_label, pulled, skipped, failed,
@@ -325,6 +335,7 @@ async def refresh_due() -> dict:
                         DealerPlaidItem.next_refresh_at.is_not(None),
                         DealerPlaidItem.next_refresh_at <= _now(),
                     )
+                    .order_by(DealerPlaidItem.next_refresh_at)
                     .limit(MAX_ITEMS_PER_TICK)
                 )
             )
