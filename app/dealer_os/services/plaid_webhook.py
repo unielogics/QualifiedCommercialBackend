@@ -53,7 +53,7 @@ async def _item(
 ) -> DealerPlaidItem | ApplicationPlaidItem | None:
     dealer_item = (
         await db.execute(
-            select(DealerPlaidItem).where(
+            select(DealerPlaidItem).with_for_update().where(
                 DealerPlaidItem.item_id == item_id,
                 DealerPlaidItem.environment == environment,
             )
@@ -63,7 +63,7 @@ async def _item(
         return dealer_item
     return (
         await db.execute(
-            select(ApplicationPlaidItem).where(
+            select(ApplicationPlaidItem).with_for_update().where(
                 ApplicationPlaidItem.item_id == item_id,
                 ApplicationPlaidItem.environment == environment,
             )
@@ -88,7 +88,7 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
             return "ignored: no asset_report_id"
         report = (
             await db.execute(
-                select(PlaidAssetReport).where(
+                select(PlaidAssetReport).with_for_update().where(
                     PlaidAssetReport.asset_report_id == report_id,
                     PlaidAssetReport.environment == environment,
                 )
@@ -101,8 +101,10 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
         if report.ingested_at is not None:
             return "asset report already ingested"
         if code == "PRODUCT_READY":
-            if report.ingested_at is not None:
-                return "asset report already ingested"
+            if report.status == "error":
+                return "ignored: asset report failed"
+            if getattr(report, "provider_removal_requested_at", None):
+                return "ignored: asset report cleanup pending"
             if report.dealer_id is not None:
                 owner = await db.get(DealerBusiness, report.dealer_id)
                 enabled = bool(owner and owner.plaid_assets_enabled)
@@ -147,6 +149,8 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
     # schedule work for the revoked Item.
     if item.status == "revoked" and code != "USER_PERMISSION_REVOKED":
         return "ignored: item revoked"
+    if item.status == "removed":
+        return "ignored: item removed"
 
     # ── The connection is gone, by the user's own choice ──
     if code == "USER_PERMISSION_REVOKED":
@@ -156,7 +160,10 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
         item.update_mode_reason = "user_permission_revoked"
         item.update_mode_account_selection = False
         item.auto_refresh = False
+        item.is_primary_operating = False
         item.next_refresh_at = None
+        item.statements_refresh_state = None
+        item.statements_refresh_requested_at = None
         # The token cannot be used after revocation, and keeping bank
         # credentials we are forbidden to use is the wrong default.
         item.encrypted_access_token = None
@@ -226,6 +233,8 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
 
     # ── Statements finished extracting ──
     if wtype == "STATEMENTS" and code == "STATEMENTS_REFRESH_COMPLETE":
+        if item.status == "error" and getattr(item, "update_mode_reason", None):
+            return "ignored: bank needs attention"
         policy, owner = await plaid_policy.for_item(db, item)
         if owner is None or not policy.statements_enabled:
             item.statements_refresh_state = None
@@ -235,7 +244,8 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
             # Due immediately — the scheduler tick picks it up and does the
             # actual pull, so the webhook stays fast and this stays idempotent.
             item.next_refresh_at = _now()
-            item.error = None
+            if getattr(item, "update_mode_reason", None) != plaid_policy.NO_BANK_ACCOUNTS:
+                item.error = None
             item.statements_refresh_state = "ready"
             return "sync queued"
         item.error = "Plaid could not extract statements from this connection."

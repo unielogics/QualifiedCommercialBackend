@@ -1149,10 +1149,15 @@ async def _decorate_pipeline_state(
     display_contexts = await bulk_contexts(db, list({profile.id: profile for profile in profile_map.values()}.values())) if user.role in INTERNAL_ROLES else {}
     profile_ids = {profile.id for profile in profile_map.values()}
     opportunities = {}
+    monitoring = {}
     if user.role in INTERNAL_ROLES:
         from app.services.funding_opportunities import bulk_summaries
+        from app.services.plaid_monitoring import bulk_monitoring
 
         opportunities = await bulk_summaries(db, list(profile_ids))
+        monitoring = await bulk_monitoring(
+            db, list(profile_map.values()), {row.dealer_id for row in rows if row.dealer_id}
+        )
     readiness_by_profile: dict[UUID, ApplicationCapitalReadinessSnapshot] = {}
     if profile_ids:
         latest_versions = (
@@ -1221,6 +1226,11 @@ async def _decorate_pipeline_state(
     for row in rows:
         profile = _profile_for_row(row, profile_map)
         row.funding_opportunity = opportunities.get(profile.id) if profile else None
+        dealer_id = getattr(profile, "dealer_id", None) if profile else row.dealer_id
+        row.plaid_monitoring = (
+            monitoring.get(("dealer", dealer_id)) if dealer_id
+            else monitoring.get(("application", profile.id)) if profile else None
+        )
         readiness = readiness_by_profile.get(profile.id) if profile else None
         status_value = _pipeline_status_for_row(row, profile)
         can_view_economics = user.role in INTERNAL_ROLES

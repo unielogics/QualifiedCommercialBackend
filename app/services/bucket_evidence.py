@@ -190,6 +190,8 @@ def statement_months_from_analysis(analysis: dict | None) -> set[str]:
     values: list[object] = [key_facts.get("statement_period")]
     for row in key_facts.get("months") or []:
         if isinstance(row, dict):
+            if key_facts.get("source") == "plaid_assets" and row.get("transaction_period_complete") is False:
+                continue
             # One row is one statement: its period names the month. A bare
             # start date is the fallback when the model offered nothing better.
             period = next((row.get(key) for key in ("statement_period", "period", "month") if row.get(key)), None)

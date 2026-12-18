@@ -167,7 +167,7 @@ async def test_sync_gates_each_product_without_interrupting_assets(
         plaid_policy, "for_item", AsyncMock(return_value=(plaid_policy.from_owner(owner), owner))
     )
     consent = SimpleNamespace(
-        disclosure_version=bank_consent.BANK_DISCLOSURE_VERSION, product_scope=scope
+        granted=True, revoked_at=None, disclosure_version=bank_consent.BANK_DISCLOSURE_VERSION, product_scope=scope
     ) if scope else None
     monkeypatch.setattr(
         bank_consent, "state", AsyncMock(return_value=bank_consent.ConsentState(

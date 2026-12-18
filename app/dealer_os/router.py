@@ -17726,6 +17726,8 @@ async def update_dealer_plaid_settings(
     authorized_ids: list[UUID] = []
     pending_ids: list[str] = []
     for item in items:
+        if item.status == "revoked":
+            continue
         if not before.statements_enabled and proposed.statements_enabled:
             item.plaid_unavailable_products = [
                 value
@@ -17737,7 +17739,8 @@ async def update_dealer_plaid_settings(
         except plaid_client.PlaidUnavailable as exc:
             item.error = str(exc)[:500]
         missing = plaid_policy.pending_products(item, proposed)
-        item.update_mode_reason = plaid_policy.update_reason(missing) or item.update_mode_reason
+        if item.status == "active":
+            item.update_mode_reason = plaid_policy.update_reason(missing) or item.update_mode_reason
         if missing:
             pending_ids.append(str(item.id))
         elif item.status == "active" and consent_valid:
@@ -17977,6 +17980,8 @@ async def plaid_exchange(
     dealer = await resolve_dealer_scope(db, user, dealer_id)
     policy = plaid_policy.from_owner(dealer)
     await _lock_dealer_related_writes(db, dealer.id)
+    if not await bank_consent.has_consent(db, dealer.id, policy.selected_products):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, _NO_BANK_CONSENT)
     _plaid_cooldown("exchange", dealer.id, 5)
     try:
         access_token, item_id = await plaid_client.exchange_public_token(payload.public_token)
@@ -18970,7 +18975,7 @@ async def public_room_link_token(
             requested_products=policy.selected_products,
             # The room is public; its OAuth return must be a public page, not
             # the team app's authenticated one.
-            redirect_override=plaid_client.room_redirect_uri() or None,
+            redirect_override=plaid_client.room_redirect_uri(),
         )
     except plaid_client.PlaidUnavailable as exc:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)) from exc
@@ -19000,7 +19005,7 @@ async def public_room_update_link_token(
             access_token=plaid_lifecycle.decrypted_access_token(item),
             client_user_id=str(dealer.id),
             display_name=dealer.legal_name or dealer.name,
-            redirect_override=plaid_client.room_redirect_uri() or None,
+            redirect_override=plaid_client.room_redirect_uri(),
             account_selection_enabled=(
                 payload.account_selection_enabled
                 or item.update_mode_account_selection
@@ -19108,6 +19113,8 @@ async def public_room_plaid_exchange(
     except LookupError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
     policy = plaid_policy.from_owner(dealer)
+    if not await bank_consent.has_consent(db, dealer.id, policy.selected_products):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, _NO_BANK_CONSENT)
     _plaid_cooldown("exchange", dealer.id, 5)
     try:
         access_token, item_id = await plaid_client.exchange_public_token(payload.public_token)
@@ -19294,7 +19301,7 @@ async def plaid_refresh(
         ),
     )
     _plaid_cooldown("refresh", dealer.id, 60)
-    items = [i for i in await _plaid_items(db, dealer.id) if i.status != "removed"]
+    items = [i for i in await _plaid_items(db, dealer.id) if i.status not in {"removed", "revoked"}]
     for item in items:
         background.add_task(
             _background_plaid_first_sync,
@@ -19343,11 +19350,13 @@ async def plaid_patch(
             )
         )
     ).scalar_one_or_none()
-    if item is None:
+    if item is None or item.status == "removed" or item.environment != plaid_client.environment():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Bank connection not found for this client")
+    if item.status == "revoked":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Reconnect this bank before updating it")
     if payload.auto_refresh is not None:
         item.auto_refresh = payload.auto_refresh
-        if payload.auto_refresh and item.next_refresh_at is None:
+        if payload.auto_refresh and item.next_refresh_at is None and item.status == "active":
             item.next_refresh_at = datetime.now(timezone.utc)
         await log_action(
             db, dealer.id, user, "plaid.auto_refresh", "plaid_item", entity_id=item.id,
@@ -19464,6 +19473,7 @@ async def _dealer_asset_report(
             select(PlaidAssetReport).where(
                 PlaidAssetReport.id == report_id,
                 PlaidAssetReport.dealer_id == dealer_id,
+                PlaidAssetReport.environment == plaid_client.environment(),
             )
         )
     ).scalar_one_or_none()

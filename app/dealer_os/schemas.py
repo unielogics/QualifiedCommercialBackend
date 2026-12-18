@@ -3170,7 +3170,7 @@ class PlaidAssetReportRead(ORM):
 
 
 class PlaidAssetReportCreate(BaseModel):
-    days_requested: int = Field(default=210, ge=0, le=731)
+    days_requested: int = Field(default=210, ge=0, le=210)
 
 
 class PlaidExchange(BaseModel):

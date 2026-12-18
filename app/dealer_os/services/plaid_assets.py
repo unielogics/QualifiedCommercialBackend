@@ -25,7 +25,7 @@ from app.dealer_os.models import (
     DealerPlaidItem,
 )
 from app.models.application_profile import PlaidAssetReport
-from app.services import plaid_lifecycle
+from app.services import plaid_lifecycle, plaid_policy
 
 from . import buckets_link, plaid_client
 from .accounts import match_or_create_account
@@ -160,6 +160,11 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     generated = _day(report.get("date_generated"))
     requested = _number(report.get("days_requested"))
+    unavailable = {
+        (warning.get("cause") or {}).get("item_id")
+        for warning in payload.get("warnings") or []
+        if warning.get("warning_code") == "TRANSACTIONS_UNAVAILABLE"
+    }
 
     for item in report.get("items") or []:
         if not isinstance(item, dict):
@@ -168,11 +173,20 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
         for account in item.get("accounts") or []:
             if not isinstance(account, dict):
                 continue
+            # A credit-card payment is not a business deposit. The archived
+            # PDF retains non-depository accounts for manual review.
+            if account.get("type") and account["type"] != "depository":
+                continue
+            currency = (account.get("balances") or {}).get("iso_currency_code")
+            transactions_available = (
+                None not in unavailable and item.get("item_id") not in unavailable
+                and isinstance(account.get("transactions"), list)
+            )
             monthly_transactions: dict[str, list[dict[str, Any]]] = defaultdict(list)
             monthly_balances: dict[str, list[tuple[date, float]]] = defaultdict(list)
 
             for transaction in account.get("transactions") or []:
-                if not isinstance(transaction, dict):
+                if not isinstance(transaction, dict) or transaction.get("pending"):
                     continue
                 occurred = _day(transaction.get("date"))
                 plaid_amount = _number(transaction.get("amount"))
@@ -206,7 +220,7 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
             start = (generated - timedelta(days=int(min(requested, available)) - 1)
                      if generated and requested and available and min(requested, available) >= 1 else None)
             covered_months = set()
-            if start and generated:
+            if start and generated and transactions_available:
                 cursor = start.replace(day=1)
                 while cursor < generated.replace(day=1):
                     last_day = cursor.replace(day=calendar.monthrange(cursor.year, cursor.month)[1])
@@ -232,9 +246,14 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                 months.append(
                     {
                         "month": month_key,
-                        "total_deposits": deposits,
-                        "total_withdrawals": withdrawals,
-                        **classify_playbook_inflows(month_transactions),
+                        "currency": currency,
+                        "total_deposits": deposits if transactions_available else None,
+                        "number_of_deposits": (
+                            sum(row["amount"] > 0 for row in month_transactions)
+                            if month_key in covered_months else None
+                        ),
+                        "total_withdrawals": withdrawals if transactions_available else None,
+                        **(classify_playbook_inflows(month_transactions) if transactions_available else {}),
                         "transaction_period_complete": month_key in covered_months,
                         "balance_days_observed": len({observed for observed, _ in balances}),
                         "ending_balance_date": balances[-1][0].isoformat() if balances else None,
@@ -249,11 +268,11 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
                         "nsf_count": sum(
                             1 for description in descriptions if re.search(r"\bnsf\b", description)
                             or any(term in description for term in _NSF_TERMS if term != "nsf")
-                        ),
+                        ) if transactions_available else None,
                         "returned_payment_count": sum(
                             1 for description in descriptions if any(term in description for term in
                                 ("returned payment", "returned ach", "returned check", "returned item", "return item"))
-                        ),
+                        ) if transactions_available else None,
                         "negative_balance_dates": [
                             observed.isoformat() for observed, value in balances if value < 0
                         ],
@@ -264,7 +283,8 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
             if not months and current_balance is not None:
                 months.append(
                     {
-                        "month": date.today().strftime("%Y-%m"),
+                        "month": (generated or date.today()).strftime("%Y-%m"),
+                        "currency": currency,
                         "total_deposits": None,
                         "total_withdrawals": None,
                         "beginning_balance": None,
@@ -291,18 +311,42 @@ def normalize_asset_report(payload: dict[str, Any]) -> list[dict[str, Any]]:
     return results
 
 
+async def retrieve_asset_report(
+    report: PlaidAssetReport, sources: list[plaid_lifecycle.PlaidItem]
+) -> tuple[dict, list[dict], bytes] | None:
+    """Retrieve an existing report. Empty final reports cannot heal by polling."""
+    token = plaid_client.decrypt_token(report.encrypted_asset_report_token)
+    if not token:
+        raise plaid_client.PlaidUnavailable("Asset Report token is unavailable")
+    payload = await plaid_client.asset_report_get(token)
+    normalized = normalize_asset_report(payload)
+    if not any(entry["months"] for entry in normalized):
+        report.status = "error"
+        report.error = plaid_policy.SELECT_ACCOUNT_MESSAGE
+        for item in sources:
+            plaid_policy.request_account_selection(item)
+        return None
+    pdf = await plaid_client.asset_report_pdf(token)
+    if not pdf.startswith(b"%PDF-"):
+        raise plaid_client.PlaidUnavailable("Plaid returned an invalid Asset Report PDF")
+    return payload, normalized, pdf
+
+
 async def ensure_asset_report(
     db: AsyncSession,
     *,
     dealer_id: UUID,
+    trigger_id: UUID,
     days_requested: int = DEFAULT_ASSET_REPORT_DAYS,
 ) -> tuple[PlaidAssetReport, bool]:
     """Return a current report or create one for all active production Items."""
+    await db.get(DealerBusiness, dealer_id, with_for_update=True)
     items = list(
         (
             await db.execute(
                 select(DealerPlaidItem).where(
                     DealerPlaidItem.dealer_id == dealer_id,
+                    or_(DealerPlaidItem.id == trigger_id, DealerPlaidItem.auto_refresh.is_(True)),
                     or_(
                         DealerPlaidItem.status == "active",
                         and_(
@@ -318,9 +362,10 @@ async def ensure_asset_report(
     )
     if not items:
         raise plaid_client.PlaidUnavailable("Connect at least one healthy production bank first")
-    from app.services import plaid_policy
-
-    items = [item for item in items if "assets" in plaid_policy.item_products(item)]
+    items = [
+        item for item in items if "assets" in plaid_policy.item_products(item)
+        and item.update_mode_reason != plaid_policy.NO_BANK_ACCOUNTS
+    ]
     if not items:
         raise plaid_client.PlaidUnavailable(
             "Authorize Plaid Assets on at least one connected bank first"
@@ -341,6 +386,7 @@ async def ensure_asset_report(
                 PlaidAssetReport.dealer_id == dealer_id,
                 PlaidAssetReport.environment == plaid_client.environment(),
                 PlaidAssetReport.removed_at.is_(None),
+                or_(PlaidAssetReport.ingested_at.is_not(None), PlaidAssetReport.provider_removal_requested_at.is_(None)),
             )
             .order_by(PlaidAssetReport.created_at.desc())
             .limit(1)
@@ -350,14 +396,14 @@ async def ensure_asset_report(
         age = _now() - latest.created_at
         if latest.status in {"ready", "ingest_error"}:
             return latest, False
-        if latest.status == "pending" and age < timedelta(days=1):
+        if latest.status == "pending":
             return latest, False
         if (
             latest.status == "ingested"
             and age < timedelta(days=ASSET_REPORT_REFRESH_DAYS)
         ):
             return latest, False
-        if latest.status == "error" and age < timedelta(days=1):
+        if latest.status == "error" and age < timedelta(days=ASSET_REPORT_REFRESH_DAYS):
             return latest, False
 
     report = await plaid_lifecycle.create_asset_report(
@@ -375,12 +421,12 @@ async def ingest_asset_report(db: AsyncSession, asset_report_id: str) -> PlaidAs
         await db.execute(
             select(PlaidAssetReport)
             .where(PlaidAssetReport.asset_report_id == asset_report_id)
-            .with_for_update()
+            .with_for_update().execution_options(populate_existing=True)
         )
     ).scalar_one_or_none()
     if report is None:
         raise ValueError("Asset Report not found")
-    if report.ingested_at is not None and report.document_id is not None:
+    if report.ingested_at is not None:
         return report
     if report.dealer_id is None:
         raise ValueError("Asset Report is not linked to a Field Desk file")
@@ -388,21 +434,18 @@ async def ingest_asset_report(db: AsyncSession, asset_report_id: str) -> PlaidAs
     dealer = await db.get(DealerBusiness, report.dealer_id)
     if dealer is None:
         raise ValueError("Field Desk file not found for Asset Report")
-    if not dealer.plaid_assets_enabled:
+    if not plaid_policy.from_owner(dealer).assets_enabled:
         await plaid_lifecycle.remove_asset_report(db, report, strict=False)
         await db.flush()
         return report
 
-    token = plaid_client.decrypt_token(report.encrypted_asset_report_token)
-    if not token:
-        raise plaid_client.PlaidUnavailable("Asset Report token is unavailable")
-    payload = await plaid_client.asset_report_get(token)
-    pdf = await plaid_client.asset_report_pdf(token)
-    if not pdf.startswith(b"%PDF-"):
-        raise plaid_client.PlaidUnavailable("Plaid returned an invalid Asset Report PDF")
-    normalized = normalize_asset_report(payload)
-    if not normalized:
-        raise plaid_client.PlaidUnavailable("Plaid returned no usable Asset Report accounts")
+    sources = await plaid_lifecycle.authorized_report_items(db, report)
+    if not sources:
+        return report
+    retrieved = await retrieve_asset_report(report, sources)
+    if retrieved is None:
+        return report
+    payload, normalized, pdf = retrieved
 
     doc = await store_document_bytes(
         db,
@@ -475,25 +518,16 @@ async def ingest_asset_report(db: AsyncSession, asset_report_id: str) -> PlaidAs
     }
     doc.status = "extracted"
     doc.error = None
-    await buckets_link.push_document(db, dealer, doc, len(pdf))
-
-    report.status = "ingested"
-    report.error = None
-    report.ingested_at = _now()
+    doc.uploaded_by_name = "Plaid Assets"
+    doc.source_kind = "plaid"
+    doc.source_detail = "Plaid Assets"
+    file = await buckets_link.push_document(db, dealer, doc, len(pdf))
     report.document_id = doc.id
-    plaid_lifecycle.queue_report_cleanup(report)
-    source_ids = [UUID(value) for value in report.source_item_ids or []]
-    if source_ids:
-        rows = list(
-            (
-                await db.execute(select(DealerPlaidItem).where(DealerPlaidItem.id.in_(source_ids)))
-            ).scalars().all()
-        )
-        for item in rows:
-            item.status = "active"
-            item.error = None
-            item.last_pulled_at = _now()
-            item.next_refresh_at = _now() + timedelta(days=ASSET_REPORT_REFRESH_DAYS)
+    plaid_lifecycle.record_asset_delivery(report, sources, payload)
+    if file is not None:
+        from app.services.application_plaid_sync import attach_asset_analysis
+
+        await attach_asset_analysis(db, report, file, normalized, pdf)
     await log_action(
         db,
         dealer.id,

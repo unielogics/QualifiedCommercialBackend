@@ -35,6 +35,7 @@ from app.models.application_profile import (
     ApplicationRequirementEvidence,
     ApplicationRequirementState,
     ApplicationTaxonomyEntry,
+    PlaidAssetReport,
 )
 from app.models.bucket import (
     Bucket,
@@ -327,7 +328,8 @@ async def client_evidence_banking_summary(
     else:
         bank_items = banking.items
         evidence_summary = banking.evidence_summary
-    connected = [item for item in bank_items if item.status != "removed"]
+    connected = [item for item in bank_items if item.status == "active"
+                 and getattr(item, "update_mode_reason", None) != plaid_policy.NO_BANK_ACCOUNTS]
     uploaded_count = evidence_summary.bank_statement_file_count
     bank_source = (
         "mixed"
@@ -1433,13 +1435,18 @@ async def plaid_statement_months(db: AsyncSession, profile: ApplicationProfile) 
         await db.execute(
             select(BucketFileAnalysis.analysis)
             .join(BucketFile, BucketFile.id == BucketFileAnalysis.bucket_file_id)
+            .join(PlaidAssetReport, PlaidAssetReport.bucket_file_id == BucketFile.id)
             .where(
                 BucketFile.bucket_id == profile.primary_bucket_id,
                 BucketFile.source_kind == "plaid",
+                PlaidAssetReport.environment == plaid_client.environment(),
+                PlaidAssetReport.ingested_at.is_not(None),
                 BucketFile.application_plaid_item_id.is_(None),
                 BucketFile.status == "uploaded",
                 BucketFile.deleted_at.is_(None),
                 BucketFileAnalysis.status == "completed",
+                BucketFileAnalysis.content_hash == BucketFile.content_hash,
+                BucketFileAnalysis.provider == "plaid",
                 current_document_file_clause(BucketFile.id),
             )
         )
@@ -1462,6 +1469,8 @@ async def verification_state(
     missing_contact = [owner for owner in required if not owner.credit_contact_complete]
     pending = [owner for owner in required if credit_collections.get(str(owner.id), {}).get("status") != "collected"]
     banks = await bank_rows(db, profile)
+    active_banks = [bank for bank in banks if bank.status == "active"
+                    and bank.update_mode_reason != plaid_policy.NO_BANK_ACCOUNTS]
     months = sorted({month for bank in banks for month in bank.statement_months})
     manual_evidence = await manual_statement_evidence(db, profile)
     manual_months = manual_evidence.months
@@ -1482,7 +1491,7 @@ async def verification_state(
         credit_blockers.append(f"{len(pending)} required owner credit report(s) not yet collected or needing review")
     banking_blockers: list[str] = []
     banking_complete = banking_is_complete(
-        connected=bool(banks),
+        connected=bool(active_banks),
         months=evidence_months,
         override=bool(profile.bank_verification_override_at and manual_evidence.file_count),
     )
@@ -1508,8 +1517,8 @@ async def verification_state(
         completed_credit_owner_count=len(required) - len(pending),
         pending_credit_owner_ids=[owner.id for owner in pending],
         missing_credit_contact_owner_ids=[owner.id for owner in missing_contact],
-        bank_linked=bool(banks),
-        bank_connection_count=len(banks),
+        bank_linked=bool(active_banks),
+        bank_connection_count=len(active_banks),
         bank_statement_months=len(evidence_months),
         credit_returned=not pending,
         owner_credit_complete=ready_step_2 and not pending,
