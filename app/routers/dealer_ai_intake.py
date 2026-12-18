@@ -3195,6 +3195,13 @@ async def _ensure_requested_document(
     ID, a tax extension filing, reinsurance statements) without duplicating
     the row on a later turn. Mirrors the initial-bucket-creation loop in
     _create_bucket_for_intake, just callable outside that one-time path."""
+    from sqlalchemy import inspect as sa_inspect
+
+    # New applications seed the initial documents by bucket_id. A synchronous
+    # relationship read here would trigger an illegal async lazy load.
+    state = sa_inspect(bucket, raiseerr=False)
+    if state is not None and state.persistent and "requested_documents" in state.unloaded:
+        await db.refresh(bucket, attribute_names=["requested_documents"])
     existing = next((doc for doc in bucket.requested_documents if doc.name == name), None)
     if existing is not None:
         return existing
@@ -10082,11 +10089,21 @@ async def _create_admin_ai_lead_core(
     commit: bool = True,
     client_override: Client | None = None,
     partner_prospect_id: UUID | None = None,
-) -> DealerIntakeResponse:
-    """Create an operator-owned intake after the caller has authorized access."""
+    client_start: bool = False,
+) -> DealerIntakeResponse | PublicUnderwritingIntake:
+    """Create an intake after the caller has authorized access.
+
+    A signed-in start owns the transaction and needs only the new row, so
+    skip the invitation and management-response paths entirely for it.
+    """
     channels = payload.invitation_channels
     if channels is None:
         channels = ["email"] if payload.notify_client else []
+    if client_start and (
+        commit or channels or user.role != Role.CLIENT
+        or client_override is None or client_override.user_id != user.id
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "A linked client account is required.")
     if channels and not commit:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -10290,7 +10307,8 @@ async def _create_admin_ai_lead_core(
         }
 
     intake = PublicUnderwritingIntake(
-        source_kind="dealer_partner" if actor_is_partner else "internal_user",
+        source_kind="client_application" if client_start else "dealer_partner" if actor_is_partner else "internal_user",
+        source_detail="Signed-in client application" if client_start else None,
         source_actor_name=(user.name or user.email or "")[:200],
         source_user_id=user.id,
         client_id=client.id,
@@ -10299,7 +10317,7 @@ async def _create_admin_ai_lead_core(
         token_hash=_hash_token(token),
         variant=variant_const,
         full_name=payload.full_name.strip(),
-        email=client.email or _normalize_email(str(payload.email or "")),
+        email=user.email if client_start else client.email or _normalize_email(str(payload.email or "")),
         phone=payload.phone,
         business_name=(payload.investor_name if is_re else payload.business_name),
         loan_purpose=(
@@ -10316,7 +10334,7 @@ async def _create_admin_ai_lead_core(
                 {
                     "address": payload.target_property_address,
                     "estimated_property_value": payload.estimated_value_or_purchase_price,
-                    "notes": "Target property from admin-created funding review",
+                    "notes": "Subject property" if client_start else "Target property from admin-created funding review",
                 }
             ]
             if is_re and (payload.target_property_address or payload.estimated_value_or_purchase_price)
@@ -10352,7 +10370,9 @@ async def _create_admin_ai_lead_core(
     await _log(
         db,
         bucket.id,
-        "capital_readiness_claim_created"
+        "client_application_started"
+        if client_start
+        else "capital_readiness_claim_created"
         if actor_is_client
         else "dealer_ai_lead_created_by_broker"
         if actor_is_partner
@@ -10371,13 +10391,23 @@ async def _create_admin_ai_lead_core(
         target_type="public_underwriting_intake",
         target_id=str(intake.id),
         detail=(
-            f"Client claimed a Capital Readiness diagnostic for {intake.email}"
+            f"Client started a {payload.variant} application"
+            if client_start
+            else f"Client claimed a Capital Readiness diagnostic for {intake.email}"
             if actor_is_client
             else f"Referral partner created {payload.variant} file for {intake.email}"
             if actor_is_partner
             else f"Admin created {payload.variant} lead for {intake.email}"
         ),
     )
+    if client_start:
+        # The room was created with the client's chosen PIN above. Record
+        # that choice once, without encrypting or rotating a second time.
+        link.passcode_set_by_client_at = _now()
+        link.recipient_email = user.email
+        bucket.ai_context = {**(bucket.ai_context or {}), "client_email": user.email}
+        await db.flush()
+        return intake
     welcome_text = _admin_created_welcome(variant_const)
     db.add(_persist_admin_welcome_message(bucket.id, welcome_text))
     if commit:

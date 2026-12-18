@@ -10,6 +10,7 @@ from __future__ import annotations
 # FastAPI dependency declarations intentionally use Depends in defaults.
 # ruff: noqa: B008
 from collections import defaultdict
+from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
@@ -20,6 +21,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.config import get_settings
 from app.db import get_db
 from app.dealer_os.models import DealerBusiness
 from app.deps import CurrentUser
@@ -175,6 +177,12 @@ class AccessMutationResult(BaseModel):
 
 class AccessReasonRequest(BaseModel):
     reason: str = Field(min_length=3, max_length=500)
+
+
+def _client_invite_url(products: Collection[str]) -> str:
+    settings = get_settings()
+    origin = settings.audit_app_url if "audit" in products else settings.frontend_app_url
+    return f"{origin.rstrip('/')}/sign-in"
 
 
 def _require_super_admin(user: User) -> None:
@@ -1157,11 +1165,7 @@ async def invite_client_access(
             email=target.email,
             name=target.name,
             role=target.role,
-            redirect_url=(
-                "https://app.qualifiedcommercial.com/sign-in"
-                if "funding" in products
-                else "https://audit.qualifiedcommercial.com/sign-in"
-            ),
+            redirect_url=_client_invite_url(products),
             account_types=sorted(products),
             account_status=target.account_status,
         )
@@ -1323,11 +1327,7 @@ async def resend_client_invite(
         email=target.email,
         name=target.name,
         role=target.role,
-        redirect_url=(
-            "https://app.qualifiedcommercial.com/sign-in"
-            if "funding" in products
-            else "https://audit.qualifiedcommercial.com/sign-in"
-        ),
+        redirect_url=_client_invite_url(products),
         account_types=products,
         account_status=target.account_status,
     )

@@ -536,6 +536,12 @@
   [
     "client_router",
     "POST",
+    "/buckets/client/intakes/start",
+    "start_my_dealer_intake"
+  ],
+  [
+    "client_router",
+    "POST",
     "/buckets/client/intakes/{intake_id}/chat",
     "my_dealer_intake_chat"
   ],

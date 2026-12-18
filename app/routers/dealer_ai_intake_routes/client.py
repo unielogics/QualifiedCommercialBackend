@@ -12,17 +12,29 @@ from __future__ import annotations
 # ruff: noqa: B008, E501
 import hashlib
 import json
+from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, Request, Response, status
+from fastapi import Body, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.routers.dealer_ai_intake as core
-from app.services import business_profile, onboarding_consent
+from app.schemas.phone import RequiredPhone
+from app.services import (
+    business_profile,
+    onboarding_consent,
+    real_estate_vocabulary,
+    subject_property,
+    user_acknowledgment,
+)
+from app.services.main_street_programs import MAIN_STREET_INTENTS
+from app.services.user_access import is_funding_client
 
 __all__ = [
     "claim_capital_readiness_diagnostic",
+    "start_my_dealer_intake",
     "list_my_dealer_intakes",
     "get_my_dealer_intake",
     "my_dealer_room_status",
@@ -37,6 +49,186 @@ __all__ = [
     "read_client_financial_statement",
     "save_client_financial_statement"
 ]
+
+
+class ClientApplicationStart(core.ClientRoomPinChoice):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    idempotency_key: UUID
+    confirmed_existing_intake_id: UUID | None = None
+    full_name: str = Field(min_length=1, max_length=180)
+    phone: RequiredPhone
+    requested_amount: float = Field(strict=True, gt=0, le=100_000_000)
+    locale: Literal["en", "es"]
+    secure_room_pin: str = Field(pattern=r"^[0-9]{6}$", repr=False)
+    terms_accepted: StrictBool
+    privacy_accepted: StrictBool
+    terms_version: str = Field(min_length=1, max_length=32)
+    privacy_version: str = Field(min_length=1, max_length=32)
+    application_email_consent: StrictBool
+    sms_transactional_consent: StrictBool
+    sms_marketing_consent: StrictBool = False
+    email_marketing_consent: StrictBool = False
+
+
+class ClientBusinessStart(business_profile.RequiredBusinessProfileFields, ClientApplicationStart):
+    business_name: str = Field(min_length=1, max_length=180)
+    employee_count: int = Field(strict=True, ge=0, le=2147483647)
+    business_phone: RequiredPhone
+
+
+class ClientDealerStart(ClientBusinessStart):
+    variant: Literal["dealer"]
+
+
+class ClientMainStreetStart(ClientBusinessStart):
+    variant: Literal["main_street"]
+    intent: str
+
+    @field_validator("intent")
+    @classmethod
+    def valid_intent(cls, value: str) -> str:
+        if value not in MAIN_STREET_INTENTS or MAIN_STREET_INTENTS[value]["kind"] != "lending":
+            raise ValueError("Choose a Main Street funding purpose.")
+        return value
+
+
+class ClientRealEstateStart(ClientApplicationStart):
+    variant: Literal["real_estate"]
+    investor_name: str = Field(min_length=1, max_length=180)
+    target_property_address: str = Field(min_length=1, max_length=subject_property.MAX_ADDRESS)
+    transaction_type: str = Field(min_length=1, max_length=64)
+
+    @field_validator("transaction_type")
+    @classmethod
+    def valid_transaction(cls, value: str) -> str:
+        if value not in real_estate_vocabulary.TRANSACTION_TYPES:
+            raise ValueError(real_estate_vocabulary.TRANSACTION_MESSAGE)
+        return value
+
+
+class ClientStartResponse(BaseModel):
+    intake_id: UUID
+    created: bool
+
+
+@core.client_router.post("/start", response_model=ClientStartResponse, status_code=status.HTTP_201_CREATED)
+async def start_my_dealer_intake(
+    payload: Annotated[ClientMainStreetStart | ClientDealerStart | ClientRealEstateStart, Body(discriminator="variant")],
+    request: Request,
+    user: core.CurrentUser,
+    db: AsyncSession = Depends(core.get_db),
+) -> ClientStartResponse:
+    """Open a separate file for the authenticated funding client only."""
+    if user.role != core.Role.CLIENT or not is_funding_client(user):
+        raise HTTPException(403, "Funding client account required")
+    onboarding_consent.require_application_choices(payload, business_answers=payload.variant != "real_estate")
+    if not payload.terms_accepted or not payload.privacy_accepted:
+        raise HTTPException(422, "Terms and Privacy Policy acceptance is required.")
+
+    # Serialize first use and retries on the durable parent, including when a
+    # client record hasn't been created yet. Never adopt a record by email.
+    owner = (await db.execute(
+        select(core.User).where(core.User.id == user.id, core.User.deleted_at.is_(None))
+        .with_for_update().execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if owner is None or owner.role != core.Role.CLIENT or not is_funding_client(owner):
+        raise HTTPException(403, "Funding client account required")
+    client = (await db.execute(
+        select(core.Client).where(core.Client.user_id == owner.id).with_for_update()
+    )).scalar_one_or_none()
+    if client is None:
+        client = core.Client(
+            user_id=owner.id, name=payload.full_name[:160], email=owner.email,
+            phone=payload.phone, language="Spanish" if payload.locale == "es" else "English",
+            referral_source="client_application",
+        )
+        db.add(client)
+        await db.flush()
+
+    # A PIN never appears in JSON or in a low-entropy request fingerprint.
+    # The existing salted room hash verifies exact retries without changing it.
+    request_hash = hashlib.sha256(json.dumps(
+        payload.model_dump(mode="json", exclude={"secure_room_pin"}),
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    Intake = core.PublicUnderwritingIntake
+    previous = (await db.execute(
+        select(Intake).where(
+            Intake.client_id == client.id, Intake.source_user_id == owner.id,
+            Intake.intake_state["client_application"]["idempotency_key"].as_string() == str(payload.idempotency_key),
+        )
+    )).scalar_one_or_none()
+    if previous is not None:
+        stamp = previous.intake_state["client_application"]
+        link = await db.get(core.BucketUploadLink, previous.bucket_upload_link_id)
+        if (stamp["request_hash"] != request_hash or link is None
+                or not core.client_room.verify_passcode(payload.secure_room_pin, link.passcode_hash)):
+            raise HTTPException(409, "That request was already used. Open the existing application.")
+        return ClientStartResponse(intake_id=previous.id, created=False)
+
+    # An exact replay above preserves its original consent evidence. Every
+    # new file must reflect the versions currently shown by the client app.
+    if (payload.terms_version != user_acknowledgment.TERMS_VERSION
+            or payload.privacy_version != user_acknowledgment.PRIVACY_VERSION):
+        raise HTTPException(422, "Refresh this page and accept the current Terms and Privacy Policy.")
+
+    active_id = (await db.execute(
+        select(Intake.id).join(core.Bucket, core.Bucket.id == Intake.bucket_id)
+        .where(
+            Intake.client_id == client.id, Intake.variant == core._ADMIN_VARIANT_CONSTANTS[payload.variant],
+            Intake.archived_at.is_(None), core.Bucket.archived_at.is_(None),
+            Intake.outcome_status.not_in(("closed", "denied")),
+        )
+        .order_by(Intake.created_at.desc(), Intake.id.desc()).limit(1)
+    )).scalar_one_or_none()
+    if active_id != payload.confirmed_existing_intake_id:
+        if active_id is None:
+            raise HTTPException(409, "The active application changed. Review your applications and try again.")
+        raise HTTPException(409, {
+            "message": "An active application already exists. Open it or confirm you want a separate application.",
+            "intake_id": str(active_id),
+        })
+
+    # Only this ownership-scoped check can authorize a second file. The
+    # operator's email-based lookup could expose an unrelated customer's ID.
+    create = core.AdminLeadCreate(
+        **payload.model_dump(include={
+            "variant", "full_name", "phone", "requested_amount", "secure_room_pin", "intent",
+            "business_name", "investor_name", "target_property_address", "transaction_type",
+        }),
+        **business_profile.payload_fields(payload),
+        email=owner.email, preferred_language=core.Language(payload.locale),
+        application_completion="client", invitation_channels=[], force_new=True,
+    )
+    intake = await core._create_admin_ai_lead_core(
+        create, request, owner, db, commit=False, client_override=client, client_start=True,
+    )
+    intake.intake_state = {
+        **intake.intake_state,
+        "client_application": {
+            "idempotency_key": str(payload.idempotency_key), "request_hash": request_hash,
+            "confirmed_existing_intake_id": str(active_id) if active_id else None,
+        },
+        "legal_acceptance": {
+            "terms_accepted": True, "privacy_accepted": True, "credit_pull_authorized": False,
+            "terms_version": payload.terms_version, "privacy_version": payload.privacy_version,
+            "user_id": str(owner.id), **core._request_audit(request),
+            **onboarding_consent.choices_record(payload, email=intake.email),
+        },
+    }
+    profile = await core.profiles_service.provision_profile_for_intake(db, intake)
+    profile.communication_locale_source = "borrower_selection"
+    await onboarding_consent.enroll_intake(db, intake, payload, source="client_application", program=payload.variant)
+    await onboarding_consent.record_choices(
+        db, profile, phone=payload.phone, consenter_name=payload.full_name,
+        payload=payload, request=request, entry="opening their application",
+    )
+    await core.capital_readiness_service.advisory_recompute_profiles(
+        db, [profile], event_key=f"client-start:{intake.id}",
+    )
+    await db.commit()
+    return ClientStartResponse(intake_id=intake.id, created=True)
 
 
 async def _claim_room_pin(db, intake, new_passcode: str | None):
@@ -254,8 +446,10 @@ async def claim_capital_readiness_diagnostic(
 
 @core.client_router.get("", response_model=list[core.DealerIntakeRead])
 async def list_my_dealer_intakes(user: core.CurrentUser, db: AsyncSession = Depends(core.get_db)) -> list[core.DealerIntakeRead]:
-    if user.role != core.Role.CLIENT or user.client is None:
+    if user.role != core.Role.CLIENT or not is_funding_client(user):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Client account required")
+    if user.client is None:
+        return []
     rows = (
         await db.execute(
             select(core.PublicUnderwritingIntake)
