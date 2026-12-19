@@ -652,8 +652,7 @@ async def create_draft_for_booking(
     if appointment is not None and appointment.dealer_id is None:
         appointment.dealer_id = dealer.id
 
-    # The room. Fresh bucket for booking drafts: adoption matches on email
-    # alone and could hand a stranger's intake room to a public booking.
+    # Booking drafts always start in their own room.
     room = await client_room.ensure_room(db, dealer, adopt_intake=False)
     if created and room.passcode is None:
         # A reused bucket on a brand-new draft is impossible with adopt_intake

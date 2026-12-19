@@ -23,7 +23,9 @@ from sqlalchemy.orm import load_only, selectinload
 
 from app.config import get_settings
 from app.db import get_db
-from app.dealer_os.models import DealerBusiness
+from app.dealer_os.models import DealerBusiness, DealerSourceConnection
+from app.dealer_os.services import buckets_link, handoff
+from app.dealer_os.services.targets import propose_targets
 from app.deps import CurrentUser
 from app.enums import ProductAccountType, Role
 from app.lead_types import (
@@ -367,6 +369,10 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
             *(p for d in user_dealers for p in profiles_by_dealer.get(d.id, [])),
             *(p for i in subject_intakes for p in profiles_by_intake.get(i.id, []) if not p.client_id),
         ]}.values())
+        # An independent Audit room created for an existing Funding file is
+        # one business in this directory, even after its Audit profile opens.
+        linked_rooms = {handoff.audit_business_id(p.id) for p in subject_profiles if not p.dealer_id}
+        subject_profiles = [p for p in subject_profiles if p.dealer_id not in linked_rooms]
         businesses = profile_businesses(subject_profiles)
         for dealer in user_dealers:
             name = dealer.legal_name or dealer.name
@@ -472,7 +478,7 @@ async def _subject_rows(db: AsyncSession, q: str | None) -> list[ClientAccessDir
                 account_types=[ProductAccountType(value) for value in products],
                 account_status=user.account_status if user else None,
                 file_count=len(subject_profiles) + len(unprofiled_intakes)
-                + sum(not profiles_by_dealer.get(d.id) for d in user_dealers),
+                + sum(not profiles_by_dealer.get(d.id) and d.id not in linked_rooms for d in user_dealers),
                 last_active_at=max(activity_candidates),
                 passcode_signin_count=signins.count,
                 room_pin_signin_count=signins.room_count,
@@ -785,7 +791,8 @@ async def _profile_scope_options(
         if conditions
         else []
     )
-    dealer_ids = {profile.dealer_id for profile in profiles if profile.dealer_id}
+    linked_rooms = {handoff.audit_business_id(p.id) for p in profiles if not p.dealer_id}
+    dealer_ids = {p.dealer_id for p in profiles if p.dealer_id} | linked_rooms
     dealers = {
         row.id: row
         for row in (
@@ -803,9 +810,14 @@ async def _profile_scope_options(
     } if intake_ids else {}
     result = []
     for profile in profiles:
-        dealer = dealers.get(profile.dealer_id) if profile.dealer_id else None
-        if profile.dealer_id and (
-            not dealer or dealer.archived_at or dealer.is_training
+        if profile.dealer_id in linked_rooms:
+            continue
+        dealer = dealers.get(profile.dealer_id or handoff.audit_business_id(profile.id))
+        if profile.dealer_id and not dealer:
+            continue
+        if dealer and (
+            (not profile.dealer_id and handoff.funding_profile_id(dealer) != profile.id)
+            or dealer.archived_at or dealer.is_training
             or dealer.dealer_user_id not in (None, user_id)
         ):
             continue
@@ -824,7 +836,7 @@ async def _profile_scope_options(
         result.append(
             AuditBusinessScope(
                 profile_id=profile.id,
-                dealer_id=profile.dealer_id,
+                dealer_id=dealer.id if dealer else None,
                 business_name=label,
                 vertical=profile.vertical,
                 source_kind=source_kind,
@@ -1101,8 +1113,12 @@ async def _assign_audit_scopes(
         raise HTTPException(409, "Audit businesses changed. Reload this client and select the current files.")
     for profile in profiles:
         source_intake = intakes.get(profile.intake_id) if profile.intake_id else intake
-        dealer = await db.get(DealerBusiness, profile.dealer_id, with_for_update=True, populate_existing=True) if profile.dealer_id else None
-        if profile.dealer_id and (not dealer or dealer.archived_at or dealer.is_training):
+        dealer_id = profile.dealer_id or handoff.audit_business_id(profile.id)
+        dealer = await db.get(DealerBusiness, dealer_id, with_for_update=True, populate_existing=True)
+        if (profile.dealer_id and not dealer) or (dealer and (
+            dealer.archived_at or dealer.is_training
+            or (not profile.dealer_id and handoff.funding_profile_id(dealer) != profile.id)
+        )):
             raise HTTPException(409, "A selected Audit business is unavailable.")
         if source_intake and client and source_intake.client_id not in (None, client.id) and not (
             dealer and dealer.dealer_user_id == target.id
@@ -1148,14 +1164,19 @@ async def _assign_audit_scopes(
                 # in the legacy column rather than polluting the canonical enum.
                 funding_intent = "mca_refinance" if is_legacy_mca else None
             dealer = DealerBusiness(
+                id=dealer_id,
                 name=label,
                 lead_type=lead_type,
                 funding_intent=funding_intent,
                 legal_name=label,
                 email=(source_intake.email if source_intake else client.email if client else target.email),
                 phone=(source_intake.phone if source_intake else client.phone if client else None),
-                bucket_id=profile.primary_bucket_id,
-                handoff_intake_id=profile.intake_id,
+                # Neither profile.dealer_id nor handoff_intake_id can be
+                # reused here. Both change the existing Funding file's
+                # authoritative owner, bank consent and Plaid adapters.
+                source_kind=handoff.FUNDING_PROFILE,
+                source_detail=str(profile.id),
+                source_user_id=actor.id,
                 owner_user_id=actor.id,
                 dealer_user_id=target.id,
                 audit_client_since=datetime.now(UTC),
@@ -1171,12 +1192,17 @@ async def _assign_audit_scopes(
             )
             db.add(dealer)
             await db.flush()
-            profile.dealer_id = dealer.id
+            await buckets_link.ensure_bucket(db, dealer, adopt_intake=False)
+            db.add(DealerSourceConnection(dealer_id=dealer.id, kind="uploads", status="active"))
+            await propose_targets(db, dealer)
         else:
             dealer.dealer_user_id = target.id
             dealer.audit_client_since = dealer.audit_client_since or datetime.now(UTC)
             if dealer.bucket_id is None:
-                dealer.bucket_id = profile.primary_bucket_id
+                if profile.dealer_id:
+                    dealer.bucket_id = profile.primary_bucket_id
+                else:
+                    await buckets_link.ensure_bucket(db, dealer, adopt_intake=False)
         if client and not profile.client_id and source_intake and source_intake.client_id == client.id:
             profile.client_id = client.id
         selected_dealer_ids.add(dealer.id)

@@ -8,7 +8,7 @@ from uuid import UUID
 
 import httpx
 import pytest
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -16,15 +16,20 @@ from sqlalchemy.orm import selectinload
 from app.dealer_os import router as dealer_api
 from app.dealer_os.deps import resolve_dealer_scope
 from app.dealer_os.models import DealerBusiness
+from app.dealer_os.services import client_room
 from app.deps import get_current_user
 from app.enums import Role
+from app.models.application_profile import ApplicationBankConsent, ApplicationOwner
+from app.models.bucket import BucketUploadLink
 from app.models.client import Client
 from app.models.user import User
 from app.models.user_access import UserAccessEvent, UserProductAccess
 from app.routers import client_access as access
+from app.services import application_profiles
 from app.services.user_access import is_audit_client, is_funding_client
 from app.tests._sqlite_schema import sqlite_session, sqlite_template
 from app.tests.test_file_clients import _file
+from app.tests.test_readiness_plaid_monitoring import _bank
 
 URL = "/admin/client-access"
 REASON = "Review business responsibilities"
@@ -196,6 +201,110 @@ async def test_selecting_profiles_and_legacy_businesses_cannot_take_another_logi
     }
 
 
+async def test_mca_owner_can_audit_two_companies_without_moving_funding_evidence(desk, monkeypatch):
+    monkeypatch.setattr(dealer_api.plaid_client, "environment", lambda: "production")
+    user, products = desk.borrower, ["funding", "audit"]
+    intake, bucket, profile = await _file(
+        desk.db, business="MCA LLC", variant="mca_refi_v1", email=user.email, client=desk.client,
+    )
+    profile.vertical, profile.funding_category = "mca", "working_capital"
+    owner = ApplicationOwner(profile_id=profile.id, first_name="Dana", last_name="Ruiz", is_primary=True)
+    consent = ApplicationBankConsent(
+        profile_id=profile.id, method="self_web", disclosure_version="test",
+        granted=True, disclosure_text="fixture", disclosure_hash="A" * 64, product_scope=["assets"],
+    )
+    other = DealerBusiness(name="Another LLC", email=user.email)
+    desk.db.add_all([owner, consent, other])
+    await desk.db.flush()
+    second_room = await client_room.initialize_room(desk.db, other, "104293")
+    _bank(desk.db, other, dealer=True)
+    await desk.db.commit()
+    profile_ids = [str(profile.id)]
+    result = await edit(desk, user, products, audit_profile_ids=profile_ids)
+    assert result.status_code == 200, result.text
+    details = f"{URL}/subjects/client/{desk.client.id}"
+    (scope,) = (await desk.api.get(details)).json()["audit_scopes"]
+    assert scope["enabled_for_user"] and scope["profile_id"] == str(profile.id)
+    audit_id = UUID(scope["dealer_id"])
+    url = f"/dealer-os/dealers/{other.id}/invite"
+    confirm = await desk.api.post(url, json={"email": user.email})
+    assert confirm.status_code == 409 and confirm.json()["detail"]["user_id"] == str(user.id)
+    linked = await desk.api.post(url, json={"email": user.email, "confirmed_existing_user_id": str(user.id)})
+    assert linked.status_code == 201 and linked.json()["status"] == "linked"
+    async with desk.sessions() as db:
+        target = await reloaded(db, user)
+        rows = {r.id: r for r in await dealer_api.list_dealers(target, db)}
+        assert set(rows) == {audit_id, other.id}
+        assert rows[other.id].bank_linked and not rows[audit_id].bank_linked
+        assert all(r.dealer_user_id is None for r in rows.values())
+        staff = {r.id: r for r in await dealer_api.list_dealers(desk.admin, db)}
+        assert staff[other.id].dealer_user_id == staff[audit_id].dealer_user_id == user.id
+        audit = await db.get(DealerBusiness, audit_id)
+        assert audit.funding_intent == "mca_refinance" and audit.lead_type == "main_street"
+        assert audit.handoff_intake_id is None
+        assert await access.handoff.start_handoff(db, audit, desk.admin, None) == intake.id
+        assert await access.handoff.find_existing_handoff(db, audit) is None
+        room = await client_room.ensure_room(db, audit)
+        assert len({bucket.id, room.link.bucket_id, second_room.link.bucket_id}) == 3
+        audit_profile = await access.resolve_profile(db, "dealer", audit_id, desk.admin)
+        assert audit_profile.intake_id is None and audit_profile.primary_bucket_id == room.link.bucket_id
+        funding = await access.resolve_profile(db, "intake", intake.id, desk.admin)
+        assert funding.id == profile.id and funding.dealer_id is None and funding.primary_bucket_id == bucket.id
+        assert [row.id for row in await application_profiles.owner_rows(db, funding)] == [owner.id]
+        assert (await db.get(ApplicationBankConsent, consent.id)).profile_id == funding.id
+        await db.commit()
+    summary = (await desk.api.get(details)).json()
+    assert summary["subject"]["file_count"] == 2
+    assert {s["dealer_id"] for s in summary["audit_scopes"]} == {str(audit_id), str(other.id)}
+    # Select just the second business. The first remains tied to the original
+    # Funding identity, including while it has no active Audit assignment.
+    assert (await edit(desk, user, products, audit_profile_ids=[])).status_code == 200
+    stolen = await desk.api.post(f"/dealer-os/dealers/{audit_id}/invite", json={
+        "email": desk.dealer.email, "confirmed_existing_user_id": str(desk.dealer.id),
+    })
+    assert stolen.status_code == 409
+    assert (await edit(desk, user, products, audit_profile_ids=profile_ids)).status_code == 200
+    async with desk.sessions() as db:
+        restored = await db.get(DealerBusiness, audit_id)
+        assert restored.dealer_user_id == user.id
+        assert (await client_room.get_room(db, restored)).link.id == room.link.id
+        assert (await db.get(DealerBusiness, other.id)).dealer_user_id == user.id
+    access.clerk_service.invite_user.assert_not_awaited()
+
+
+async def test_same_email_never_reuses_other_business_room_or_changes_pin(desk):
+    user = desk.borrower
+    _, bucket, _ = await _file(desk.db, business="Funding LLC", email=user.email, client=desk.client)
+    original = BucketUploadLink(
+        token="original", bucket_id=bucket.id, recipient_name="Owner", passcode_hash="original-pin",
+    )
+    second = DealerBusiness(name="Second LLC", dealer_user_id=user.id, email=user.email)
+    third = DealerBusiness(name="Third LLC", dealer_user_id=user.id, email=user.email)
+    desk.db.add_all([original, second, third])
+    await desk.db.flush()
+    room = await client_room.initialize_room(desk.db, second, "104293")
+    another = await client_room.ensure_room(desk.db, third)
+    assert len({bucket.id, room.link.bucket_id, another.link.bucket_id}) == 3
+    assert original.passcode_hash == "original-pin"
+    with pytest.raises(ValueError, match="already has a PIN"):
+        await client_room.initialize_room(desk.db, second, "345768")
+    assert client_room.verify_passcode("104293", room.link.passcode_hash)
+    with pytest.raises(HTTPException) as unmatched:
+        await dealer_api.match_bucket_by_email(second.id, BackgroundTasks(), desk.admin, desk.db)
+    assert unmatched.value.status_code == 404
+    for fields, expected in [
+        ({"bucket_id": bucket.id}, 409),
+        ({"bucket_id": third.bucket_id}, 409),
+        ({"dealer_user_id": desk.dealer.id}, 403),
+    ]:
+        with pytest.raises(HTTPException) as denied:
+            await dealer_api.update_dealer(
+                second.id, dealer_api.DealerUpdate(**fields), BackgroundTasks(), desk.admin, desk.db,
+            )
+        assert denied.value.status_code == expected
+    assert second.bucket_id == room.link.bucket_id and second.dealer_user_id == user.id
+
+
 async def test_suspension_and_changes_while_suspended_cannot_restore_authority(desk):
     result = await edit(desk, desk.dealer, ["audit"], account_status="suspended")
     assert result.json()["sessions_revoked"] and result.json()["login_state"] == "suspended"
@@ -240,7 +349,9 @@ async def test_invite_orphan_in_own_scope_rejects_existing_email_without_auto_li
         assert is_audit_client(new) and is_funding_client(new)
         created = await db.get(access.ApplicationProfile, profile.id)
         assert (await db.get(Client, created.client_id)).user_id == new.id
-        assert (await db.get(DealerBusiness, created.dealer_id)).dealer_user_id == new.id
+        assert created.dealer_id is None
+        audit_id = access.handoff.audit_business_id(created.id)
+        assert (await db.get(DealerBusiness, audit_id)).dealer_user_id == new.id
         event = await db.scalar(select(UserAccessEvent).where(UserAccessEvent.user_id == new.id))
         assert event.after_state["account_types"] == ["audit", "funding"]
     assert (await desk.api.post(URL + "/invite", json=body)).status_code == 409

@@ -776,6 +776,8 @@ async def list_dealers(user: CurrentUser, db: AsyncSession = Depends(get_db)) ->
 
     for d in dealers:
         item = DealerListItem.model_validate(d)
+        if getattr(user, "role", None) not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+            item.dealer_user_id = None
         item.group_name = group_names.get(d.id)
         snap = latest.get(d.id)
         if snap is not None and metric_snapshot_policy_current(snap):
@@ -957,6 +959,8 @@ async def dealer_portfolio(
     items: list[DealerPortfolioItem] = []
     for dealer in dealers:
         item = DealerPortfolioItem.model_validate(dealer)
+        if getattr(user, "role", None) not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+            item.dealer_user_id = None
         item.owners = owners_by_dealer.get(dealer.id, [])
         item.bank_linked = dealer.id in linked_ids
         item.credit_returned = dealer.id in returned_ids
@@ -2944,9 +2948,8 @@ async def create_dealer(
     The bucket is created here rather than lazily. For a rep working on site
     the bucket IS the document room, so a file without one cannot receive
     anything, and "create the file, then remember to make a bucket" is a step
-    that will be forgotten in a parking lot. ensure_bucket adopts the intake
-    bucket matched by email when the business is already in the funding
-    funnel, so this does not mint a second room for an existing client."""
+    that will be forgotten in a parking lot. Each new company receives
+    its own room even when the owner already has another business."""
     require_team_or_rep(user)
     if payload.is_training and user.role != Role.SUPER_ADMIN:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Super-admin role required")
@@ -3082,24 +3085,29 @@ async def search_buckets(user: CurrentUser, db: AsyncSession = Depends(get_db), 
 async def match_bucket_by_email(
     dealer_id: UUID, background: BackgroundTasks, user: CurrentUser, db: AsyncSession = Depends(get_db)
 ) -> DealerRead:
-    """Explicitly find this dealer's intake bucket by email (no bucket creation —
-    manual linking or ensure_bucket handle the rest)."""
+    """Only a unique matching business and contact may use the shortcut."""
     require_team(user)
     dealer = await _load_visible_dealer(db, dealer_id, user)
     if not dealer.email:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Client has no email on file — add one, or link a bucket manually.")
     from app.models.public_underwriting_intake import PublicUnderwritingIntake
 
-    intake = (
+    names = {value.strip().lower() for value in (dealer.name, dealer.legal_name) if value and value.strip()}
+    candidates = (
         await db.execute(
             select(PublicUnderwritingIntake)
-            .where(func.lower(PublicUnderwritingIntake.email) == dealer.email.strip().lower())
-            .order_by(PublicUnderwritingIntake.created_at.desc())
-            .limit(1)
+            .where(func.lower(PublicUnderwritingIntake.email) == dealer.email.strip().lower(),
+                   func.lower(func.trim(PublicUnderwritingIntake.business_name)).in_(names),
+                   PublicUnderwritingIntake.archived_at.is_(None))
+            .limit(2)
         )
-    ).scalars().first()
+    ).scalars().all()
+    if len(candidates) > 1:
+        raise HTTPException(409, "Multiple files match this business. Select its room manually.")
+    intake = candidates[0] if candidates else None
     if intake is None or intake.bucket_id is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "No intake bucket found for this email — link one manually.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No matching business and email. Select the room manually.")
+    await buckets_link.validate_bucket_assignment(db, dealer, intake.bucket_id)
     dealer.bucket_id = intake.bucket_id
     await _remirror_documents(db, dealer)
     await db.commit()
@@ -3206,8 +3214,8 @@ async def create_dealer_bucket(
 ) -> DealerRead:
     """Create-and-link a dedicated bucket for this dealer (team only).
 
-    No bucket linked -> exactly the standard ensure_bucket resolution (adopt
-    the intake bucket matched by email, else create a fresh audit bucket).
+    No bucket linked -> standard ensure_bucket resolution (use a verified
+    same-profile handoff if present, else create a fresh audit bucket).
     Already linked -> a BRAND-NEW "Audit — {name}" bucket is created (same row
     shape ensure_bucket uses) and the dealer is repointed at it; the previous
     bucket row is left untouched — never deleted. Manual linking to an
@@ -4101,6 +4109,8 @@ async def update_dealer(
         r.notes = None
         return r
     changes = payload.model_dump(exclude_unset=True)
+    if changes.pop("dealer_user_id", dealer.dealer_user_id) != dealer.dealer_user_id:
+        raise HTTPException(403, "Change login assignments through the business invitation or People & access.")
     if {"funding_intent", "funding_purpose"}.intersection(payload.model_fields_set):
         changes["funding_intent"] = payload.funding_intent
         changes["funding_purpose"] = legacy_funding_purpose(payload.funding_intent)
@@ -4151,7 +4161,7 @@ async def update_dealer(
                 )
             ).scalar_one()
         )
-        if has_profile or dealer.handoff_intake_id is not None:
+        if has_profile or dealer.handoff_intake_id is not None or handoff_service.funding_profile_id(dealer):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 detail={
@@ -4167,9 +4177,8 @@ async def update_dealer(
         "bucket_id" in changes and changes["bucket_id"] != dealer.bucket_id
     )
     if bucket_changed and changes["bucket_id"] is not None:
-        target = await db.get(Bucket, changes["bucket_id"])
-        if target is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Bucket not found")
+        require_team(user)
+        await buckets_link.validate_bucket_assignment(db, dealer, changes["bucket_id"])
     if changes.get("group_id") is not None:
         await _require_group(db, changes["group_id"])
     for k, v in changes.items():
@@ -4233,8 +4242,12 @@ async def _invite_dealer_login_core(
 
     # A funding file may already have a different account despite an empty
     # dealer_user_id. Never use its contact email to transfer that file.
-    profile_clients = select(ApplicationProfile.client_id).where(ApplicationProfile.dealer_id == dealer.id)
-    profile_intakes = select(ApplicationProfile.intake_id).where(ApplicationProfile.dealer_id == dealer.id)
+    linked = ApplicationProfile.dealer_id == dealer.id
+    funding_id = handoff_service.funding_profile_id(dealer)
+    if funding_id is not None:
+        linked = or_(linked, ApplicationProfile.id == funding_id)
+    profile_clients = select(ApplicationProfile.client_id).where(linked)
+    profile_intakes = select(ApplicationProfile.intake_id).where(linked)
     intake_clients = select(PublicUnderwritingIntake.client_id).where(or_(
         PublicUnderwritingIntake.id.in_(profile_intakes),
         PublicUnderwritingIntake.id == dealer.handoff_intake_id,
@@ -16290,7 +16303,7 @@ async def get_dealer_handoff(
     state, returned as 200 so browsers don't log console errors for it."""
     require_team(user)
     dealer = await _load_visible_dealer(db, dealer_id, user)
-    intake_id = await handoff_service.find_existing_handoff(db, dealer)
+    intake_id = await handoff_service.funding_intake_for_team(db, dealer)
     if intake_id is None:
         return HandoffRead(intake_id=None, url=None)
     return HandoffRead(intake_id=intake_id, url=handoff_service.handoff_url(intake_id))

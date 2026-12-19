@@ -4,9 +4,7 @@ Every DealerBusiness gets one linked document Bucket:
 
   1. dealer.bucket_id already set -> use it (re-link lazily if the bucket was
      hard-deleted and the FK SET NULL'd / left a dangling id).
-  2. else adopt the bucket of the NEWEST PublicUnderwritingIntake whose email
-     matches dealer.email (case-insensitive) — the dealer's AI-underwriter
-     lead and its already-uploaded statements become the audit workspace.
+  2. else reuse an explicit Funding handoff for this exact business only.
   3. else create a fresh audit Bucket named exactly after the application.
 
 Push: a Dealer OS document upload mirrors a BucketFile row referencing the
@@ -34,7 +32,9 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # Reuse existing models; this bridge adds no storage schema of its own.
+from app.models.application_profile import ApplicationProfile
 from app.models.bucket import Bucket, BucketActivityLog, BucketFile, BucketRequestedDocument
+from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.services import bucket_storage_integrity, retention_holds
@@ -67,15 +67,38 @@ async def sync_bucket_identity(db: AsyncSession, dealer: DealerBusiness, bucket:
     return changed
 
 
+async def validate_bucket_assignment(db: AsyncSession, dealer: DealerBusiness, bucket_id) -> Bucket:
+    """Lock the selected room and refuse cross-business or cross-login links."""
+    bucket = await db.get(Bucket, bucket_id, with_for_update=True)
+    if bucket is None or bucket.archived_at is not None:
+        raise HTTPException(404, "Active bucket not found.")
+    occupied = await db.scalar(select(DealerBusiness.id).where(
+        DealerBusiness.bucket_id == bucket_id, DealerBusiness.id != dealer.id,
+    ).limit(1))
+    if not occupied:
+        occupied = await db.scalar(select(ApplicationProfile.id).where(
+            ApplicationProfile.primary_bucket_id == bucket_id,
+            ApplicationProfile.dealer_id.is_distinct_from(dealer.id),
+        ).limit(1))
+    if occupied:
+        raise HTTPException(409, "This room belongs to another business. Select a separate room.")
+    clients = select(ApplicationProfile.client_id).where(ApplicationProfile.primary_bucket_id == bucket_id)
+    intakes = select(PublicUnderwritingIntake.client_id).where(PublicUnderwritingIntake.bucket_id == bucket_id)
+    owners = set((await db.scalars(select(Client.user_id).where(
+        Client.user_id.is_not(None), Client.id.in_(clients.union(intakes)),
+    ))).all())
+    if owners and owners != {dealer.dealer_user_id}:
+        raise HTTPException(409, "The room and business must be assigned to the same client login.")
+    return bucket
+
+
 async def ensure_bucket(
     db: AsyncSession, dealer: DealerBusiness, *, adopt_intake: bool = True
 ) -> Bucket:
     """Resolve (and persist) the dealer's linked Bucket. Flushes, never commits.
 
-    ``adopt_intake=False`` always creates a fresh bucket. Files opened from a
-    booking use it: adoption matches on email alone, so a public booking whose
-    email collides with an unrelated AI intake would otherwise inherit that
-    stranger's room, files and PIN.
+    New files and bookings request a separate bucket. An owner's email can
+    belong to any number of businesses and is never a room identifier.
     """
     if dealer.bucket_id is not None:
         bucket = await db.get(Bucket, dealer.bucket_id)
@@ -85,29 +108,21 @@ async def ensure_bucket(
         # Dangling link (bucket hard-deleted) — fall through and re-link.
         dealer.bucket_id = None
 
-    # Adopt the newest AI-underwriter intake bucket matched by email.
-    if adopt_intake and dealer.email:
+    if adopt_intake and dealer.handoff_intake_id:
         intake = (
             await db.execute(
                 select(PublicUnderwritingIntake)
-                .where(func.lower(PublicUnderwritingIntake.email) == dealer.email.strip().lower())
-                .order_by(PublicUnderwritingIntake.created_at.desc())
-                .limit(1)
+                .join(ApplicationProfile, ApplicationProfile.intake_id == PublicUnderwritingIntake.id)
+                .where(PublicUnderwritingIntake.id == dealer.handoff_intake_id,
+                       ApplicationProfile.dealer_id == dealer.id,
+                       PublicUnderwritingIntake.archived_at.is_(None))
             )
         ).scalar_one_or_none()
-        if intake is not None:
-            bucket = await db.get(Bucket, intake.bucket_id)
-            if bucket is not None:
-                dealer.bucket_id = bucket.id
-                await sync_bucket_identity(db, dealer, bucket)
-                await db.flush()
-                logger.info(
-                    "dealer-os: dealer %s adopted intake bucket %s (intake %s)",
-                    dealer.id,
-                    bucket.id,
-                    intake.id,
-                )
-                return bucket
+        if intake is not None and intake.bucket_id:
+            bucket = await validate_bucket_assignment(db, dealer, intake.bucket_id)
+            dealer.bucket_id = bucket.id
+            await db.flush()
+            return bucket
 
     # No intake to adopt — create a fresh audit bucket. Only `name` is
     # required on Bucket; bucket_type/purpose stay at their model defaults.
