@@ -18,7 +18,7 @@ Flushes, never commits — callers own the transaction boundary.
 
 from __future__ import annotations
 
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import HTTPException, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +32,26 @@ from .audit import log_action
 HANDOFF_URL_TEMPLATE = (
     "https://app.qualifiedcommercial.com/admin/ai-underwriter-leads?lead={intake_id}"
 )
+
+FUNDING_PROFILE = "funding_profile"
+
+
+def audit_business_id(profile_id: UUID) -> UUID:
+    """One independent Audit room per Funding profile, stable across re-grants."""
+    return uuid5(NAMESPACE_URL, f"https://qualifiedcommercial.com/funding-profile/{profile_id}/audit")
+
+
+def funding_profile_id(dealer: DealerBusiness) -> UUID | None:
+    """The explicit source of an Audit room provisioned from People & access."""
+    if getattr(dealer, "source_kind", None) != FUNDING_PROFILE:
+        return None
+    try:
+        profile_id = UUID(dealer.source_detail or "")
+    except ValueError as exc:
+        raise HTTPException(409, "Review the business's Funding link in People & access.") from exc
+    if audit_business_id(profile_id) != dealer.id:
+        raise HTTPException(409, "Review the business's Funding link in People & access.")
+    return profile_id
 
 
 def handoff_url(intake_id: UUID | str) -> str:
@@ -58,6 +78,24 @@ async def find_existing_handoff(db: AsyncSession, dealer: DealerBusiness) -> UUI
     return resolve_existing_handoff_id(dealer.handoff_intake_id, intake is not None)
 
 
+async def funding_intake_for_team(db: AsyncSession, dealer: DealerBusiness) -> UUID | None:
+    """Staff navigation only. A separate Audit room must never adopt the
+    Funding intake as a handoff: doing that moves its owner and bank adapters.
+    """
+    source_id = funding_profile_id(dealer)
+    if source_id is None:
+        return await find_existing_handoff(db, dealer)
+    from app.models.application_profile import ApplicationProfile
+    from app.models.public_underwriting_intake import PublicUnderwritingIntake
+
+    profile = await db.get(ApplicationProfile, source_id)
+    if profile and profile.intake_id:
+        intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+        if intake and intake.archived_at is None:
+            return intake.id
+    return None
+
+
 async def start_handoff(
     db: AsyncSession, dealer: DealerBusiness, user: User, request: Request
 ) -> UUID:
@@ -66,9 +104,11 @@ async def start_handoff(
     Mirrors the admin dealer-variant create path via read-only imports.
     Requires dealer.email (400 otherwise). Flushes, never commits.
     """
-    existing = await find_existing_handoff(db, dealer)
+    existing = await funding_intake_for_team(db, dealer)
     if existing is not None:
         return existing
+    if funding_profile_id(dealer) is not None:
+        raise HTTPException(409, "This business already has a Funding file. Open it from People & access.")
 
     if not (dealer.email or "").strip():
         raise HTTPException(

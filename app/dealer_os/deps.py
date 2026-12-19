@@ -115,7 +115,7 @@ async def resolve_dealer_scope(db: AsyncSession, user: User, dealer_id: UUID) ->
     if getattr(dealer, "is_training", False) and user.role != Role.SUPER_ADMIN:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Client not found")
     if is_audit_client(user):
-        if dealer.dealer_user_id != user.id:
+        if dealer.dealer_user_id != user.id or getattr(dealer, "archived_at", None) is not None:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Client not found")
     elif is_rep(user):
         if dealer.owner_user_id != user.id or dealer.archived_at is not None:

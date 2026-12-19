@@ -272,12 +272,12 @@ async def ensure_legacy_product_access(db: AsyncSession, user: User) -> bool:
             before_state={
                 "account_status": getattr(user, "account_status", "active"),
                 "account_types": before_products,
-                "role": user.role.value,
+                "role": str(user.role),
             },
             after_state={
                 "account_status": getattr(user, "account_status", "active"),
                 "account_types": sorted({*before_products, product.value}),
-                "role": user.role.value,
+                "role": str(user.role),
             },
             request_metadata={"source": "authenticated_compatibility"},
         )
@@ -355,7 +355,7 @@ def access_state(user: User) -> dict[str, Any]:
         "account_status": getattr(user, "account_status", "active"),
         "account_types": sorted(assigned_product_values(user)),
         "effective_account_types": sorted(enabled_product_values(user)),
-        "role": user.role.value,
+        "role": str(user.role),
     }
 
 

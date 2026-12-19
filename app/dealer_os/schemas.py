@@ -180,7 +180,8 @@ class DealerUpdate(BaseModel):
     activity_entry_id: UUID | None = None
     status: str | None = None
     notes: str | None = None
-    # Team links (or unlinks) a dealer self-serve login to this business.
+    # Accepted for older forms echoing the current value. Access changes
+    # require the invitation or People & access flow.
     dealer_user_id: UUID | None = None
     started_on: date | None = None
     entity_type: str | None = None
@@ -320,6 +321,7 @@ class ConvertToAuditResult(BaseModel):
 
 class DealerListItem(ORM):
     id: UUID
+    dealer_user_id: UUID | None = None
     name: str
     business_name: str = Field(validation_alias=AliasChoices("business_name", "name"))
     lead_type: LeadType = "dealer"
@@ -2198,6 +2200,7 @@ class AIInsightsAccept(BaseModel):
 class DealerInvite(BaseModel):
     email: str = Field(min_length=3, max_length=320)
     name: str | None = None
+    confirmed_existing_user_id: UUID | None = None
 
 
 class DealerInviteResult(BaseModel):

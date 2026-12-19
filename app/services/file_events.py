@@ -23,7 +23,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enums import Role
@@ -245,29 +245,41 @@ async def list_events(
 
 
 async def profile_ids_for_user(db: AsyncSession, user: User) -> set[UUID]:
-    """Every file this person is on: their seats, plus — for a client login —
-    the files whose client record is theirs."""
+    """Staff see their seats. External logins see their enabled products' files."""
+    from app.dealer_os.models import DealerBusiness
     from app.models.client import Client
     from app.models.file_team_member import FileTeamMember
+    from app.services.user_access import is_audit_client, is_funding_client
 
-    ids: set[UUID] = set(
-        (await db.execute(select(FileTeamMember.profile_id).where(FileTeamMember.user_id == user.id))).scalars().all()
-    )
-    role = user.role.value if hasattr(user.role, "value") else str(user.role)
-    if role == Role.CLIENT.value:
-        client_ids = list((await db.execute(select(Client.id).where(Client.user_id == user.id))).scalars().all())
-        if client_ids:
-            ids.update(
-                (await db.execute(select(ApplicationProfile.id).where(ApplicationProfile.client_id.in_(client_ids)))).scalars().all()
-            )
-    elif role == Role.DEALER.value:
-        from app.dealer_os.models import DealerBusiness
+    if user.role not in (Role.CLIENT, Role.DEALER):
+        return set(await db.scalars(select(FileTeamMember.profile_id).where(FileTeamMember.user_id == user.id)))
 
-        dealer_ids = list((await db.execute(select(DealerBusiness.id).where(DealerBusiness.dealer_user_id == user.id))).scalars().all())
-        if dealer_ids:
-            ids.update(
-                (await db.execute(select(ApplicationProfile.id).where(ApplicationProfile.dealer_id.in_(dealer_ids)))).scalars().all()
+    ids: set[UUID] = set()
+    if is_funding_client(user):
+        client_ids = select(Client.id).where(Client.user_id == user.id)
+        # Legacy files may be backed by both products. A client_id alone
+        # must never restore access to an unassigned Audit-only room.
+        funding = select(ApplicationProfile.id).where(
+            ApplicationProfile.client_id.in_(client_ids),
+            or_(
+                ApplicationProfile.dealer_id.is_(None),
+                ApplicationProfile.intake_id.is_not(None),
+                ApplicationProfile.deal_id.is_not(None),
+                ApplicationProfile.loan_id.is_not(None),
+            ),
+        )
+        ids.update(await db.scalars(funding))
+    if is_audit_client(user):
+        audit = (
+            select(ApplicationProfile.id)
+            .join(DealerBusiness, DealerBusiness.id == ApplicationProfile.dealer_id)
+            .where(
+                DealerBusiness.dealer_user_id == user.id,
+                DealerBusiness.is_training.is_(False),
+                DealerBusiness.archived_at.is_(None),
             )
+        )
+        ids.update(await db.scalars(audit))
     return ids
 
 

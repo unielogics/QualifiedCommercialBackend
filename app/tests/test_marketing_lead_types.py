@@ -409,7 +409,8 @@ async def test_intake_conversion_routes_by_classification(
 
 
 @pytest.mark.asyncio
-async def test_client_access_legacy_mca_profile_overrides_generic_funding_category() -> None:
+async def test_client_access_legacy_mca_profile_overrides_generic_funding_category(monkeypatch) -> None:
+    monkeypatch.setattr(client_access, "propose_targets", AsyncMock())
     profile = SimpleNamespace(
         id=uuid4(),
         intake_id=uuid4(),

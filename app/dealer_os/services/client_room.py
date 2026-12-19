@@ -214,25 +214,19 @@ async def initialize_room(
         raise ValueError(
             "That PIN is too easy to guess. Choose six digits that are not all the same or in a row."
         )
-    bucket = await buckets_link.ensure_bucket(db, dealer)
+    bucket = await buckets_link.ensure_bucket(db, dealer, adopt_intake=False)
     link = await active_link(db, bucket.id)
-    if link is None:
-        link = BucketUploadLink(
-            bucket_id=bucket.id,
-            token=secrets.token_urlsafe(32),
-            recipient_name=(dealer.name or "Business owner")[:180],
-            recipient_email=(dealer.email or None),
-            expires_at=None,
-        )
-        _store_passcode(link, passcode)
-        db.add(link)
-    else:
-        # A newly opened file can adopt a pre-existing intake bucket. Initial
-        # setup deliberately replaces that old room credential exactly once.
-        _store_passcode(link, passcode)
-        link.expires_at = None
-        link.recipient_name = (dealer.name or link.recipient_name)[:180]
-        link.recipient_email = dealer.email or link.recipient_email
+    if link is not None:
+        raise ValueError("This room already has a PIN. Open a separate room for the new business.")
+    link = BucketUploadLink(
+        bucket_id=bucket.id,
+        token=secrets.token_urlsafe(32),
+        recipient_name=(dealer.name or "Business owner")[:180],
+        recipient_email=(dealer.email or None),
+        expires_at=None,
+    )
+    _store_passcode(link, passcode)
+    db.add(link)
     await db.flush()
     logger.info("dealer-os: initialized client room %s for dealer %s", link.id, dealer.id)
     return ClientRoom(link, room_url(link.token), passcode)

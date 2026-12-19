@@ -116,6 +116,7 @@ from app.services import clerk as clerk_service
 from app.services.user_access import (
     access_state,
     assigned_product_values,
+    ensure_legacy_product_access,
     record_access_event,
     set_product_access,
     synchronize_external_compatibility_role,
@@ -775,6 +776,8 @@ async def list_dealers(user: CurrentUser, db: AsyncSession = Depends(get_db)) ->
 
     for d in dealers:
         item = DealerListItem.model_validate(d)
+        if getattr(user, "role", None) not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+            item.dealer_user_id = None
         item.group_name = group_names.get(d.id)
         snap = latest.get(d.id)
         if snap is not None and metric_snapshot_policy_current(snap):
@@ -956,6 +959,8 @@ async def dealer_portfolio(
     items: list[DealerPortfolioItem] = []
     for dealer in dealers:
         item = DealerPortfolioItem.model_validate(dealer)
+        if getattr(user, "role", None) not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+            item.dealer_user_id = None
         item.owners = owners_by_dealer.get(dealer.id, [])
         item.bank_linked = dealer.id in linked_ids
         item.credit_returned = dealer.id in returned_ids
@@ -2943,9 +2948,8 @@ async def create_dealer(
     The bucket is created here rather than lazily. For a rep working on site
     the bucket IS the document room, so a file without one cannot receive
     anything, and "create the file, then remember to make a bucket" is a step
-    that will be forgotten in a parking lot. ensure_bucket adopts the intake
-    bucket matched by email when the business is already in the funding
-    funnel, so this does not mint a second room for an existing client."""
+    that will be forgotten in a parking lot. Each new company receives
+    its own room even when the owner already has another business."""
     require_team_or_rep(user)
     if payload.is_training and user.role != Role.SUPER_ADMIN:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Super-admin role required")
@@ -3081,24 +3085,29 @@ async def search_buckets(user: CurrentUser, db: AsyncSession = Depends(get_db), 
 async def match_bucket_by_email(
     dealer_id: UUID, background: BackgroundTasks, user: CurrentUser, db: AsyncSession = Depends(get_db)
 ) -> DealerRead:
-    """Explicitly find this dealer's intake bucket by email (no bucket creation —
-    manual linking or ensure_bucket handle the rest)."""
+    """Only a unique matching business and contact may use the shortcut."""
     require_team(user)
     dealer = await _load_visible_dealer(db, dealer_id, user)
     if not dealer.email:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Client has no email on file — add one, or link a bucket manually.")
     from app.models.public_underwriting_intake import PublicUnderwritingIntake
 
-    intake = (
+    names = {value.strip().lower() for value in (dealer.name, dealer.legal_name) if value and value.strip()}
+    candidates = (
         await db.execute(
             select(PublicUnderwritingIntake)
-            .where(func.lower(PublicUnderwritingIntake.email) == dealer.email.strip().lower())
-            .order_by(PublicUnderwritingIntake.created_at.desc())
-            .limit(1)
+            .where(func.lower(PublicUnderwritingIntake.email) == dealer.email.strip().lower(),
+                   func.lower(func.trim(PublicUnderwritingIntake.business_name)).in_(names),
+                   PublicUnderwritingIntake.archived_at.is_(None))
+            .limit(2)
         )
-    ).scalars().first()
+    ).scalars().all()
+    if len(candidates) > 1:
+        raise HTTPException(409, "Multiple files match this business. Select its room manually.")
+    intake = candidates[0] if candidates else None
     if intake is None or intake.bucket_id is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "No intake bucket found for this email — link one manually.")
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No matching business and email. Select the room manually.")
+    await buckets_link.validate_bucket_assignment(db, dealer, intake.bucket_id)
     dealer.bucket_id = intake.bucket_id
     await _remirror_documents(db, dealer)
     await db.commit()
@@ -3205,8 +3214,8 @@ async def create_dealer_bucket(
 ) -> DealerRead:
     """Create-and-link a dedicated bucket for this dealer (team only).
 
-    No bucket linked -> exactly the standard ensure_bucket resolution (adopt
-    the intake bucket matched by email, else create a fresh audit bucket).
+    No bucket linked -> standard ensure_bucket resolution (use a verified
+    same-profile handoff if present, else create a fresh audit bucket).
     Already linked -> a BRAND-NEW "Audit — {name}" bucket is created (same row
     shape ensure_bucket uses) and the dealer is repointed at it; the previous
     bucket row is left untouched — never deleted. Manual linking to an
@@ -3401,7 +3410,7 @@ async def convert_to_audit(
             except HTTPException as exc:
                 # The conversion itself must not fail because the email clashes
                 # with a staff account; report it and let the desk fix the email.
-                invite_error = str(exc.detail)
+                invite_error = exc.detail["message"] if isinstance(exc.detail, dict) and "message" in exc.detail else str(exc.detail)
         else:
             invite_error = "No email on the file to invite. Add one and invite from the file."
 
@@ -4100,6 +4109,8 @@ async def update_dealer(
         r.notes = None
         return r
     changes = payload.model_dump(exclude_unset=True)
+    if changes.pop("dealer_user_id", dealer.dealer_user_id) != dealer.dealer_user_id:
+        raise HTTPException(403, "Change login assignments through the business invitation or People & access.")
     if {"funding_intent", "funding_purpose"}.intersection(payload.model_fields_set):
         changes["funding_intent"] = payload.funding_intent
         changes["funding_purpose"] = legacy_funding_purpose(payload.funding_intent)
@@ -4150,7 +4161,7 @@ async def update_dealer(
                 )
             ).scalar_one()
         )
-        if has_profile or dealer.handoff_intake_id is not None:
+        if has_profile or dealer.handoff_intake_id is not None or handoff_service.funding_profile_id(dealer):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 detail={
@@ -4166,9 +4177,8 @@ async def update_dealer(
         "bucket_id" in changes and changes["bucket_id"] != dealer.bucket_id
     )
     if bucket_changed and changes["bucket_id"] is not None:
-        target = await db.get(Bucket, changes["bucket_id"])
-        if target is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Bucket not found")
+        require_team(user)
+        await buckets_link.validate_bucket_assignment(db, dealer, changes["bucket_id"])
     if changes.get("group_id") is not None:
         await _require_group(db, changes["group_id"])
     for k, v in changes.items():
@@ -4200,6 +4210,7 @@ async def _invite_dealer_login_core(
     name: str | None,
     *,
     actor: User | None,
+    confirmed_existing_user_id: UUID | None = None,
 ) -> DealerInviteResult:
     """Create-or-link the client's Capital OS login and send the Clerk invite.
 
@@ -4208,49 +4219,88 @@ async def _invite_dealer_login_core(
     compatibility. File access still requires this DealerBusiness's explicit
     ``dealer_user_id`` link. Flushes; the caller commits."""
     email = email.strip().lower()
-    existing = (await db.execute(select(User).where(User.email == email))).scalar_one_or_none()
+    if "@" not in email or len(email) > 320:
+        raise HTTPException(422, "Enter a valid login email address.")
+    is_admin = actor is not None and actor.role == Role.SUPER_ADMIN
+    if confirmed_existing_user_id is not None and not is_admin:
+        raise HTTPException(403, "Only a super-admin can confirm an existing login.")
+    matches = (await db.scalars(
+        select(User).where(func.lower(User.email) == email).limit(2).with_for_update()
+    )).all()
+    if len(matches) > 1:
+        raise HTTPException(409, "This address requires review in People & access.")
+    existing = matches[0] if matches else None
+    # Refresh under lock before making any assignment. In particular, two
+    # staff members inviting different addresses cannot replace each other.
+    dealer = await db.get(DealerBusiness, dealer.id, with_for_update=True, populate_existing=True)
+    if dealer is None or dealer.archived_at is not None or dealer.is_training:
+        raise HTTPException(409, "This business is unavailable for a client login.")
+    if confirmed_existing_user_id is not None and (existing is None or existing.id != confirmed_existing_user_id):
+        raise HTTPException(409, "The login changed. Review the email address and try again.")
+    if dealer.dealer_user_id and (not existing or existing.id != dealer.dealer_user_id):
+        raise HTTPException(409, "This business already has a login. Contact a super-admin to review access.")
+
+    # A funding file may already have a different account despite an empty
+    # dealer_user_id. Never use its contact email to transfer that file.
+    linked = ApplicationProfile.dealer_id == dealer.id
+    funding_id = handoff_service.funding_profile_id(dealer)
+    if funding_id is not None:
+        linked = or_(linked, ApplicationProfile.id == funding_id)
+    profile_clients = select(ApplicationProfile.client_id).where(linked)
+    profile_intakes = select(ApplicationProfile.intake_id).where(linked)
+    intake_clients = select(PublicUnderwritingIntake.client_id).where(or_(
+        PublicUnderwritingIntake.id.in_(profile_intakes),
+        PublicUnderwritingIntake.id == dealer.handoff_intake_id,
+    ))
+    owners = set((await db.scalars(select(Client.user_id).where(
+        Client.user_id.is_not(None), or_(Client.id.in_(profile_clients), Client.id.in_(intake_clients)),
+    ))).all())
+    if owners and (existing is None or owners != {existing.id}):
+        raise HTTPException(409, "This file is linked to another login. Contact a super-admin to review access.")
     clerk_sent = False
-    if existing is not None and existing.deleted_at is None:
-        if existing.role not in (Role.CLIENT, Role.DEALER):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"That email belongs to an existing {existing.role.value} account and cannot be reused.",
-            )
+    if existing is not None:
+        if existing.deleted_at or existing.account_status != "active" or existing.role not in (Role.CLIENT, Role.DEALER):
+            raise HTTPException(409, "This login cannot receive an invitation. Contact a super-admin to review access.")
+        if not dealer.dealer_user_id and confirmed_existing_user_id is None:
+            if not is_admin:
+                raise HTTPException(409, "A super-admin must review this address before linking the business.")
+            raise HTTPException(409, {
+                "code": "confirm_existing_login",
+                "user_id": str(existing.id),
+                "message": "This email already has a client login. Confirm the account on the business's login card before linking it.",
+            })
+        if "audit" not in assigned_product_values(existing) and existing.product_accesses and await db.scalar(
+            select(DealerBusiness.id).where(DealerBusiness.dealer_user_id == existing.id).limit(1)
+        ):
+            raise HTTPException(409, "Restore Audit in People & access after reviewing the assigned businesses.")
+        if not existing.product_accesses:
+            await ensure_legacy_product_access(db, existing)
         target, result_status = existing, "linked"
     else:
-        if existing is not None:  # soft-deleted: resurrect as dealer
-            existing.deleted_at = None
-            existing.name = name or existing.name
-            existing.role = Role.DEALER
-            existing.clerk_id = None
-            existing.account_status = "active"
-            target = existing
-        else:
-            target = User(
-                email=email,
-                name=name or f"{dealer.name} owner",
-                role=Role.DEALER,
-                clerk_id=None,
-            )
-            db.add(target)
+        target = User(
+            email=email, name=(name or f"{dealer.name} owner")[:160],
+            role=Role.DEALER, clerk_id=None, product_accesses=[],
+        )
+        db.add(target)
         await db.flush()
         result_status = "invited"
     before_access = access_state(target)
-    await set_product_access(
-        db,
-        user=target,
-        product="audit",
-        enabled=True,
-        actor_user_id=actor.id if actor else None,
-        reason="Audit client invitation",
-    )
+    if "audit" not in assigned_product_values(target):
+        await set_product_access(
+            db,
+            user=target,
+            product="audit",
+            enabled=True,
+            actor_user_id=actor.id if actor else None,
+            reason="Audit client invitation",
+        )
     synchronize_external_compatibility_role(target, assigned_product_values(target))
     if result_status == "invited":
         sent = await clerk_service.invite_user(
             email=email,
             name=target.name or dealer.name,
             role=target.role,
-            redirect_url="https://audit.qualifiedcommercial.com/sign-in",
+            redirect_url=f"{get_settings().audit_app_url.rstrip('/')}/sign-in",
             account_types=sorted(assigned_product_values(target)),
             account_status=target.account_status,
         )
@@ -4277,7 +4327,8 @@ async def _invite_dealer_login_core(
             **access_state(target),
             "audit_dealer_ids": [str(dealer.id)],
         },
-        metadata={"source": "dealer_os_invite", "dealer_id": str(dealer.id)},
+        metadata={"source": "dealer_os_invite", "dealer_id": str(dealer.id),
+                  "confirmed_existing_login": confirmed_existing_user_id is not None},
     )
     await db.flush()
     return DealerInviteResult(status=result_status, email=email, user_id=target.id, clerk_sent=clerk_sent)
@@ -4310,7 +4361,8 @@ async def invite_dealer_login(
         effect="Create or link the client login and send a live account invitation.",
     )
     result = await _invite_dealer_login_core(
-        db, dealer, payload.email, payload.name, actor=user
+        db, dealer, payload.email, payload.name, actor=user,
+        confirmed_existing_user_id=payload.confirmed_existing_user_id,
     )
     await db.commit()
     return result
@@ -14982,7 +15034,7 @@ async def messages_unread_count(
         DealerMessage.author_user_id != user.id,
     )
     if is_audit_client(user):
-        q = q.where(DealerMessage.internal.is_(False))
+        q = q.where(DealerMessage.internal.is_(False), DealerMessage.channel.in_(CLIENT_VISIBLE_CHANNELS))
     if seen is not None:
         q = q.where(DealerMessage.created_at > seen)
     return {"unread": int((await db.execute(q)).scalar_one())}
@@ -15354,7 +15406,7 @@ async def unread_summary(
     if is_rep(user):
         visible = visible.where(DealerBusiness.owner_user_id == user.id)
     elif is_audit_client(user):
-        visible = visible.where(DealerBusiness.dealer_user_id == user.id)
+        visible = visible.where(DealerBusiness.dealer_user_id == user.id, DealerBusiness.archived_at.is_(None))
 
     seen_at = select(
         DealerMessageSeen.dealer_id.label("dealer_id"),
@@ -15372,7 +15424,7 @@ async def unread_summary(
         .group_by(DealerMessage.dealer_id)
     )
     if is_audit_client(user):
-        q = q.where(DealerMessage.internal.is_(False))
+        q = q.where(DealerMessage.internal.is_(False), DealerMessage.channel.in_(CLIENT_VISIBLE_CHANNELS))
 
     rows = (await db.execute(q)).all()
     per_file = {str(dealer_id): int(n) for dealer_id, n in rows}
@@ -16251,7 +16303,7 @@ async def get_dealer_handoff(
     state, returned as 200 so browsers don't log console errors for it."""
     require_team(user)
     dealer = await _load_visible_dealer(db, dealer_id, user)
-    intake_id = await handoff_service.find_existing_handoff(db, dealer)
+    intake_id = await handoff_service.funding_intake_for_team(db, dealer)
     if intake_id is None:
         return HandoffRead(intake_id=None, url=None)
     return HandoffRead(intake_id=intake_id, url=handoff_service.handoff_url(intake_id))

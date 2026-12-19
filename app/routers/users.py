@@ -450,12 +450,12 @@ async def list_team(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> li
 async def list_users(db: AsyncSession = Depends(get_db)) -> list[UserRead]:
     """List every operator-team user. Super-admin only.
 
-    Excludes CLIENT/LENDER/VENDOR users (Team is the operator team) and soft-deleted rows.
+    External client logins appear only in the client access directory.
     """
     rows = (
         await db.execute(
             select(User)
-            .where(User.role.notin_([Role.CLIENT, Role.LENDER, Role.VENDOR]), User.deleted_at.is_(None))
+            .where(User.role.in_(TEAM_INVITABLE_ROLES), User.deleted_at.is_(None))
             .order_by(User.name)
         )
     ).scalars().all()
@@ -656,12 +656,16 @@ class TeamAccountStatusPatch(BaseModel):
     reason: str = Field(min_length=8, max_length=500)
 
 
+def _require_team_account(user: User) -> None:
+    if user.role not in TEAM_INVITABLE_ROLES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This account is managed in its dedicated access area.")
+
+
 async def _active_team_user(db: AsyncSession, user_id: UUID) -> User:
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if user is None or user.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    if user.role not in TEAM_INVITABLE_ROLES:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "This account is managed in its dedicated access area.")
+    _require_team_account(user)
     return user
 
 
@@ -861,6 +865,9 @@ async def update_user(
     ).scalar_one_or_none()
     if user is None or user.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+    _require_team_account(user)
+    if body.role is not None and body.role not in TEAM_INVITABLE_ROLES:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Choose a team role. Manage clients through client rights.")
     prior_company = user.referral_partner_company_id
     prior_role = user.role
     if body.partner_onboarding is not None:
@@ -878,11 +885,6 @@ async def update_user(
         return await _with_company(db, user, UserRead.model_validate(user))
     before = console_state(user)
     if body.role is not None:
-        if body.role == Role.CLIENT:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST,
-                "Use /clients to convert a user to a borrower.",
-            )
         # DEALER_PARTNER is hard-blocked by _require_dealer_partner
         # (dealer_ai_intake.py) until a linked ReferralPartnerCompany has a
         # signed Referral Protection Agreement -- a user with no company
@@ -962,6 +964,7 @@ async def revoke_user(
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if user is None or user.deleted_at is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+    _require_team_account(user)
     user.deleted_at = datetime.now(UTC)
     await db.flush()
     # Best-effort revoke in Clerk so the invited user can't sign in afterward.
