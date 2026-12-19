@@ -381,7 +381,7 @@ async def _visible_dealers(db: AsyncSession, user: User) -> list[DealerBusiness]
     if user.role in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
         pass
     elif is_audit_client(user):
-        stmt = stmt.where(DealerBusiness.dealer_user_id == user.id)
+        stmt = stmt.where(DealerBusiness.dealer_user_id == user.id, DealerBusiness.archived_at.is_(None))
     elif user.role == Role.FIELD_REP:
         stmt = stmt.where(DealerBusiness.owner_user_id == user.id)
     else:
@@ -536,7 +536,7 @@ async def _dealer_threads(db: AsyncSession, user: User) -> list[UnifiedCommunica
     grouped: dict[tuple[UUID, str], list[DealerMessage]] = {}
     for message in messages:
         channel = "client" if message.channel == "client" else "desk"
-        if is_audit_client(user) and channel != "client":
+        if is_audit_client(user) and (channel != "client" or message.internal):
             continue
         grouped.setdefault((message.dealer_id, channel), []).append(message)
     return [
@@ -1304,6 +1304,8 @@ async def get_unified_communication_thread(
         dealer_id, channel = UUID(parts[1]), parts[2]
         stmt = select(DealerMessage).where(DealerMessage.dealer_id == dealer_id)
         stmt = stmt.where(DealerMessage.channel == "client") if channel == "client" else stmt.where(DealerMessage.channel != "client")
+        if is_audit_client(user):
+            stmt = stmt.where(DealerMessage.internal.is_(False), DealerMessage.channel == "client")
         rows = list((await db.execute(stmt.order_by(DealerMessage.created_at.asc()))).scalars().all())
         messages = [
             UnifiedCommunicationMessage(

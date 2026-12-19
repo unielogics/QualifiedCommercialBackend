@@ -915,7 +915,7 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
     if user.role == Role.FIELD_REP:
         stmt = stmt.where(DealerBusiness.owner_user_id == user.id)
     if is_audit_client(user):
-        stmt = stmt.where(DealerBusiness.dealer_user_id == user.id)
+        stmt = stmt.where(DealerBusiness.dealer_user_id == user.id, DealerBusiness.archived_at.is_(None))
     pairs = list((await db.execute(stmt)).all())
     bucket_ids = {dealer.bucket_id for dealer, _rep, _owner, _intake_id in pairs if dealer.bucket_id}
     buckets = await _bucket_map(db, bucket_ids)

@@ -15034,7 +15034,7 @@ async def messages_unread_count(
         DealerMessage.author_user_id != user.id,
     )
     if is_audit_client(user):
-        q = q.where(DealerMessage.internal.is_(False))
+        q = q.where(DealerMessage.internal.is_(False), DealerMessage.channel.in_(CLIENT_VISIBLE_CHANNELS))
     if seen is not None:
         q = q.where(DealerMessage.created_at > seen)
     return {"unread": int((await db.execute(q)).scalar_one())}
@@ -15406,7 +15406,7 @@ async def unread_summary(
     if is_rep(user):
         visible = visible.where(DealerBusiness.owner_user_id == user.id)
     elif is_audit_client(user):
-        visible = visible.where(DealerBusiness.dealer_user_id == user.id)
+        visible = visible.where(DealerBusiness.dealer_user_id == user.id, DealerBusiness.archived_at.is_(None))
 
     seen_at = select(
         DealerMessageSeen.dealer_id.label("dealer_id"),
@@ -15424,7 +15424,7 @@ async def unread_summary(
         .group_by(DealerMessage.dealer_id)
     )
     if is_audit_client(user):
-        q = q.where(DealerMessage.internal.is_(False))
+        q = q.where(DealerMessage.internal.is_(False), DealerMessage.channel.in_(CLIENT_VISIBLE_CHANNELS))
 
     rows = (await db.execute(q)).all()
     per_file = {str(dealer_id): int(n) for dealer_id, n in rows}

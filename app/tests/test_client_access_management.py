@@ -15,17 +15,20 @@ from sqlalchemy.orm import selectinload
 
 from app.dealer_os import router as dealer_api
 from app.dealer_os.deps import resolve_dealer_scope
-from app.dealer_os.models import DealerBusiness
+from app.dealer_os.models import DealerBusiness, DealerMessage
 from app.dealer_os.services import client_room
 from app.deps import get_current_user
 from app.enums import Role
 from app.models.application_profile import ApplicationBankConsent, ApplicationOwner
 from app.models.bucket import BucketUploadLink
 from app.models.client import Client
+from app.models.file_event import FileEvent
+from app.models.file_team_member import FileTeamMember
 from app.models.user import User
 from app.models.user_access import UserAccessEvent, UserProductAccess
 from app.routers import client_access as access
-from app.services import application_profiles
+from app.routers import communications, operator_files
+from app.services import application_profiles, file_events
 from app.services.user_access import is_audit_client, is_funding_client
 from app.tests._sqlite_schema import sqlite_session, sqlite_template
 from app.tests.test_file_clients import _file
@@ -395,6 +398,49 @@ async def test_archived_or_training_businesses_cannot_be_granted_or_opened(desk)
         ).status_code == 409
         with pytest.raises(HTTPException):
             await resolve_dealer_scope(desk.db, desk.dealer, row.id)
+
+
+async def test_dual_login_feeds_only_show_current_assigned_businesses_and_funding(desk):
+    db, user = desk.db, desk.borrower
+    user.product_accesses.append(UserProductAccess(product="audit"))
+    _, _, funding = await _file(db, client=desk.client)
+    active = DealerBusiness(name="Current", dealer_user_id=user.id)
+    archived = DealerBusiness(name="Archive", dealer_user_id=user.id, archived_at=datetime.now(UTC))
+    training = DealerBusiness(name="Demo", dealer_user_id=user.id, is_training=True)
+    db.add_all([active, archived, training])
+    await db.flush()
+    profiles = {}
+    for business in [active, archived, training, desk.legacy]:
+        profile = access.ApplicationProfile(dealer_id=business.id)
+        db.add_all([profile, DealerMessage(dealer_id=business.id, author_user_id=desk.admin.id, body=business.name)])
+        profiles[business.id] = profile
+    db.add(DealerMessage(dealer_id=active.id, author_user_id=desk.admin.id, body="Staff", internal=True))
+    db.add(DealerMessage(dealer_id=active.id, author_user_id=desk.admin.id, body="Desk", channel="desk"))
+    await db.flush()
+    for profile in [funding, *profiles.values()]:
+        db.add(FileEvent(profile_id=profile.id, kind="upload", title="Uploaded", visibility="client"))
+    db.add(FileTeamMember(user_id=desk.admin.id, profile_id=profiles[archived.id].id, seat="agent"))
+    await db.commit()
+    events = await file_events.list_events_for_user(db, user)
+    assert {e.profile_id for e in events} == {funding.id, profiles[active.id].id}
+    assert {r.dealer_id for r in await operator_files._dealer_rows(user, db)} == {active.id}
+    (thread,) = await communications._dealer_threads(db, user)
+    assert thread.source_id == str(active.id) and thread.message_count == 1
+    assert (await dealer_api.unread_summary(user, db)).per_file == {str(active.id): 1}
+    assert {d.id for d in await communications._visible_dealers(db, desk.admin)} == {
+        active.id, archived.id, desk.legacy.id,
+    }
+    assert await file_events.profile_ids_for_user(db, desk.admin) == {profiles[archived.id].id}
+    assert await dealer_api.messages_unread_count(active.id, user, db) == {"unread": 1}
+    active.dealer_user_id = None
+    await db.flush()
+    assert await file_events.profile_ids_for_user(db, user) == {funding.id}
+    assert not await communications._dealer_threads(db, user)
+    assert (await dealer_api.unread_summary(user, db)).total == 0
+    active.dealer_user_id = user.id
+    next(row for row in user.product_accesses if row.product == "audit").enabled = False
+    await db.flush()
+    assert await file_events.profile_ids_for_user(db, user) == {funding.id}
 
 
 async def test_dealer_invite_requires_review_without_reviving_or_replacing_a_login(desk):
