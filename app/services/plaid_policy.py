@@ -164,7 +164,7 @@ async def application_consent(db: AsyncSession, profile_id) -> ApplicationBankCo
         await db.execute(
             select(ApplicationBankConsent)
             .where(ApplicationBankConsent.profile_id == profile_id)
-            .order_by(ApplicationBankConsent.created_at.desc())
+            .order_by(ApplicationBankConsent.created_at.desc(), ApplicationBankConsent.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()

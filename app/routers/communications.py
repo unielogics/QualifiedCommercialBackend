@@ -64,6 +64,7 @@ from app.services.dealer_partner_access import (
     require_dealer_partner_standing,
 )
 from app.services.internal_notes import is_internal_note
+from app.services.notification_groups import recipient_scope
 from app.services.user_access import is_audit_client
 
 log = logging.getLogger(__name__)
@@ -224,7 +225,7 @@ async def communication_sync_state(
     ).scalar_one_or_none()
     latest_notification = (
         await db.execute(
-            select(func.max(Notification.updated_at)).where(Notification.recipient_user_id == user.id)
+            select(func.max(Notification.updated_at)).where(recipient_scope(user))
         )
     ).scalar_one_or_none()
     unread_messages = int(
@@ -239,7 +240,7 @@ async def communication_sync_state(
         (
             await db.execute(
                 select(func.count(Notification.id)).where(
-                    Notification.recipient_user_id == user.id,
+                    recipient_scope(user),
                     Notification.read_at.is_(None),
                 )
             )

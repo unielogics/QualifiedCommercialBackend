@@ -25,6 +25,13 @@ def _utc(value):
     return value.replace(tzinfo=UTC) if value and value.tzinfo is None else value
 
 
+def _evidence_dates(item, supplied):
+    dates = [_utc(r.ingested_at) for r in supplied if r.ingested_at and r.archived and not r.has_error]
+    if item.statement_at:
+        dates.append(_utc(item.statement_at))
+    return dates
+
+
 def _summarize(items, reports, *, enabled: bool, now: datetime) -> PlaidMonitoring:
     # Reports are ordered newest first. Only credit a receipt to the connections
     # that supplied it. A later request or a failed attempt is never evidence.
@@ -64,9 +71,7 @@ def _summarize(items, reports, *, enabled: bool, now: datetime) -> PlaidMonitori
                 # The initial background task has not set a deadline yet.
                 states.add("error" if now - _utc(item.created_at) > timedelta(hours=1) else "pending")
         supplied = [r for r in reports if str(item.id) in (r.source_item_ids or [])]
-        dates = [_utc(r.ingested_at) for r in supplied if r.ingested_at and r.archived and not r.has_error]
-        if item.statement_at:
-            dates.append(_utc(item.statement_at))
+        dates = _evidence_dates(item, supplied)
         receipts.extend(dates)
         if "assets" in allowed:
             report = supplied[0] if supplied else None
@@ -112,6 +117,13 @@ async def bulk_monitoring(
     now = datetime.now(UTC)
     application_ids = {p.id for p in profiles if not p.dealer_id}
     dealer_ids = dealer_ids | {p.dealer_id for p in profiles if p.dealer_id}
+    async for kind, owner_id, group, reports in bank_groups(db, application_ids, dealer_ids, environment):
+        result[kind, owner_id] = _summarize(group, reports, enabled=plaid_client.enabled(), now=now)
+    return result
+
+
+async def bank_groups(db: AsyncSession, application_ids: set[UUID], dealer_ids: set[UUID], environment: str):
+    """Share the same consent, current evidence and environment scope with the admin monitor."""
     for kind, ids in (("application", application_ids), ("dealer", dealer_ids)):
         if not ids:
             continue
@@ -138,6 +150,7 @@ async def bulk_monitoring(
         rows = (await db.execute(
             select(
                 foreign.label("owner_id"), item.id, item.status, item.created_at, item.auto_refresh,
+                item.institution_name, item.updated_at, item.last_pulled_at, item.last_webhook_at,
                 item.next_refresh_at, item.update_mode_reason, item.statements_refresh_state,
                 item.plaid_products, item.plaid_products_checked_at, item.plaid_unavailable_products,
                 item.encrypted_access_token.is_not(None).label("has_token"),
@@ -157,14 +170,11 @@ async def bulk_monitoring(
         reports = defaultdict(list)
         for row in (await db.execute(
             select(report_owner.label("owner_id"), report.source_item_ids, report.status,
-                   report.created_at, report.ingested_at, report.error.is_not(None).label("has_error"),
+                   report.created_at, report.updated_at, report.ingested_at, report.error.is_not(None).label("has_error"),
                    (report.document_id.is_not(None) | report.bucket_file_id.is_not(None)).label("archived"))
             .where(report_owner.in_(items.keys()), report.environment == environment, report.removed_at.is_(None))
             .order_by(report.created_at.desc(), report.id.desc())
         )).all():
             reports[row.owner_id].append(row)
         for owner_id, group in items.items():
-            result[kind, owner_id] = _summarize(
-                group, reports[owner_id], enabled=plaid_client.enabled(), now=now,
-            )
-    return result
+            yield kind, owner_id, group, reports[owner_id]

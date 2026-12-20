@@ -137,7 +137,7 @@ async def _latest(db: AsyncSession, dealer_id: uuid.UUID) -> DealerBankConsent |
         await db.execute(
             select(DealerBankConsent)
             .where(DealerBankConsent.dealer_id == dealer_id)
-            .order_by(DealerBankConsent.created_at.desc())
+            .order_by(DealerBankConsent.created_at.desc(), DealerBankConsent.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
