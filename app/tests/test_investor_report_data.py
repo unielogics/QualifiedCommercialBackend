@@ -2,7 +2,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -161,10 +161,13 @@ def test_mixed_or_missing_currency_uses_explicit_single_account_instead_of_unsaf
 
 
 def test_credit_projection_contains_bands_and_counts_without_raw_personal_data():
-    owner = SimpleNamespace(id=uuid4(), credit_required=True, ownership_pct=20, full_name="Private Owner", street="Secret home", dob="1970-01-01",
+    # A random source ID can itself contain the forbidden three-digit score.
+    owner_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    pull_id = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    owner = SimpleNamespace(id=owner_id, credit_required=True, ownership_pct=20, full_name="Private Owner", street="Secret home", dob="1970-01-01",
         credit_summary={"credit_risk": {"flag_count": 3, "high_count": 1, "flags": [{"title": "Secret creditor 123-45-6789"}]}})
     rows = {str(owner.id): {"report_available": True, "score_verified": True, "status": "collected", "score": 661,
-        "pulled_at": "2026-01-05T00:00:00Z", "credit_pull_id": str(uuid4()), "fico_source": "TransUnion FICO 4", "raw": "123-45-6789"}}
+        "pulled_at": "2026-01-05T00:00:00Z", "credit_pull_id": str(pull_id), "fico_source": "TransUnion FICO 4", "raw": "123-45-6789"}}
     register = investor_report.Register([], {})
     summary = investor_report.credit_summary([owner], rows, register)
     assert summary["score_band"] == "660-679"
