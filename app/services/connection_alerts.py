@@ -56,7 +56,9 @@ def render_connection_email(
     lines = [content.body, f"Recorded {when.astimezone(UTC):%Y-%m-%d %H:%M UTC}"]
     base = get_settings().frontend_app_url.rstrip("/")
     if base.startswith("https://"):
-        lines.append(f"Open connection activity: {base}{content.deep_link}")
+        # A fresh sign-in cannot send a URL fragment to the server. Preserve
+        # the allowlisted workspace as well as the in-page anchor.
+        lines.append(f"Open connection activity: {base}/?workspace=connection-activity#connection-activity")
     if content.banking_url and content.banking_url.startswith("https://"):
         lines.append(f"Review banking: {content.banking_url}")
     return outbox.Draft(

@@ -128,7 +128,8 @@ async def test_concurrent_drains_commit_bells_and_one_ledger_before_single_attem
     assert request["ConfigurationSetName"] == "fixture"
     assert request["Message"]["Subject"]["Data"].startswith("[Qualified Commercial] ")
     text = request["Message"]["Body"]["Text"]["Data"]
-    assert "https://desk.example.test/#connection-activity" in text and "2026-12-19 15:30 UTC" in text
+    assert "https://desk.example.test/?workspace=connection-activity#connection-activity" in text
+    assert "2026-12-19 15:30 UTC" in text
     assert str(desk.alert.item_id) not in text
     (ledger,) = await _rows(desk, MessageSend)
     assert ledger.status == "sent" and ledger.provider_message_id == "synthetic-accepted"

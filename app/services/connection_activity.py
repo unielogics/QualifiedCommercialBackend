@@ -218,14 +218,15 @@ async def alert_content(db: AsyncSession, event: ConnectionEvent) -> AlertConten
 
 
 def _connection(owner, item, reports, last_change, enabled, now) -> Connection:
-    supplied = [r for r in reports if str(item.id) in (r.source_item_ids or [])]
+    attributed = [r for r in reports if str(item.id) in (r.source_item_ids or [])]
+    supplied = [r for r in attributed if r.removed_at is None]
     state = _summarize([item], supplied, enabled=enabled, now=now)
     disconnected = state.status == "disconnected" or item.revoked_at is not None or item.granted is False
     status = "disconnected" if disconnected else state.status
     reason = _REASONS.get(item.update_mode_reason) or _HEALTH.get(status)
     if disconnected:
         reason = _REASONS["user_permission_revoked"] if item.status == "revoked" else _HEALTH[status]
-    receipt = max(_evidence_dates(item, supplied), default=None)
+    receipt = max(_evidence_dates(item, attributed), default=None)
     latest = state.latest_report_status or (supplied[0].status if supplied else None)
     times = [item.created_at, item.updated_at, last_change, item.last_pulled_at, item.last_webhook_at,
              item.revoked_at, receipt, *(r.updated_at for r in supplied)]
@@ -271,7 +272,7 @@ async def read_activity(
     connections = []
     linked = set()
     async for kind, owner_id, group, reports in plaid_monitoring.bank_groups(
-        db, ids["application"], ids["dealer"], environment,
+        db, ids["application"], ids["dealer"], environment, include_retained=True,
     ):
         linked.add((kind, owner_id))
         for item in group:

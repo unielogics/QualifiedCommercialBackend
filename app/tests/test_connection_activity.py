@@ -130,6 +130,7 @@ async def test_timestamps_receipts_redaction_and_disconnection(db):
     event = await db.get(ConnectionEvent, data.events[0].id)
     event.email_error = event.reason = bank.update_mode_reason = "unknown-private-error"
     bank.status = "removed"
+    report.status, report.removed_at = "removed", NOW
     await db.commit()
     content = await monitor.alert_content(db, event)
     assert "Test Bank" in content.body and "Market Foods" in content.title
@@ -139,6 +140,7 @@ async def test_timestamps_receipts_redaction_and_disconnection(db):
     assert "private" not in data.model_dump_json()
     assert connection.status == "disconnected" and not connection.auto_refresh
     assert connection.last_evidence_at == report.ingested_at and connection.next_refresh_at is None
+    assert connection.latest_report_status is None
     intake.archived_at = NOW
     await db.commit()
     assert await monitor.alert_content(db, event) is None

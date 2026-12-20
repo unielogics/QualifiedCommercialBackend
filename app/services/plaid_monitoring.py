@@ -122,7 +122,10 @@ async def bulk_monitoring(
     return result
 
 
-async def bank_groups(db: AsyncSession, application_ids: set[UUID], dealer_ids: set[UUID], environment: str):
+async def bank_groups(
+    db: AsyncSession, application_ids: set[UUID], dealer_ids: set[UUID], environment: str,
+    *, include_retained: bool = False,
+):
     """Share the same consent, current evidence and environment scope with the admin monitor."""
     for kind, ids in (("application", application_ids), ("dealer", dealer_ids)):
         if not ids:
@@ -168,11 +171,16 @@ async def bank_groups(db: AsyncSession, application_ids: set[UUID], dealer_ids: 
             continue
         report = PlaidAssetReport
         reports = defaultdict(list)
+        archived = report.document_id.is_not(None) | report.bucket_file_id.is_not(None)
+        visible = report.removed_at.is_(None)
+        if include_retained:
+            # A provider disconnect can leave an ingested PDF in the local archive.
+            visible |= archived & report.ingested_at.is_not(None) & report.error.is_(None)
         for row in (await db.execute(
             select(report_owner.label("owner_id"), report.source_item_ids, report.status,
                    report.created_at, report.updated_at, report.ingested_at, report.error.is_not(None).label("has_error"),
-                   (report.document_id.is_not(None) | report.bucket_file_id.is_not(None)).label("archived"))
-            .where(report_owner.in_(items.keys()), report.environment == environment, report.removed_at.is_(None))
+                   archived.label("archived"), report.removed_at)
+            .where(report_owner.in_(items.keys()), report.environment == environment, visible)
             .order_by(report.created_at.desc(), report.id.desc())
         )).all():
             reports[row.owner_id].append(row)
