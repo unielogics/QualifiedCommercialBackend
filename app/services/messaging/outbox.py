@@ -20,6 +20,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -32,6 +33,7 @@ from app.services.messaging.redact import mask_all
 
 log = logging.getLogger(__name__)
 PERMISSION_REQUEST_CONTEXT = "marketing_permission"
+CONNECTION_ALERT_CONTEXT = "plaid_connection_alert"
 
 
 @dataclass
@@ -479,8 +481,22 @@ async def mark_delivery(
     else:
         row.status = status
         row.failed_at = now
+        admin_alert = getattr(row, "context", "") == CONNECTION_ALERT_CONTEXT
         if detail:
-            row.detail = detail[:500]
+            row.detail = status if admin_alert else detail[:500]
+        if admin_alert and row.request_id:
+            # The worker binds the event UUID as its ledger request ID.
+            # Keep emailed_at as the time SES accepted this now-failed send.
+            from app.models.connection_event import ConnectionEvent
+
+            try:
+                event_id = UUID(row.request_id)
+            except ValueError:
+                event_id = None
+            receipt = await db.get(ConnectionEvent, event_id) if event_id else None
+            if receipt and receipt.email_state == "sent":
+                receipt.email_state = "failed"
+                receipt.email_error = status
         # Delivery feedback is a global safety signal, not merely a status
         # badge on one send. Future prospect drafts must be blocked.
         #
@@ -491,7 +507,7 @@ async def mark_delivery(
         outreach = row.prospect_id is not None or getattr(row, "context", "") in {
             "resource_nurture", "email_marketing", PERMISSION_REQUEST_CONTEXT,
         }
-        if outreach and row.to_email and _is_permanent(event, detail):
+        if (outreach or admin_alert) and row.to_email and _is_permanent(event, detail):
             from app.services.prospect_outreach import set_suppression
 
             await set_suppression(
@@ -503,7 +519,7 @@ async def mark_delivery(
                     "message_send_id": str(row.id),
                     "prospect_id": str(row.prospect_id) if row.prospect_id else None,
                     "provider_message_id": provider_message_id,
-                    "detail": detail,
+                    "detail": status if admin_alert else detail,
                 },
             )
     await db.flush()

@@ -6,9 +6,27 @@ from typing import Literal
 
 from sqlalchemy import and_, case, func, or_
 
+from app.enums import Role
 from app.models.notification import Notification
+from app.models.user import User
 
 NotificationGroup = Literal["sms", "email", "general"]
+CONNECTION_ALERT_TARGET = "plaid_connection"
+
+
+def recipient_scope(user: User):
+    """Keep old privileged alerts private after a change of role or status."""
+    own = Notification.recipient_user_id == user.id
+    clerk_id = getattr(user, "clerk_id", None)
+    if (
+        user.role == Role.SUPER_ADMIN
+        and getattr(user, "account_status", None) == "active"
+        and not getattr(user, "deleted_at", None)
+        and clerk_id and not clerk_id.startswith("pending:")
+    ):
+        return own
+    # Many older notifications have a NULL target_type.
+    return own & Notification.target_type.is_distinct_from(CONNECTION_ALERT_TARGET)
 
 
 def group_for(event_type: str, category: str, meta: dict | None) -> NotificationGroup:

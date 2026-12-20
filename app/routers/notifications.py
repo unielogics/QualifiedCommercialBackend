@@ -14,7 +14,7 @@ from app.deps import CurrentUser
 from app.models.notification import Notification
 from app.schemas.notification import NotificationListRead, NotificationRead
 from app.services.communication_events import publish_communication_event
-from app.services.notification_groups import NotificationGroup, group_expression
+from app.services.notification_groups import NotificationGroup, group_expression, recipient_scope
 from app.services.notification_navigation import notification_read
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
@@ -29,7 +29,7 @@ async def list_notifications(
     offset: int = Query(default=0, ge=0),
     group: NotificationGroup | None = Query(default=None),
 ) -> NotificationListRead:
-    base = select(Notification).where(Notification.recipient_user_id == user.id)
+    base = select(Notification).where(recipient_scope(user))
     if group:
         base = base.where(group_expression() == group)
     if status_filter == "unread":
@@ -39,7 +39,7 @@ async def list_notifications(
     ).scalars().all()
     unread_groups = (await db.execute(
             select(group_expression().label("notification_group"), func.count(Notification.id)).where(
-                Notification.recipient_user_id == user.id,
+                recipient_scope(user),
                 Notification.read_at.is_(None),
             ).group_by("notification_group")
         )).all()
@@ -60,7 +60,7 @@ async def mark_all_notifications_read(
     db: AsyncSession = Depends(get_db),
     group: NotificationGroup | None = Query(default=None),
 ) -> None:
-    statement = update(Notification).where(Notification.recipient_user_id == user.id, Notification.read_at.is_(None))
+    statement = update(Notification).where(recipient_scope(user), Notification.read_at.is_(None))
     if group:
         statement = statement.where(group_expression() == group)
     await db.execute(statement.values(read_at=datetime.now(UTC)))
@@ -74,8 +74,10 @@ async def mark_notification_read(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
 ) -> NotificationRead:
-    row = await db.get(Notification, notification_id)
-    if row is None or row.recipient_user_id != user.id:
+    row = (await db.execute(
+        select(Notification).where(Notification.id == notification_id, recipient_scope(user))
+    )).scalar_one_or_none()
+    if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Notification not found")
     if row.read_at is None:
         row.read_at = datetime.now(UTC)

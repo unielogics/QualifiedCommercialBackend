@@ -38,7 +38,7 @@ def _emit_provider_failure(operation: str, exc: BaseException) -> None:
     booking_metrics.emit(metric, provider="ses", operation=operation)
 
 
-def _ses_client(region_name: str):
+def _ses_client(region_name: str, *, single_attempt: bool = False):
     """Create a bounded SES client so a provider stall cannot pin an API worker."""
 
     import boto3
@@ -50,7 +50,7 @@ def _ses_client(region_name: str):
         config=Config(
             connect_timeout=5,
             read_timeout=10,
-            retries={"max_attempts": 2, "mode": "standard"},
+            retries={"max_attempts": 0 if single_attempt else 2, "mode": "standard"},
         ),
     )
 
@@ -84,6 +84,7 @@ def send_email(
     source_email: str | None = None,
     source_name: str | None = None,
     reply_to: str | None = None,
+    single_attempt: bool = False,
 ) -> SesSendResult:
     """Send one email via SES. Never raises — returns SesSendResult so
     the caller (the re-engagement engine) can record the outcome and
@@ -100,7 +101,8 @@ def send_email(
         return SesSendResult(False, None, f"bad recipient: {to_email!r}")
 
     try:
-        client = _ses_client(settings.ses_region or "us-east-1")
+        region = settings.ses_region or "us-east-1"
+        client = _ses_client(region, single_attempt=True) if single_attempt else _ses_client(region)
         body_text, body_html = with_social_footer(body_text, body_html)
         body: dict = {"Text": {"Data": body_text, "Charset": "UTF-8"}}
         if body_html:
@@ -120,11 +122,28 @@ def send_email(
             kwargs["ConfigurationSetName"] = cfg_set
         resp = client.send_email(**kwargs)
         msg_id = resp.get("MessageId")
-        log.info("ses_client: sent to=%s message_id=%s", to, msg_id)
+        if not single_attempt:
+            log.info("ses_client: sent to=%s message_id=%s", to, msg_id)
         return SesSendResult(True, msg_id, "sent")
     except Exception as exc:  # noqa: BLE001
-        log.warning("ses_client: send failed to=%s: %s", to, exc)
         _emit_provider_failure("send_email", exc)
+        if single_attempt:
+            # Durable workers decide when a retry is safe. Neither SDK retries
+            # nor free-form exception details should cross that boundary.
+            from botocore.exceptions import ClientError, NoCredentialsError, ParamValidationError
+
+            if isinstance(exc, (NoCredentialsError, ParamValidationError)):
+                return SesSendResult(False, None, "not_configured")
+            if isinstance(exc, ClientError):
+                status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+                code = exc.response.get("Error", {}).get("Code")
+                if (400 <= status < 500 and status != 408) or code in {
+                    "Throttling", "ThrottlingException", "TooManyRequestsException",
+                    "LimitExceededException", "MessageRejected",
+                }:
+                    return SesSendResult(False, None, "ses_rejected")
+            return SesSendResult(False, None, "delivery_unconfirmed")
+        log.warning("ses_client: send failed to=%s: %s", to, exc)
         return SesSendResult(False, None, f"send_failed: {exc}")
 
 

@@ -12,6 +12,7 @@ from app.models.servicing_contract import ServicingContract  # noqa: F401
 from app.models.loan_collection import LoanCollectionPolicy, LoanCollectionNotification, LoanLateFee  # noqa: F401
 from app.models.message_send import MessageSend  # noqa: F401
 from app.models.communication_dispatch import CommunicationDispatch  # noqa: F401
+from app.models.connection_event import ConnectionEvent  # noqa: F401
 from app.models.loan_economics import LoanFeePolicy, ServicingClientCredit  # noqa: F401
 from app.models.resource_assessment import ResourceAssessment  # noqa: F401
 from app.models.secure_ssn import SecureSsn, SecureSsnAccess  # noqa: F401
@@ -302,3 +303,4 @@ from app.models.middesk_sandbox import (  # noqa: F401
     MiddeskSandboxMonitor,
     MiddeskSandboxRun,
 )
+from app.services import connection_event_capture  # noqa: F401  (transactional Plaid outbox)
