@@ -260,6 +260,25 @@ async def test_statements_refresh_requests_only_the_recent_refresh_window(monkey
     )]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed,expected_days", [(33, 33), (1, 1), (800, 730), (-1, 30)])
+async def test_refresh_covers_delayed_extractions_without_exceeding_link_scope(
+    monkeypatch, elapsed, expected_days
+):
+    from datetime import date, timedelta
+    from unittest.mock import AsyncMock
+
+    post = AsyncMock()
+    monkeypatch.setattr(plaid_client, "_post", post)
+    today = date.today()
+    await plaid_client.statements_refresh("test", through=today - timedelta(days=elapsed))
+    post.assert_awaited_once_with("/statements/refresh", {
+        "access_token": "test",
+        "start_date": (today - timedelta(days=expected_days)).isoformat(),
+        "end_date": today.isoformat(),
+    })
+
+
 def test_production_environment_never_uses_the_sandbox_host():
     assert plaid_client.environment() == "production"
     assert plaid_client._base() == "https://production.plaid.com"

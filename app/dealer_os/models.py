@@ -1270,6 +1270,7 @@ class DealerPlaidItem(TimestampMixin, Base):
     plaid_products_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     statements_refresh_state: Mapped[str | None] = mapped_column(String(16))
     statements_refresh_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    statements_through: Mapped[date | None] = mapped_column(Date)
 
 
 class DealerGroup(TimestampMixin, Base):

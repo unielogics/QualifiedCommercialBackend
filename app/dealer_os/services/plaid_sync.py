@@ -185,7 +185,7 @@ async def sync_item(
 
     if scheduled and item.statements_refresh_state != "ready":
         try:
-            await plaid_client.statements_refresh(token)
+            await plaid_client.statements_refresh(token, through=item.statements_through)
         except plaid_client.PlaidUnavailable as exc:
             await _bookkeep(db, item_pk, error=str(exc), retry_days=1)
             return {

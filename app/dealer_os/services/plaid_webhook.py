@@ -241,6 +241,11 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
             item.statements_refresh_requested_at = None
             return "ignored: statements disabled"
         if str(payload.get("result") or "").upper() == "SUCCESS":
+            # Plaid's extraction covers the request date, not the day its
+            # callback arrived. A listing/download retry needs no new order.
+            requested = getattr(item, "statements_refresh_requested_at", None)
+            if requested and item.statements_refresh_state == "pending":
+                item.statements_through = requested.date()
             # Due immediately — the scheduler tick picks it up and does the
             # actual pull, so the webhook stays fast and this stays idempotent.
             item.next_refresh_at = _now()
