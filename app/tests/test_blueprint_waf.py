@@ -39,7 +39,7 @@ def harness(monkeypatch):
     monkeypatch.setattr(verification, "get_settings", lambda: settings)
     monkeypatch.setattr(plaid_client, "enabled", lambda: True)
     monkeypatch.setattr(plaid_client, "assets_enabled", lambda: True)
-    db = SimpleNamespace(execute=AsyncMock(side_effect=HTTPException(418, "Test database reached")))
+    db = SimpleNamespace(get=AsyncMock(return_value=None), execute=AsyncMock(side_effect=HTTPException(418, "Test database reached")))
     authorize = AsyncMock(side_effect=HTTPException(418, "Test room authorization reached"))
     monkeypatch.setattr(public_blueprints.service, "authorize", authorize)
     app = FastAPI()
@@ -97,7 +97,7 @@ def test_legacy_intake_remains_available_before_launch_but_cannot_start_after_la
     harness.settings.blueprint_mobile_enabled = False
     assert harness.client.post(API + "/start", json=start_body(), headers=PROXY_HEADER).status_code == 503
     harness.db.execute.assert_not_awaited()
-    assert harness.client.post(API + "/start", json=start_body(version=2)).status_code == 418
+    assert harness.client.post(API + "/start", json=start_body(version=2)).status_code == 409
 
 
 def test_missing_origin_secret_fails_closed(harness):
@@ -125,3 +125,18 @@ async def test_delivery_uses_destination_limit_independent_of_the_amplify_ip(mon
     with pytest.raises(HTTPException) as error:
         await verification.reserve_delivery(db, intake, "sms", at)
     assert error.value.status_code == 429
+
+
+@pytest.mark.parametrize("band", ["under_1", "1_to_2", "2_to_4", "5_plus"])
+def test_authenticated_new_starts_accept_all_educational_tenure_bands(harness, band):
+    body = start_body()
+    body["answers"]["business_age_band"] = band
+    assert harness.client.post(API + "/start", json=body, headers=PROXY_HEADER).status_code == 418
+
+
+@pytest.mark.parametrize("band", [None, [], {}, "not_supported"])
+def test_invalid_tenure_band_is_rejected_before_creation(harness, band):
+    body = start_body()
+    body["answers"]["business_age_band"] = band
+    assert harness.client.post(API + "/start", json=body, headers=PROXY_HEADER).status_code == 422
+    harness.db.execute.assert_not_awaited()

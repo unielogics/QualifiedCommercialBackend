@@ -4,11 +4,14 @@ from __future__ import annotations
 import calendar
 import hashlib
 import json
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from app.services.blueprint_bank_metrics import number
 
-FORECAST_VERSION = 1
+FORECAST_VERSION = 2
+BUSINESS_AGE_BANDS = {"under_1": (0.0, 1.0), "1_to_2": (1.0, 2.0),
+                      "2_to_4": (2.0, 5.0), "5_plus": (5.0, float("inf"))}
 LINES = ("revenue", "cost_of_goods_sold", "gross_profit", "operating_expenses", "ebitda",
          "interest", "depreciation", "amortization", "profit")
 DRIVERS = ("earlier_sales_growth_pct", "earlier_expense_growth_pct", "cost_ratio_pct",
@@ -73,7 +76,7 @@ def _projected_months(answers, tax, year):
         return []
     start_index = beginning.year * 12 + beginning.month - 1
     end_index = ending.year * 12 + ending.month - 1
-    if (end_index - start_index != 11 or beginning.day != 1
+    if (end_index - start_index != 11 or year not in {beginning.year, ending.year} or beginning.day != 1
             or ending.day != calendar.monthrange(ending.year, ending.month)[1]):
         return []
     return [_month(end_index + 1 + offset) for offset in range(12)]
@@ -97,13 +100,29 @@ def _filed(answers, tax):
             "profit": profit, "ebitda": ebitda}
 
 
+def _bank_sales(row):
+    if number(row.get("unclassified_deposits")):
+        return None
+    deposits = number(row.get("deposits"))
+    excluded = number(row.get("excluded_deposits"))
+    eligible = number(row.get("eligible_deposits"))
+    reconciled = _less(deposits, excluded)
+    if eligible is None:
+        return reconciled if reconciled is not None and reconciled >= 0 else None
+    if ((deposits is not None and eligible > deposits)
+            or (reconciled is not None and abs(eligible - reconciled) > 0.01)):
+        return None
+    return eligible
+
+
 def forecast_preview(answers, evidence=None, *, today=None):
     """Draft a reviewable forecast. Saved confirmation never survives a source/input change."""
-    today = today or date.today()
+    today = today or datetime.now(ZoneInfo("America/New_York")).date()
     evidence = evidence or {}
     tax = evidence.get("tax_evidence") or evidence.get("tax_review") or {}
     source = evidence.get("suggested_answers") or {}
-    if answers.get("tax_input_mode") == "later":
+    tax_mode = answers.get("tax_input_mode")
+    if tax_mode in {"manual", "later"} or (tax_mode == "upload" and tax.get("status") != "ready"):
         tax, source = {}, {}
     year = number(answers.get("tax_year", source.get("tax_year")))
     coverage = number(answers.get("period_months", source.get("period_months")))
@@ -116,15 +135,18 @@ def forecast_preview(answers, evidence=None, *, today=None):
     drivers = driver_values if isinstance(driver_values, dict) else {}
     filed_year = int(year) if year and year == int(year) and 1900 <= year <= today.year else None
     projected_months = _projected_months(answers, tax, filed_year) if filed_year is not None else []
-    forecast_year = projected_months[-1].year if projected_months else ((filed_year + 1) if filed_year is not None else today.year)
-    month_dates = projected_months or [_month(forecast_year * 12 + offset) for offset in range(12)]
-    period_keys = {month.strftime("%Y-%m") for month in month_dates}
-    scoped_bank = {month: item for month, item in bank.items() if month in period_keys}
+    current_month = today.replace(day=1)
+    period_current = bool(projected_months and projected_months[0] <= current_month <= projected_months[-1])
+    forecast_year = projected_months[-1].year if period_current else today.year
+    month_dates = projected_months if period_current else [_month(forecast_year * 12 + offset) for offset in range(12)]
+    closed_months = {month.strftime("%Y-%m") for month in month_dates if month < current_month}
+    scoped_bank = {month: item for month, item in bank.items() if month in closed_months}
+    bank_sales = {month: amount for month, row in scoped_bank.items() if (amount := _bank_sales(row)) is not None}
     base_sales = baseline["revenue"]
     base_cogs = baseline["cost_of_goods_sold"]
     base_expenses = baseline["operating_expenses"]
-    baseline_usable = (coverage == 12 and bool(projected_months) and projected_months[0] <= today
-                       and forecast_year >= today.year - 1 and tax.get("status") != "conflict")
+    baseline_usable = (coverage == 12 and period_current and tax.get("status") != "conflict"
+                       and (tax_mode != "upload" or tax.get("status") == "ready"))
     driver_assumptions = {
         "earlier_sales_growth_pct": _positive_percentage(drivers.get("earlier_sales_growth_pct", 0), signed=True),
         "earlier_expense_growth_pct": _positive_percentage(drivers.get("earlier_expense_growth_pct", 0), signed=True),
@@ -132,15 +154,8 @@ def forecast_preview(answers, evidence=None, *, today=None):
                                              round(100 * base_cogs / base_sales, 4) if base_sales and base_cogs is not None else None)),
     }
     driver_assumptions.update({key: number(drivers.get(key)) for key in DRIVERS if key not in driver_assumptions})
-    receipts = []
-    for row in scoped_bank.values():
-        amount = number(row.get("eligible_deposits"))
-        if amount is None and not number(row.get("unclassified_deposits")):
-            amount = _less(number(row.get("deposits")), number(row.get("excluded_deposits")))
-        if amount is not None and amount >= 0:
-            receipts.append(amount)
-    if len(receipts) >= 3 and driver_assumptions["remaining_monthly_sales"] is None:
-        driver_assumptions["remaining_monthly_sales"] = round(sum(receipts) / len(receipts), 2)
+    if len(bank_sales) >= 3 and driver_assumptions["remaining_monthly_sales"] is None:
+        driver_assumptions["remaining_monthly_sales"] = round(sum(bank_sales.values()) / len(bank_sales), 2)
     if any(value is not None for value in (base_sales, base_cogs, base_expenses)):
         for key in EXPENSES:
             if f"annual_{key}" not in drivers:
@@ -151,29 +166,22 @@ def forecast_preview(answers, evidence=None, *, today=None):
     if not baseline_usable:
         missing.append("filed_period")
     book_months = [month for month, values in actuals.items()
-                   if isinstance(values, dict) and month in period_keys and month < today.strftime("%Y-%m")
+                   if isinstance(values, dict) and month in closed_months
                    and all(number(values.get(key)) is not None for key in MONTH_FIELDS)]
-    if len(scoped_bank) < 3 and len(book_months) < 3:
+    if len(bank_sales) < 3 and len(book_months) < 3:
         missing.append("bank_history_or_books")
     basis_ready = not missing
     for month in month_dates:
         key = month.strftime("%Y-%m")
-        last_day = month.replace(day=calendar.monthrange(month.year, month.month)[1])
-        cutoff = last_day < today
+        cutoff = key in closed_months
         observed = actuals.get(key) if isinstance(actuals.get(key), dict) and cutoff else {}
         source_row = scoped_bank.get(key, {}) if cutoff else {}
         growth = driver_assumptions["earlier_sales_growth_pct"]
         cost_growth = driver_assumptions["earlier_expense_growth_pct"]
         month_sales = number(observed.get("revenue"))
         status = "books" if month_sales is not None else "missing"
-        if month_sales is None and source_row:
-            month_sales = number(source_row.get("eligible_deposits"))
-            if month_sales is None and not number(source_row.get("unclassified_deposits")):
-                month_sales = _less(number(source_row.get("deposits")), number(source_row.get("excluded_deposits")))
-            if month_sales is not None and month_sales >= 0:
-                status = "bank_proxy"
-            else:
-                month_sales = None
+        if month_sales is None and key in bank_sales:
+            month_sales, status = bank_sales[key], "bank_proxy"
         if month_sales is None and basis_ready:
             if cutoff and base_sales is not None and growth is not None:
                 month_sales, status = round(base_sales / 12 * (1 + growth / 100), 2), "earlier_estimate"
@@ -223,16 +231,16 @@ def forecast_preview(answers, evidence=None, *, today=None):
                                             round(base["cost_of_goods_sold"] + sales_delta * ratio / 100, 2),
                                             base["operating_expenses"], *(base[key] for key in EXPENSES))
     tax_sources = {key: value for key, value in (evidence.get("sources") or {}).items()
-                   if key in {"tax_year", "period_months", "annual_revenue", "cost_of_goods_sold", "tax_income", *EXPENSES}}
+                   if key in source and key in {"tax_year", "period_months", "annual_revenue", "cost_of_goods_sold", "tax_income", *EXPENSES}}
     proof = {"version": FORECAST_VERSION, "year": forecast_year, "filed_year": filed_year,
              "baseline": baseline, "tax_sources": tax_sources, "bank": scoped_bank,
              "period": [month_dates[0].strftime("%Y-%m"), month_dates[-1].strftime("%Y-%m")],
              "actuals": actuals, "monthly": months, "assumptions": driver_assumptions,
              "scenarios": scenarios, "missing": missing}
     fingerprint = hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    confirmed = bool(basis_ready and any(value is not None for value in base.values())
-                     and answers.get("forecast_confirmed_fingerprint") == fingerprint)
-    return {**proof, "fingerprint": fingerprint, "confirmed": confirmed, "ready_for_review": basis_ready,
+    ready_for_review = not missing
+    confirmed = ready_for_review and answers.get("forecast_confirmed_fingerprint") == fingerprint
+    return {**proof, "fingerprint": fingerprint, "confirmed": confirmed, "ready_for_review": ready_for_review,
             "bank_months": len(scoped_bank), "book_months": sum(row["source"] == "books" for row in months)}
 
 
@@ -248,7 +256,9 @@ def projected_answers(answers, forecast):
 def evaluate_business_age_band(rules, context, band):
     from app.services.program_rules import evaluate_rules
 
-    low, high = (2.0, 5.0) if band == "2_to_4" else (5.0, float("inf"))
+    if not isinstance(band, str) or band not in BUSINESS_AGE_BANDS:
+        return evaluate_rules(rules, context), False
+    low, high = BUSINESS_AGE_BANDS[band]
     boundaries = {low}
 
     def visit(node):

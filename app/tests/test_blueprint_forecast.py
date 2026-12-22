@@ -43,3 +43,50 @@ def test_insufficient_history_and_unknown_costs_hold_the_forecast():
     assert insufficient["scenarios"]["base"]["revenue"] is None
     assert "bank_history_or_books" in insufficient["missing"]
     assert not insufficient["ready_for_review"]
+
+
+def test_stale_filing_cannot_confirm_a_current_forecast_even_with_historical_bank_data():
+    data = sample()
+    data["tax_year"] = 2024
+    for month in data["bank_months"]:
+        month["month"] = month["month"].replace("2026-", "2025-")
+    today = date(2026, 12, 9)
+    draft = forecast_preview(data, today=today)
+    data["forecast_confirmed_fingerprint"] = draft["fingerprint"]
+    assert draft["period"] == ["2026-01", "2026-12"]
+    assert draft["filed_year"] == 2024
+    assert "filed_period" in draft["missing"]
+    assert projected_answers(data, forecast_preview(data, today=today)) is None
+
+
+def test_closes_only_complete_months_with_reconciled_receipts_and_reviewed_costs():
+    data = sample()
+    today = date(2026, 12, 9)
+    data["bank_months"].extend([
+        {"month": "2026-12", "complete_month": True, "eligible_deposits": 900_000},
+        {"month": "2027-01", "complete_month": True, "eligible_deposits": 900_000},
+    ])
+    draft = forecast_preview(data, today=today)
+    assert draft["bank_months"] == 3
+    assert draft["assumptions"]["remaining_monthly_sales"] == 75_000
+    assert draft["monthly"][-1]["source"] == "remaining_forecast"
+    data["bank_months"][0]["eligible_deposits"] = 95_000  # Does not reconcile to deposits less exclusions.
+    incomplete_bank = forecast_preview(data, today=today)
+    assert "bank_history_or_books" in incomplete_bank["missing"]
+    assert not incomplete_bank["ready_for_review"]
+
+    data["bank_months"][0].pop("eligible_deposits")
+    data["forecast_drivers"]["annual_interest"] = None
+    incomplete_costs = forecast_preview(data, today=today)
+    assert "expense_assumptions" in incomplete_costs["missing"]
+    data["forecast_confirmed_fingerprint"] = incomplete_costs["fingerprint"]
+    assert projected_answers(data, forecast_preview(data, today=today)) is None
+
+
+def test_next_fiscal_period_can_span_calendar_years_if_it_is_current():
+    data = sample()
+    evidence = {"tax_evidence": {"status": "ready", "period_start": "2025-07-01", "period_end": "2026-06-30"}}
+    draft = forecast_preview(data, evidence, today=date(2026, 12, 9))
+    assert draft["period"] == ["2026-07", "2027-06"]
+    assert draft["year"] == 2027
+    assert draft["ready_for_review"]

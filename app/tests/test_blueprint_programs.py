@@ -191,7 +191,7 @@ def test_pdf_branding_uses_verified_company_defaults_and_warns_when_phone_is_cle
     ("switch", "script", "secret", "redirect", "products", "expected"),
     [
         (False, "", "", "", ["assets"], ("warn", "fail", "fail")),
-        (True, "https://synthetic.us-east-1.sdk.awswaf.com/test/challenge.js", "", "https://example.com/funding-playbook", ["assets"], ("fail", "warn", "ok")),
+        (True, "https://synthetic.us-east-1.sdk.awswaf.com/test/challenge.js", "", "https://example.com/funding-playbook", ["assets"], ("fail", "fail", "ok")),
         (True, "https://synthetic.us-east-1.sdk.awswaf.com/test/challenge.js", "test-origin-secret-" + "x" * 32, "https://example.com/funding-playbook", ["statements"], ("fail", "ok", "ok")),
         (True, "https://synthetic.us-east-1.sdk.awswaf.com/test/challenge.js", "test-origin-secret-" + "x" * 32, "https://example.com/funding-playbook", ["assets"], ("ok", "ok", "ok")),
     ],
@@ -214,7 +214,7 @@ async def test_configuration_reports_mobile_launch_without_disclosing_provider_v
     db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)))
     result = await configuration_health(db)
     checks = {row["key"]: row["status"] for row in result["checks"]}
-    assert checks["banking"] == ("ok" if switch else "warn")
+    assert checks["banking"] == ("ok" if switch and "assets" in products else "fail" if switch else "warn")
     assert tuple(checks[key] for key in ("mobile_playbook", "mobile_bot_check", "mobile_plaid_redirect")) == expected
     for private_value in (script, secret, redirect):
         if private_value:

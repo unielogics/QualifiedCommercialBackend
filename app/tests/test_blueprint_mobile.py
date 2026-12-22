@@ -50,6 +50,19 @@ def test_mobile_requires_three_complete_plaid_months_and_never_takes_manual_bank
     assert "bank_months" not in assessable_answers(intake, answers, evidence)
 
 
+def test_mobile_tax_uses_the_uploaded_return_without_mixing_in_a_manual_draft():
+    intake = SimpleNamespace(intake_state={"experience_mode": "blueprint", "blueprint": {"mobile": True}})
+    answers = {"tax_input_mode": "upload", "tax_income": 85_000, "annual_revenue": 725_000, "operating_expenses": 400_000}
+    processing = {"processing": True, "suggested_answers": {"tax_year": 2025, "tax_income": 90_000}}
+    assert "tax_income" not in assessable_answers(intake, answers, processing)
+    ready = {**processing, "tax_evidence": {"status": "ready"}, "selected_source_file_id": "return"}
+    projected = assessable_answers(intake, answers, ready)
+    assert projected["tax_income"] == 90_000
+    assert "annual_revenue" not in projected
+    assert "operating_expenses" not in projected
+    assert assessable_answers(intake, {**answers, "tax_input_mode": "manual"}, ready)["tax_income"] == 85_000
+
+
 @pytest.mark.asyncio
 async def test_sms_code_consumed_once_and_new_number_requires_verification(monkeypatch):
     monkeypatch.setattr(verification, "_secret", lambda: b"fixture secret")

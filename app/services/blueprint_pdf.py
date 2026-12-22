@@ -16,6 +16,9 @@ INK = (0.12, 0.16, 0.20)
 MUTED = (0.39, 0.43, 0.46)
 LINE = (0.83, 0.86, 0.85)
 GOLD = (0.63, 0.52, 0.34)
+# Increment for any personalized PDF template, layout or copy release.
+PDF_TEMPLATE_VERSION = 2
+
 DEFAULT_BRANDING = {
     "company_name": "Qualified Commercial LLC",
     "address_line1": "275 Huyler St",
@@ -387,16 +390,19 @@ class Editorial:
         if note:
             self.paragraph(note, size=8, color=MUTED, gap=15)
 
-    def finish(self):
+    def finish(self, *, sample=False):
         total = len(self.doc)
         phone = str(self.brand.get("support_phone") or "")
         phone = "(862) 384-1951" if phone == "+18623841951" else phone
-        contact = " | ".join(filter(None, ["Text / WhatsApp: " + phone if phone else "", self.brand.get("support_email")]))
+        text_label = self.t("Text / WhatsApp", "SMS / WhatsApp")
+        contact = " | ".join(filter(None, [f"{text_label} {phone}" if phone else "", self.brand.get("support_email")]))
         address = ", ".join(filter(None, [self.brand.get("address_line1"), self.brand.get("address_line2")]))
+        edition = self.t("Fictional sample | Illustrative figures", "Ejemplo ficticio | Cifras ilustrativas") if sample else self.t(
+            "Private planning edition | Subject to lender review", "Edición privada de planificación | Sujeta a revisión")
         for index in range(total):
             self.page = self.doc[index]
             self.page.draw_line((44, 725), (568, 725), color=LINE, width=0.5)
-            self.draw(self.t("Private planning edition | Subject to lender review", "Edición privada de planificación | Sujeta a revisión"), 44, 731, 450, 6.6, color=MUTED)
+            self.draw(edition, 44, 731, 450, 6.6, color=MUTED)
             self.draw(f"{index + 1:02d} / {total:02d}", 527, 731, 41, 6.6, color=MUTED)
             self.draw(contact, 44, 740, 524, 6.6, color=MUTED)
             self.draw(str(self.brand["company_name"]) + " | " + address, 44, 750, 524, 6.1, color=MUTED)
@@ -680,12 +686,18 @@ def _pdf_accountant(b, report):
                     "El objetivo numérico sigue pendiente. Pida conciliar bancos, libros y declaración, confirmar deuda vigente e identificar mejoras operativas justificables para el próximo año sin declarar."))
     adjustment = report.get("cpa_what_if")
     if adjustment:
-        b.callout(t("Accountant-reviewed what-if", "Alternativa revisada por el contador"),
+        b.callout(t("Tax scenario reported by the owner", "Escenario fiscal comunicado por el titular"),
                   adjustment["reference"] + " · " + adjustment["explanation"] + " · " +
-                  t("Projected profit", "Ganancia proyectada") + " " + money(adjustment["projected_profit"]))
+                  t("Change in projected profit", "Cambio en la ganancia proyectada") + " " + money(adjustment["profit_change"]) + " · " +
+                  t("Scenario profit", "Ganancia del escenario") + " " + money(adjustment["projected_profit"]))
+        b.paragraph(t("Ask your accountant to verify the supporting documentation. This scenario is separate from the base forecast and lending calculations.",
+                      "Pida a su contador que verifique el respaldo. Este escenario va separado del pronóstico base y de los cálculos de financiamiento."), size=8, color=MUTED)
     if report.get("mobile"):
-        b.paragraph(t("Prepare a separate post-funding monthly cash plan. Include use of proceeds, expected operating benefit and all continuing payments.",
-                      "Prepare una proyección mensual de caja posterior al financiamiento. Incluya el uso de los fondos, el beneficio y los pagos que continúan."))
+        b.paragraph(t("Review lawful options for planned purchases and eligible tax elections with your accountant. Compare the effect on cash, projected profit and taxes separately. Keep actual costs in the books and retain the records supporting each option.",
+                      "Revise con su contador las opciones legales para compras previstas y elecciones fiscales aplicables. Compare por separado el efecto en caja, ganancia proyectada e impuestos. Conserve los costos reales en los libros y el respaldo de cada opción."), size=8.5, color=MUTED)
+        if not any((report.get("post_funding") or {}).values()):
+            b.paragraph(t("Prepare a separate post-funding monthly cash plan. Include use of proceeds, expected operating benefit and all continuing payments.",
+                          "Prepare una proyección mensual de caja posterior al financiamiento. Incluya el uso de los fondos, el beneficio y los pagos que continúan."))
     conflicts = worksheet.get("conflicts") or []
     if conflicts:
         b.label(t("RESOLVE SOURCE DIFFERENCES FIRST", "RESUELVA PRIMERO LAS DIFERENCIAS"))
@@ -694,13 +706,20 @@ def _pdf_accountant(b, report):
     prompts = worksheet.get("review_prompts") or []
     if not prompts:
         prompts = [{"title": t("Bring complete records", "Prepare documentos completos"), "detail": t("Review the actual return, bank reconciliation, debt schedule and next-year operating plan with your accountant.", "Revise la declaración real, conciliación bancaria, deuda y plan operativo futuro con su contador.")}]
-    for index, prompt in enumerate(prompts):
-        title, detail = str(prompt.get("title") or ""), str(prompt.get("detail") or "")
-        required = 24 + len(b.wrap(detail, 492, 8.5)) * 11.9
-        b.ensure(required)
-        b.draw(f"{index + 1:02d}", 44, b.y + 1, 25, 8, "bold", TEAL)
-        b.y += b.draw(title, 77, b.y, 491, 9.1, "bold", NAVY) + 4
-        b.y += b.draw(detail, 77, b.y, 491, 8.5) + 13
+    b.label(t("ACCOUNTANT REVIEW CHECKLIST", "LISTA DE REVISIÓN CONTABLE"))
+    width = 228
+    for index in range(0, len(prompts), 2):
+        cells = [(str(prompt.get("title") or ""), str(prompt.get("detail") or ""))
+                 for prompt in prompts[index:index + 2]]
+        height = max(len(b.wrap(title, width, 9.1, "bold")) * 9.1 * 1.4
+                     + len(b.wrap(detail, width, 8.5)) * 8.5 * 1.4 + 17 for title, detail in cells)
+        b.ensure(height)
+        for column, (title, detail) in enumerate(cells):
+            x = 44 + column * 268
+            b.draw(f"{index + column + 1:02d}", x, b.y + 1, 20, 8, "bold", TEAL)
+            title_height = b.draw(title, x + 23, b.y, width, 9.1, "bold", NAVY)
+            b.draw(detail, x + 23, b.y + title_height + 4, width, 8.5)
+        b.y += height
 
 
 def _pdf_actions(b, report):
@@ -784,9 +803,16 @@ def _pdf_forecast(b, report):
              f"{year} " + t("forecast", "pronóstico"), t("Change", "Cambio"), t("Basis / review", "Base / revisión")],
             rows, [141, 83, 87, 65, 148], row_min=26)
     if not reviewed:
+        reasons = {
+            "filed_period": t("Provide the filed business return and its full reporting period that precedes this forecast.", "Agregue la declaración del negocio y el período completo que precede a este pronóstico."),
+            "bank_history_or_books": t("Connect at least three closed months with reconciled receipts, or review three complete months of books. Six months of bank history are preferred.", "Conecte al menos tres meses cerrados con cobros conciliados, o revise tres meses completos de libros. Se prefieren seis meses bancarios."),
+            "revenue_assumptions": t("Confirm sales for the remaining months.", "Confirme las ventas de los meses restantes."),
+            "expense_assumptions": t("Reconcile costs and confirm expense assumptions, including zero amounts when supported.", "Concilie los costos y confirme los supuestos de gastos, incluidos los valores de cero respaldados."),
+        }
+        missing = [reasons[key] for key in forecast.get("missing", []) if key in reasons]
         b.callout(t("Forecast pending", "Pronóstico pendiente"),
-                  t("Review and confirm the period, source records and assumptions in your private playbook. The preparation steps below explain how to complete the forecast.",
-                    "Revise y confirme el período, los documentos y los supuestos en su plan privado. Los pasos explican cómo completar el pronóstico."))
+                  " ".join(missing) if missing else t("Review and confirm the source records and assumptions in your private playbook.",
+                                                       "Revise y confirme documentos y supuestos en su plan privado."))
         return
     months = forecast.get("monthly") or []
     b.new_page(t("How the forecast was built.", "Cómo se construyó el pronóstico."),
@@ -861,7 +887,7 @@ def _pdf_funding_gap(b, report):
     t = b.t
     now = (report.get("current") or {}).get("program_results") or []
     later = (report.get("prospective") or {}).get("program_results") or []
-    b.new_page(t("Work backward from the two-year goal.", "Parta de la meta a dos años."),
+    b.new_page(t("Connect your funding goal to cash flow.", "Conecte su meta de financiamiento con el flujo de caja."),
                t("FINANCING AND REPAYMENT", "FINANCIAMIENTO Y PAGO"),
                t("Each program uses its own published payment, sizing and evidence rules.",
                  "Cada programa usa sus propias reglas publicadas de pago, monto y respaldo."))
@@ -883,8 +909,11 @@ def _pdf_funding_gap(b, report):
         terms = result.get("goal_terms") or []
         label = t("Reviewed forecast", "Pronóstico revisado") if basis == "forecast" else t("Current figures", "Cifras actuales")
         name = result.get("program_name") or result["program_key"]
+        two_year = next((row for row in terms if row["months"] == 24), None)
+        has_gap = bool(two_year and _numeric(two_year.get("cash_gap")) and two_year["cash_gap"] > 0)
+        b.ensure(254 if has_gap else 122)
         b.label(name + " · " + label)
-        b.paragraph(f"Policy {result['criteria_version']} | Terms {result['terms_version']}", size=8, color=MUTED)
+        b.paragraph(f"{t('Policy', 'Política')} {result['criteria_version']} | {t('Terms', 'Condiciones')} {result['terms_version']}", size=8, color=MUTED)
         if not terms:
             limits = result.get("published_amount_limits") or {}
             minimum, maximum = limits.get("minimum"), limits.get("maximum")
@@ -897,8 +926,7 @@ def _pdf_funding_gap(b, report):
                 for reason in (result.get("missing_information") or result.get("screening_reasons") or [])[:3]:
                     b.paragraph(reason, size=8, color=MUTED, gap=5)
             continue
-        two_year = next((row for row in terms if row["months"] == 24), None)
-        if two_year and _numeric(two_year.get("cash_gap")) and two_year["cash_gap"] > 0:
+        if has_gap:
             b.bars(t("Two-year annual cash-flow gap", "Brecha anual de flujo a dos años"),
                    [(t("Cash available", "Flujo disponible"), two_year["cash_available"], TEAL),
                     (t("Cash required", "Flujo requerido"), two_year["annual_cash_required"], NAVY),
@@ -953,7 +981,7 @@ def render_blueprint_pdf(report: dict, contact: dict, locale: str, created_at: d
     if report.get("mobile"):
         _pdf_post_funding(b, report)
     _pdf_actions(b, report)
-    return b.finish()
+    return b.finish(sample=bool(report.get("sample")))
 
 
 def render_preparation_guide(locale="en", branding=None) -> bytes:
