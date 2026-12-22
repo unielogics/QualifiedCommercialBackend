@@ -373,13 +373,23 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
         )
         db.add(proof)
         mandate.proof_copy_message_send_id = proof.id
-        mandate.proof_copy_sent_at = datetime.now(UTC)
         await db.flush()
+        # A crash after the durable outbox commit must not strand a signed
+        # agreement. Recovery requires the exact signer and proof message.
+        proof.to_email = "different@example.com"
+        assert not await payments._mandate_proof_accepted(db, mandate)
+        assert mandate.proof_copy_sent_at is None
+        proof.to_email = mandate.payer_email
+        before = datetime.now(UTC)
+        assert await payments._mandate_proof_accepted(db, mandate)
+        observed = mandate.proof_copy_sent_at
+        assert before <= observed <= datetime.now(UTC)
         assert (
             await payments.activate_private_plan(
                 db, plan_id=plan.id, expected_record_version=plan.record_version, actor=actor
             )
         ).status == "active"
+        assert mandate.proof_copy_sent_at == observed
         assert (
             await payments._private_plan_runtime_blocker(
                 db, plan=plan, mandate=mandate, source=source

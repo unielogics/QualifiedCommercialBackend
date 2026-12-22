@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import inspect
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from botocore.exceptions import ClientError
@@ -11,11 +12,95 @@ from fastapi import HTTPException
 from sqlalchemy import CheckConstraint
 
 from app.models.bucket import BucketFile
+from app.models.message_send import MessageSend
 from app.models.payments import AchMandate, FeeObligationLine, PaymentDebitNotice
 from app.routers import agreements, public_payments
 from app.routers import payments as payment_routes
 from app.schemas.payments import PaymentDebitNoticeRead, PaymentSummary
 from app.services import ach_fee_workflow, payment_authorization
+from app.tests._sqlite_schema import sqlite_session, sqlite_template
+
+
+@pytest.fixture(scope="module")
+def mail_template(tmp_path_factory):
+    return sqlite_template(tmp_path_factory, "ach_proof_mail")
+
+
+@pytest.mark.asyncio
+async def test_recover_only_exact_signed_proof_resend(mail_template, tmp_path):
+    async with sqlite_session(mail_template, tmp_path) as db:
+        mandate = AchMandate(id=uuid4(), application_profile_id=uuid4(), payer_email="owner@example.com")
+        template = f"ach_mandate_proof_{mandate.id}"
+        proof = MessageSend(
+            id=uuid4(), profile_id=mandate.application_profile_id, channel="email",
+            context="ach_mandate_proof", template_key=template, to_email=mandate.payer_email,
+            status="delivered", delivered_at=datetime.now(UTC),
+        )
+        db.add(proof)
+        await db.flush()
+        mandate.proof_copy_message_send_id = proof.id
+        for field, invalid in (
+            ("profile_id", uuid4()), ("context", "ach_debit_notice"), ("channel", "sms"),
+            ("direction", "inbound"), ("template_key", template + "_invalid"),
+            ("to_email", "someone-else@example.com"),
+        ):
+            original = getattr(proof, field)
+            setattr(proof, field, invalid)
+            assert await ach_fee_workflow.sync_mandate_proof_delivery(db, mandate) is None
+            assert mandate.proof_copy_sent_at is None
+            setattr(proof, field, original)
+        mandate.proof_copy_message_send_id = None
+        proof.template_key = template + "_r_12ab45"
+        await db.flush()
+        assert await ach_fee_workflow.sync_mandate_proof_delivery(db, mandate) is proof
+        assert mandate.proof_copy_sent_at == proof.delivered_at
+        assert mandate.proof_copy_message_send_id == proof.id
+
+
+@pytest.mark.asyncio
+async def test_notice_recovery_never_backdates_provider_acceptance(mail_template, tmp_path, monkeypatch):
+    async with sqlite_session(mail_template, tmp_path) as db:
+        now = datetime(2026, 10, 5, 14, tzinfo=UTC)
+        monkeypatch.setattr(ach_fee_workflow, "_now", lambda: now)
+        notice = PaymentDebitNotice(
+            id=uuid4(), application_profile_id=uuid4(), recipient_email="owner@example.com",
+            status="queued", notice_business_days=2,
+        )
+        message = MessageSend(
+            id=uuid4(), profile_id=notice.application_profile_id, channel="email",
+            context="ach_debit_notice", template_key=f"ach_debit_notice_{notice.id}",
+            to_email=notice.recipient_email, status="uncertain", created_at=now - timedelta(days=10),
+        )
+        db.add(message)
+        await db.flush()
+        notice.message_send_id = message.id
+        await ach_fee_workflow.sync_notice_delivery(db, notice)
+        assert notice.provider_accepted_at is None
+        message.status = "sent"
+        message.to_email = "different@example.com"
+        assert await ach_fee_workflow.sync_notice_delivery(db, notice) is None
+        assert notice.provider_accepted_at is None
+        message.to_email = notice.recipient_email
+        assert await ach_fee_workflow.sync_notice_delivery(db, notice) is message
+        assert notice.status == "sent" and notice.sent_at == notice.provider_accepted_at == now
+        deadline = ach_fee_workflow.add_business_days(now, 2)
+        assert ach_fee_workflow.notice_release_blockers(notice, message, at=deadline - timedelta(seconds=1))
+        assert not ach_fee_workflow.notice_release_blockers(notice, message, at=deadline)
+        now += timedelta(hours=1)
+        await ach_fee_workflow.sync_notice_delivery(db, notice)
+        assert notice.provider_accepted_at == now - timedelta(hours=1)
+        message.status = "bounced"
+        retry = MessageSend(
+            id=uuid4(), profile_id=notice.application_profile_id, channel="email",
+            context="ach_debit_notice", template_key=f"ach_debit_notice_{notice.id}_r_12abcde",
+            to_email=notice.recipient_email, status="delivered", delivered_at=now,
+        )
+        db.add(retry)
+        await db.flush()
+        assert await ach_fee_workflow.sync_notice_delivery(db, notice) is retry
+        assert notice.message_send_id == retry.id
+        assert notice.sent_at == notice.provider_accepted_at == retry.delivered_at
+        assert ach_fee_workflow.notice_release_blockers(notice, retry, at=deadline)
 
 
 def _checks(table) -> dict[str, str]:

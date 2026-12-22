@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import PurePosixPath
 from typing import Any
@@ -1237,23 +1238,50 @@ async def current_debit_notice(
     ).scalar_one_or_none()
 
 
-async def _successful_debit_notice_message(
-    db: AsyncSession, notice: PaymentDebitNotice
-) -> MessageSend | None:
-    """Return canonical evidence that this exact notice reached provider handoff."""
-
-    return (
-        await db.execute(
-            select(MessageSend)
-            .where(
-                MessageSend.context == "ach_debit_notice",
-                MessageSend.template_key.like(f"ach_debit_notice_{notice.id}%"),
-                MessageSend.status.in_(("sent", "delivered")),
-            )
-            .order_by(MessageSend.created_at.asc())
-            .limit(1)
+def _matches_ach_mail(
+    message: MessageSend, document: AchMandate | PaymentDebitNotice
+) -> bool:
+    """Require the exact initial send or an audited resend to this signer."""
+    if isinstance(document, PaymentDebitNotice):
+        context, recipient, suffix_size = "ach_debit_notice", document.recipient_email, 7
+    else:
+        context, recipient, suffix_size = "ach_mandate_proof", document.payer_email, 6
+    return bool(
+        document.id and document.application_profile_id and (recipient or "").strip()
+        and message.channel == "email" and message.direction == "outbound"
+        and message.context == context
+        and message.profile_id == document.application_profile_id
+        and (message.to_email or "").strip().casefold() == recipient.strip().casefold()
+        and re.fullmatch(
+            rf"{context}_{document.id}(?:_r_[0-9a-f]{{{suffix_size}}})?",
+            message.template_key or "",
         )
-    ).scalar_one_or_none()
+    )
+
+
+async def _successful_ach_mail(
+    db: AsyncSession, document: AchMandate | PaymentDebitNotice
+) -> MessageSend | None:
+    context = "ach_debit_notice" if isinstance(document, PaymentDebitNotice) else "ach_mandate_proof"
+    rows = await db.scalars(
+        select(MessageSend)
+        .where(
+            MessageSend.profile_id == document.application_profile_id,
+            MessageSend.context == context,
+            MessageSend.template_key.startswith(f"{context}_{document.id}", autoescape=True),
+            MessageSend.status.in_(("sent", "delivered")),
+        )
+        .order_by(MessageSend.created_at.asc())
+    )
+    return next((row for row in rows if _matches_ach_mail(row, document)), None)
+
+
+def _observed_acceptance(message: MessageSend) -> datetime:
+    # The outbox has no sent_at. Creation can predate handoff by days. Only
+    # confirmed delivery or observing the successful row can start the clock.
+    if message.status == "delivered" and message.delivered_at:
+        return _utc(message.delivered_at)
+    return _now()
 
 
 async def sync_notice_delivery(
@@ -1266,19 +1294,31 @@ async def sync_notice_delivery(
         if notice.message_send_id
         else None
     )
+    if message is not None and not _matches_ach_mail(message, notice):
+        message = None
     if message is None or message.status not in {"sent", "delivered"}:
-        successful = await _successful_debit_notice_message(db, notice)
+        successful = await _successful_ach_mail(db, notice)
         if successful is not None:
             message = successful
-            notice.message_send_id = successful.id
     if message is None:
         return None
+    changed = notice.message_send_id != message.id
+    notice.message_send_id = message.id
+    if message.status in {"sent", "delivered"}:
+        if changed or notice.provider_accepted_at is None:
+            # A different resend must never inherit an earlier attempt's wait.
+            notice.provider_accepted_at = _observed_acceptance(message)
+            notice.sent_at = notice.provider_accepted_at
+        elif notice.sent_at is None:
+            notice.sent_at = notice.provider_accepted_at
+        if notice.status in {"queued", "delivery_failed"}:
+            notice.status = "sent"
+            notice.last_error = None
     notice.delivery_status = message.status
-    notice.provider = message.provider or notice.provider
-    notice.provider_message_id = message.provider_message_id or notice.provider_message_id
-    notice.rfc_message_id = message.rfc_message_id or notice.rfc_message_id
-    if message.delivered_at:
-        notice.delivered_at = message.delivered_at
+    notice.provider = message.provider
+    notice.provider_message_id = message.provider_message_id
+    notice.rfc_message_id = message.rfc_message_id
+    notice.delivered_at = message.delivered_at
     if message.status in {"bounced", "complained"}:
         notice.bounced_at = message.failed_at or _now()
     elif message.status in {"failed", "blocked"}:
@@ -1611,23 +1651,6 @@ def _mandate_proof_draft(mandate: AchMandate, pdf: bytes) -> outbox.Draft:
     )
 
 
-async def _successful_mandate_proof_message(
-    db: AsyncSession, mandate: AchMandate
-) -> MessageSend | None:
-    return (
-        await db.execute(
-            select(MessageSend)
-            .where(
-                MessageSend.context == "ach_mandate_proof",
-                MessageSend.template_key.like(f"ach_mandate_proof_{mandate.id}%"),
-                MessageSend.status.in_(("sent", "delivered")),
-            )
-            .order_by(MessageSend.created_at.asc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-
-
 async def ensure_mandate_proof_queued(
     db: AsyncSession,
     *,
@@ -1649,7 +1672,7 @@ async def ensure_mandate_proof_queued(
         ),
     )
     if not pdf or not mandate.payer_email:
-        if await _successful_mandate_proof_message(db, mandate) is None:
+        if await _successful_ach_mail(db, mandate) is None:
             mandate.proof_copy_delivery_status = "failed"
             mandate.proof_copy_last_error = "Authorization proof PDF or payer email is unavailable"
         return None
@@ -1681,7 +1704,7 @@ async def ensure_mandate_proof_queued(
             intake_id=profile.intake_id,
         ),
     )
-    if row is not None and await _successful_mandate_proof_message(db, mandate) is None:
+    if row is not None and await _successful_ach_mail(db, mandate) is None:
         mandate.proof_copy_message_send_id = row.id
         mandate.proof_copy_delivery_status = row.status
         mandate.proof_copy_last_error = None
@@ -1716,9 +1739,11 @@ async def deliver_mandate_proof(
     row = recorded_row
     if row is None and mandate.proof_copy_message_send_id:
         row = await db.get(MessageSend, mandate.proof_copy_message_send_id)
-    if row is None or not pdf or not mandate.payer_email:
+    if row is None or not pdf or not _matches_ach_mail(row, mandate):
         return False
-    prior_success = await _successful_mandate_proof_message(db, mandate)
+    prior_success = await _successful_ach_mail(db, mandate)
+    if prior_success is not None:
+        await sync_mandate_proof_delivery(db, mandate)
     outcome = await outbox.deliver_email(
         db,
         _mandate_proof_draft(mandate, pdf),
@@ -1762,11 +1787,12 @@ async def sync_mandate_proof_delivery(
         if mandate.proof_copy_message_send_id
         else None
     )
+    if message is not None and not _matches_ach_mail(message, mandate):
+        message = None
     if message is None or message.status not in {"sent", "delivered"}:
-        successful = await _successful_mandate_proof_message(db, mandate)
+        successful = await _successful_ach_mail(db, mandate)
         if successful is not None:
             message = successful
-            mandate.proof_copy_message_send_id = successful.id
     if message is None:
         mandate.proof_copy_delivery_status = "unavailable"
         mandate.proof_copy_last_error = "Authorization proof delivery record is unavailable"
@@ -1778,6 +1804,9 @@ async def sync_mandate_proof_delivery(
             message.detail or "Authorization proof email was not delivered"
         )[:1000]
     elif message.status in {"sent", "delivered"}:
+        if mandate.proof_copy_message_send_id != message.id or mandate.proof_copy_sent_at is None:
+            mandate.proof_copy_sent_at = _observed_acceptance(message)
+        mandate.proof_copy_message_send_id = message.id
         mandate.proof_copy_last_error = None
     await db.flush()
     return message
@@ -1825,7 +1854,7 @@ async def ensure_debit_notice_queued(
         expected_sha256=notice_file.content_hash if notice_file else None,
     )
     if not pdf:
-        if await _successful_debit_notice_message(db, notice) is None:
+        if await _successful_ach_mail(db, notice) is None:
             notice.status = "delivery_failed"
             notice.delivery_status = "failed"
             notice.failed_at = _now()
@@ -1857,7 +1886,7 @@ async def ensure_debit_notice_queued(
     )
     if row is None:
         return None
-    prior_success = await _successful_debit_notice_message(db, notice)
+    prior_success = await _successful_ach_mail(db, notice)
     prior_evidence = dict(notice.delivery_evidence_snapshot or {})
     attempts = list(prior_evidence.get("attempts") or [])
     if notice.message_send_id:
@@ -1974,9 +2003,15 @@ async def deliver_debit_notice(
     row = recorded_row
     if row is None and notice.message_send_id:
         row = await db.get(MessageSend, notice.message_send_id)
-    if row is None or not pdf:
+    if (
+        row is None or not pdf or not _matches_ach_mail(row, notice)
+        or notice.mandate_id != mandate.id
+        or (mandate.payer_email or "").strip().casefold() != notice.recipient_email.strip().casefold()
+    ):
         return False
-    prior_success = await _successful_debit_notice_message(db, notice)
+    prior_success = await _successful_ach_mail(db, notice)
+    if prior_success is not None:
+        await sync_notice_delivery(db, notice)
     outcome = await outbox.deliver_email(
         db,
         _debit_notice_draft(notice=notice, mandate=mandate, pdf=pdf),
