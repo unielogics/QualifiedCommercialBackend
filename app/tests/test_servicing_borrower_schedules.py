@@ -61,7 +61,8 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
         db.add(source)
         await db.flush()
         monkeypatch.setattr(room, "_private_enabled", lambda: None)
-        monkeypatch.setattr(room, "_room", AsyncMock(return_value=(None, profile)))
+        link = NS(id=uuid4())
+        monkeypatch.setattr(room, "_room", AsyncMock(return_value=(link, profile)))
         monkeypatch.setattr(room, "_state", AsyncMock(return_value={"ok": True}))
         monkeypatch.setattr(
             room.pay,
@@ -86,6 +87,7 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
         })
         terms = ach_authorization.private_schedule_authorization_text(
             total_amount_cents=plan.total_amount_cents,
+            business_name=plan.schedule_snapshot["borrower_name"],
             account_mask=source.account_mask,
             account_subtype=source.account_subtype,
         )
@@ -114,6 +116,10 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
             "ok": True
         }
         mandate = (await db.scalars(select(AchMandate))).one()
+        assert mandate.signer_session_id == str(link.id)
+        assert source.holder_name == plan.schedule_snapshot["borrower_name"]
+        assert source.holder_name in terms
+        assert source.holder_name != mandate.payer_name
         assert mandate.ip_address == "203.0.113.9"
         assert "business checking (demand deposit) account ending 2468" in terms
         assert "Nacha Operating Rules" in terms
@@ -134,6 +140,11 @@ async def test_signed_filed_plan_keeps_exact_consent_and_never_initiates_a_debit
             certificate.call_args.kwargs["business_name"] == plan.schedule_snapshot["borrower_name"]
         )
         assert plan.status == "draft" and not (await db.scalars(select(PaymentTransfer))).all()
+        # The client can revoke even before staff activation.
+        await room.public_revoke_private_plan("test", plan.id, payload, request, db)
+        assert mandate.status == "revoked" and plan.status == "paused"
+        assert mandate.terminated_at == mandate.revoked_at
+        assert mandate.retention_until > mandate.terminated_at
 
 
 @pytest.mark.asyncio
@@ -177,10 +188,11 @@ async def test_current_schedule_selection_respects_loan_version_and_business():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("posted_digest", [None, "0" * 64])
-async def test_filed_agreement_requires_the_displayed_schedule_digest(monkeypatch, posted_digest):
+@pytest.mark.parametrize("filed", [True, False])
+async def test_agreement_requires_the_displayed_schedule_digest(monkeypatch, posted_digest, filed):
     profile, plan = (
         NS(id=uuid4()),
-        NS(id=uuid4(), filed_contract_id=uuid4(), schedule_sha256="a" * 64),
+        NS(id=uuid4(), filed_contract_id=uuid4() if filed else None, schedule_sha256="a" * 64),
     )
     monkeypatch.setattr(room, "_private_enabled", lambda: None)
     monkeypatch.setattr(room, "_room", AsyncMock(return_value=(None, profile)))

@@ -689,9 +689,13 @@ async def resend_ach_mandate_proof(
 ) -> PaymentSummary:
     pay.require_manager(user)
     mandate = await db.get(AchMandate, mandate_id)
-    if mandate is None or mandate.fee_obligation_id is None:
+    if mandate is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "ACH authorization not found")
     profile = await profiles.load_profile(db, mandate.application_profile_id, user)
+    if mandate.private_plan_id:
+        _, _, email = await pay._profile_identity(db, profile)
+        if not email or profiles.normalized_email(email) != profiles.normalized_email(mandate.payer_email):
+            raise HTTPException(409, "Review the original signer address before sending the schedule proof.")
     proof_message = await ach_fee_workflow.ensure_mandate_proof_queued(
         db,
         mandate=mandate,
@@ -850,6 +854,8 @@ async def retry_payment_transfer(
     if not transfer:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Transfer not found")
     profile = await profiles.load_profile(db, transfer.application_profile_id, user)
+    if transfer.installment_id:
+        _write_gate(private=True, provider=True)
     key = idempotency_header or payload.idempotency_key
     if not key:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Idempotency-Key header is required")
@@ -875,6 +881,8 @@ async def resume_payment_transfer(
     if not transfer:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Transfer not found")
     profile = await profiles.load_profile(db, transfer.application_profile_id, user)
+    if transfer.installment_id:
+        _write_gate(private=True, provider=True)
     await pay.resume_action_required_transfer(
         db,
         transfer_id=transfer.id,

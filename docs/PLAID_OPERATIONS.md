@@ -1,7 +1,7 @@
 # Plaid operations
 
-Production Plaid accepted a Statements Link token on December 9, 2026.
-Assets is already in production. Transfers require separate approval.
+Plaid Assets and Statements have separate evidence paths. Transfers require
+separate approval, credentials, client authorization and payment controls.
 
 ## Evidence configuration
 
@@ -23,13 +23,34 @@ authorizes Statements through Link update mode. After import, download the bank'
 original PDF in the funding file's evidence workspace. Plaid Statements charges
 depend on the requested date range when an Item is created or refreshed.
 
+## Audit activity schedules
+
+In Audit, open a business, then Documents and the connected bank. A Super
+Admin can save a frequency for each connection. Accounts returned together
+by one Plaid Item share that schedule. The default is monthly. Faster choices
+are daily, every three or five days, weekly and every two weeks. The client
+must opt in to the additional monitoring disclosure in Documents first.
+The client's existing PDF permissions remain independent. Saving a frequency
+does not resume a paused connection. Check for available accounts, a request
+to select an eligible bank account, or a missing grant if a check is blocked.
+
+The scheduler scans due Audit connections every 15 minutes. Each paid Assets
+request can include up to 210 days of activity. Review Plaid pricing before
+selecting short intervals. A successful check can return fewer months, or
+require account selection. Confirm saved evidence and the next check separately.
+Bank-issued statement PDFs refresh about every 30 days at supporting banks.
+The next request includes any days since the previous successful extraction
+within the two-year lookback. An Asset Report PDF is a separate Plaid summary.
+In the readiness report, an unknown bank PDF environment means the old archive
+lacks a connection reference. It cannot establish production PDF retrieval.
+
 ## Report and connection lifecycle
 
 Alembic `0238_plaid_lifecycle_safety` queues existing ingested reports for cleanup.
 New ingestion queues cleanup in the same transaction that saves the PDF reference
 and normalized evidence. Every five minutes the cleanup job confirms the archived
 PDF can be read before calling `/asset_report/remove`. The ingested status and
-30-day freshness are preserved. PDF endpoints serve the retained archive, so
+evidence date are preserved. PDF endpoints serve the retained archive, so
 remote deletion does not break downloads or trigger another billed report.
 
 Manual report removal and permission revocation invalidate the local report and
@@ -49,6 +70,12 @@ while new payment dispatch is disabled. Failed removal preserves the token for
 retry. Environment-unknown legacy payment sources require reconnection.
 
 ## Transfer activation
+
+Verify the specific use case with Plaid. Approval for earned consulting or
+success fees does not establish approval for loan repayments. Review the
+one-time form and the entire fixed installment schedule separately. Confirm
+the authorization class matches business accounts on both sides (CCD).
+Obtain a review of any changes to the proof and schedule before activation.
 
 Complete Plaid's Transfer application and production implementation tasks, confirm
 the approved use case, funding account, ledger/reserve requirements and limits,
@@ -100,6 +127,7 @@ and money movement still require the controlled user validation above.
 Primary references:
 
 - https://plaid.com/docs/api/products/assets/
+- https://plaid.com/docs/statements/
 - https://plaid.com/docs/api/products/transfer/initiating-transfers/
 - https://plaid.com/docs/transfer/application/
 - https://plaid.com/docs/transfer/signal-rules/

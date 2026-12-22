@@ -18,7 +18,7 @@ from app.models.payments import (
 from app.routers import payments as payment_routes
 from app.routers import public_payments
 from app.schemas.payments import FeeAllocationPatch, PlanVersionAction, PrivatePlanCreate
-from app.services import payment_processing
+from app.services import ach_fee_workflow, payment_processing, payments
 from app.services.payments import (
     PLAID_LINK_REPAIR_CODES,
     PRIVATE_FUNDER_TYPES,
@@ -680,6 +680,99 @@ async def test_payment_kill_switch_prevents_claim_and_provider_handoff(monkeypat
     provider_context.assert_not_awaited()
     create_authorization.assert_not_awaited()
     create_transfer.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recheck_after_risk_review_prevents_create_when_consent_changes(monkeypatch):
+    context = payment_processing._ProviderContext(
+        transfer_id=uuid4(), amount_cents=12500, ach_class="ccd",
+        idempotency_key="test", attempt_no=1, account_id="test-account",
+        access_token="synthetic", legal_name="Example LLC", email="test@example.com",
+        ip_address=None, user_agent=None, authorization_id=None,
+        fee_obligation_id=uuid4(), installment_id=None,
+    )
+    db = SimpleNamespace(commit=AsyncMock())
+    monkeypatch.setattr(payment_processing, "SessionLocal", lambda: _AsyncSessionContext(db))
+    monkeypatch.setattr(payment_processing, "get_settings", lambda: SimpleNamespace(
+        payments_enabled=True, private_funding_payments_enabled=False,
+    ))
+    provider = payment_processing.plaid_transfer
+    monkeypatch.setattr(ach_fee_workflow, "legal_approval_required", lambda: False)
+    monkeypatch.setattr(provider, "enabled", lambda: True)
+    monkeypatch.setattr(payments, "claim_due_transfers", AsyncMock(return_value=[context]))
+    monkeypatch.setattr(payment_processing, "_provider_context", AsyncMock(side_effect=[context, None]))
+    monkeypatch.setattr(payment_processing, "_record_authorization", AsyncMock())
+    monkeypatch.setattr(provider, "create_authorization", AsyncMock(
+        return_value={"id": "test-authorization", "decision": "approved"},
+    ))
+    failed = AsyncMock()
+    monkeypatch.setattr(payment_processing, "_submission_failed", failed)
+    create = AsyncMock()
+    monkeypatch.setattr(provider, "create_transfer", create)
+    assert await payment_processing.dispatch_payment_transfers() == 0
+    create.assert_not_awaited()
+    assert failed.await_args.kwargs["code"] == "payment_authorization_changed"
+
+
+async def test_fee_release_requires_signed_window_notice_and_matching_recipient(monkeypatch):
+    at = datetime(2030, 4, 10, 16, tzinfo=UTC)
+    scheduled, start, end, cutoff = ach_fee_workflow.debit_window(at.date())
+    profile_id = uuid4()
+    obligation = SimpleNamespace(
+        id=uuid4(), application_profile_id=profile_id, client_ach_cents=12345,
+        consulting_fee_cents=0, agreement_document_id=uuid4(), agreement_sha256="a" * 64,
+    )
+    mandate = SimpleNamespace(
+        id=uuid4(), application_profile_id=profile_id, status="active", revoked_at=None,
+        authorization_type="one_time_business_ccd", authorized_amount_cents=12345, expires_at=None,
+        agreement_document_id=obligation.agreement_document_id, agreement_sha256=obligation.agreement_sha256,
+        obligation_sha256="b" * 64, authorization_text_sha256="c" * 64, funding_source_id=uuid4(),
+        payer_email="signer@example.com", notice_business_days=2, scheduled_debit_at=scheduled,
+        debit_window_start_at=start, debit_window_end_at=end, revocation_cutoff_at=cutoff,
+    )
+    source = SimpleNamespace(status="verified", revoked_at=None, owner_type="business", ach_class="CCD")
+    notice = SimpleNamespace(
+        id=uuid4(), transfer_id=None, mandate_id=mandate.id, amount_cents=12345,
+        notice_business_days=2, scheduled_debit_at=scheduled, debit_window_start_at=start,
+        debit_window_end_at=end, revocation_cutoff_at=cutoff, authorization_text_sha256="c" * 64,
+        provider_accepted_at=at-timedelta(days=7), notice_bucket_file_id=uuid4(), delivery_status="sent",
+    )
+    message = SimpleNamespace(
+        context="ach_debit_notice", template_key=f"ach_debit_notice_{notice.id}",
+        profile_id=profile_id, to_email=mandate.payer_email, status="sent",
+    )
+    db = SimpleNamespace(get=AsyncMock(return_value=source))
+    monkeypatch.setattr(payments, "_fee_agreement_is_current", AsyncMock(return_value=True))
+    monkeypatch.setattr(payments, "fee_obligation_snapshot_blockers", AsyncMock(return_value=[]))
+    monkeypatch.setattr(payments, "_current_confirmation", AsyncMock(return_value=object()))
+    monkeypatch.setattr(payments, "fee_obligation_sha256", AsyncMock(return_value="b" * 64))
+    monkeypatch.setattr(payments, "_business_account_attested", lambda _: True)
+    monkeypatch.setattr(payments, "_mandate_matches_source", lambda *_: True)
+    monkeypatch.setattr(payments, "_mandate_proof_accepted", AsyncMock(return_value=True))
+    monkeypatch.setattr(ach_fee_workflow, "_now", lambda: at)
+    monkeypatch.setattr(ach_fee_workflow, "current_debit_notice", AsyncMock(return_value=notice))
+    monkeypatch.setattr(ach_fee_workflow, "sync_notice_delivery", AsyncMock(return_value=message))
+
+    async def ready(transfer_id=None):
+        db.execute = AsyncMock(side_effect=[
+            SimpleNamespace(scalar_one_or_none=lambda: mandate),
+            SimpleNamespace(scalar_one_or_none=lambda: None),
+        ])
+        result, _, _ = await payments.fee_release_readiness(db, obligation, ignore_transfer_id=transfer_id)
+        return result.ready_for_release
+
+    assert await ready()
+    notice.transfer_id = uuid4()
+    assert await ready(notice.transfer_id)
+    assert not await ready(uuid4())
+    notice.debit_window_end_at = end + timedelta(days=1)
+    assert not await ready(notice.transfer_id)
+    notice.debit_window_end_at = end
+    message.to_email = "another@example.com"
+    assert not await ready(notice.transfer_id)
+    message.to_email = mandate.payer_email
+    notice.provider_accepted_at = at - timedelta(hours=12)
+    assert not await ready(notice.transfer_id)
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,7 @@ from app.models.payments import AchMandate, PaymentDebitNotice, PaymentFundingSo
 
 AUTHORIZATION_TEXT_VERSION = "ach-fee-2026-10-05-v1"
 ONE_TIME_CCD_AUTHORIZATION_TEXT_VERSION = "ach-one-time-ccd-2026-12-10-v2"
-PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION = "ach-private-schedule-2026-12-10-v2"
+PRIVATE_SCHEDULE_AUTHORIZATION_TEXT_VERSION = "ach-private-schedule-2026-12-22-v3"
 
 _NACHA_TERMS = "The business agrees to be bound by the applicable provisions of the Nacha Operating Rules for these ACH transactions."
 _SUPPORT_EMAIL = "support@qualifiedcommercial.com"
@@ -121,6 +121,7 @@ def private_schedule_authorization_text(
     total_amount_cents: int,
     account_mask: str | None = None,
     account_subtype: str | None = None,
+    business_name: str | None = None,
 ) -> str:
     amount = f"${total_amount_cents / 100:,.2f}"
     account_type = account_type_label(account_subtype)
@@ -128,8 +129,9 @@ def private_schedule_authorization_text(
     mask = _masked_account(account_mask)
     if mask:
         debit_account += f" ending {mask}"
+    business = f"the payer business ({business_name})" if business_name else "the payer business"
     return (
-        "I certify that I am authorized to act for the payer business and that the connected "
+        f"I certify that I am authorized to act for {business} and that the connected "
         "account is its business bank account. I authorize Qualified Commercial LLC to originate "
         "the fixed business-to-business "
         f"CCD debits listed in this schedule, totaling no more than {amount}, from the connected "

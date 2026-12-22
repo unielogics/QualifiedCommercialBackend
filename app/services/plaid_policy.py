@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -193,7 +193,7 @@ def products_for_consent(version: str | None, scope: Iterable[object] | None) ->
     from app.dealer_os.services import bank_consent
 
     products = _clean_products(scope)
-    if version == bank_consent.BANK_DISCLOSURE_VERSION:
+    if version in {bank_consent.BANK_DISCLOSURE_VERSION, bank_consent.MONITORING_VERSION}:
         return products
     if version == "2026-08-24-assets-v1":
         return [product for product in products if product == "assets"]
@@ -202,6 +202,18 @@ def products_for_consent(version: str | None, scope: Iterable[object] | None) ->
 
 def item_products(item: PlaidItem) -> list[str]:
     return _clean_products(getattr(item, "plaid_products", None))
+
+
+def record_statement_listing(item: PlaidItem) -> None:
+    # New Links have no refresh webhook yet. Anchor the first scheduled
+    # request to the connection date, even if the listing was delayed.
+    if not item.statements_through and not item.statements_refresh_requested_at and item.created_at:
+        linked = item.created_at.date()
+        today = datetime.now(UTC).date()
+        if today - timedelta(days=plaid_client.REFRESH_EVERY_DAYS) <= linked <= today:
+            item.statements_through = linked
+    item.statements_refresh_state = None
+    item.statements_refresh_requested_at = None
 
 
 def unavailable_products(item: PlaidItem) -> list[str]:

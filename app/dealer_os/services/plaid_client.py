@@ -358,17 +358,21 @@ async def statements_list(access_token: str) -> dict[str, Any]:
     return {"institution_name": data.get("institution_name"), "statements": deduped}
 
 
-async def statements_refresh(access_token: str) -> None:
+async def statements_refresh(access_token: str, *, through: date | None = None) -> None:
     """Ask Plaid to refresh available bank-produced statement PDFs.
 
-    Downloads begin only after STATEMENTS_REFRESH_COMPLETE arrives.
+    Resume from the last successful extraction, including its posting day.
+    A delayed webhook or a failed request must not skip intervening statements.
+    Legacy Items without a checkpoint keep their normal 30-day request.
     """
     today = date.today()
+    start = through if through and through <= today else today - timedelta(days=REFRESH_EVERY_DAYS)
+    start = max(start, today - timedelta(days=STATEMENT_LOOKBACK_DAYS))
     await _post(
         "/statements/refresh",
         {
             "access_token": access_token,
-            "start_date": (today - timedelta(days=REFRESH_EVERY_DAYS)).isoformat(),
+            "start_date": start.isoformat(),
             "end_date": today.isoformat(),
         },
     )

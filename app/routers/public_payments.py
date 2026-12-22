@@ -150,6 +150,20 @@ def _filed_agreement(plan):
     }
 
 
+def _schedule_business(plan, business_name: str | None) -> str | None:
+    return plan.schedule_snapshot.get("borrower_name") if plan.filed_contract_id else business_name
+
+
+def _bind_ccd_holder(source: PaymentFundingSource, business_name: str | None) -> None:
+    """Freeze the business identified in the signed account attestation, never the officer."""
+    holder = (business_name or "").strip()
+    if not holder or len(holder) > 180:
+        raise HTTPException(409, "Confirm the business account holder with QC before signing.")
+    if source.holder_name and source.holder_name != holder:
+        raise HTTPException(409, "The business account holder changed. Review the bank connection with QC.")
+    source.holder_name = holder
+
+
 async def _room(db: AsyncSession, token: str, passcode: str, request: Request):
     link, profile = await _public_application_room(
         db, token, passcode, request, allow_dealer=True
@@ -323,6 +337,7 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
     if plan:
         plan_authorization_text = ach_authorization.private_schedule_authorization_text(
             total_amount_cents=plan.total_amount_cents,
+            business_name=_schedule_business(plan, business_name),
             account_mask=funding_source.account_mask if funding_source else None,
             account_subtype=funding_source.account_subtype if funding_source else None,
         )
@@ -612,19 +627,21 @@ async def _state(db: AsyncSession, profile, private_plan_id: UUID | None = None)
                 "funds_available_at": plan_transfer.funds_available_at,
                 "returned_at": plan_transfer.returned_at,
                 "repair_needed": bool(
-                    plan_transfer.status == "action_required"
+                    plan.status == "active"
+                    and plan_transfer.status == "action_required"
                     and plan_transfer.plaid_authorization_id
                     and (plan_transfer.provider_failure_code or "").upper()
                     in pay.PLAID_LINK_REPAIR_CODES
                 ),
-                "resume_eligible": pay._same_intent_resume_eligible(plan_transfer),
+                "resume_eligible": plan.status == "active" and pay._same_intent_resume_eligible(plan_transfer),
             } if plan_transfer else None),
             "installments": [{
                 "id": str(row.id), "sequence": row.sequence, "due_date": row.due_date,
                 "amount_cents": row.amount_cents, "status": row.status,
             } for row in installments],
             "can_revoke_future_authorization": bool(
-                plan.status == "active" and plan_mandate and plan_mandate.status == "active"
+                plan.status in {"draft", "authorized", "active", "paused"}
+                and plan_mandate and plan_mandate.status == "active"
             ),
         } if plan else None),
         "client_name": client_name,
@@ -677,6 +694,8 @@ async def public_payment_link_token(
         target_id=target_id,
     )
     if payload.purpose == "private_schedule":
+        if repair_transfer and plan.status != "active":
+            raise HTTPException(409, "This schedule is paused. Contact QC to review future payment dates.")
         if not repair_transfer and plan.status not in {"draft", "paused"}:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
@@ -1165,6 +1184,7 @@ async def public_payment_authorize(
             status.HTTP_409_CONFLICT,
             "This exact debit notice is already bound; refresh before authorizing",
         )
+    _bind_ccd_holder(source, business_name)
     mandate = await pay.create_ach_mandate(db, profile=profile, payload=AchMandateCreate(
         funding_source_id=source.id,
         fee_obligation_id=obligation.id,
@@ -1304,8 +1324,10 @@ async def public_private_plan_authorize(
         raise HTTPException(status.HTTP_409_CONFLICT, "The private schedule changed; refresh before authorizing")
     if payload.private_plan_id and payload.private_plan_id != plan.id:
         raise HTTPException(409, "Choose the payment schedule being authorized.")
-    if (getattr(plan, "filed_contract_id", None) or payload.schedule_sha256 is not None) and payload.schedule_sha256 != plan.schedule_sha256:
+    if not payload.schedule_sha256 or payload.schedule_sha256 != plan.schedule_sha256:
         raise HTTPException(409, "Review the current fixed installment schedule before signing.")
+    if len(" ".join(payload.typed_name.split())) < 2:
+        raise HTTPException(422, "Enter the authorized business-account signer's full legal name")
     if plan.status not in {"draft", "paused"}:
         raise HTTPException(status.HTTP_409_CONFLICT, "This private schedule can no longer be authorized")
     if not await pay._private_agreement_is_current(db, plan=plan):
@@ -1356,6 +1378,8 @@ async def public_private_plan_authorize(
         and active.funding_source_id == source.id
         and active.authorized_amount_cents == plan.total_amount_cents
         and active.obligation_sha256 == plan.schedule_sha256
+        and active.authorization_text_sha256 == payload.authorization_text_sha256
+        and active.authorization_type == "fixed_business_ccd"
         and active.typed_name.casefold() == payload.typed_name.strip().casefold()
         and pay._mandate_is_current(active)
         and pay._mandate_matches_source(active, source)
@@ -1376,8 +1400,10 @@ async def public_private_plan_authorize(
         return await _state(db, profile, plan.id)
     _require_new_mandate_account_details(source)
     business_name, client_name, client_email = await pay._profile_identity(db, profile)
+    business_name = _schedule_business(plan, business_name)
     authorization_text = ach_authorization.private_schedule_authorization_text(
         total_amount_cents=plan.total_amount_cents,
+        business_name=business_name,
         account_mask=source.account_mask,
         account_subtype=source.account_subtype,
     )
@@ -1390,6 +1416,7 @@ async def public_private_plan_authorize(
         if filed is None or filed.facility_id != plan.servicing_facility_id or filed.sha256 != plan.agreement_sha256:
             raise HTTPException(409, "The executed agreement changed. Review this schedule again.")
         agreement_file_id = filed.source_file_id
+    _bind_ccd_holder(source, business_name)
     mandate = await pay.create_ach_mandate(
         db,
         profile=profile,
@@ -1407,6 +1434,7 @@ async def public_private_plan_authorize(
             typed_name=payload.typed_name.strip(),
             payer_name=payload.typed_name.strip(),
             payer_email=client_email,
+            signer_session_id=str(_link.id),
         ),
         ip_address=request_context.client_ip(request),
         user_agent=(request.headers.get("user-agent") or "")[:512] or None,
@@ -1421,7 +1449,7 @@ async def public_private_plan_authorize(
         ach_authorization.render_private_schedule_certificate_pdf,
         mandate=mandate,
         funding_source=source,
-        business_name=plan.schedule_snapshot["borrower_name"] if plan.filed_contract_id else business_name,
+        business_name=business_name,
         client_name=client_name,
         client_email=client_email,
         creditor_name=plan.creditor_name,
@@ -1636,12 +1664,16 @@ async def public_revoke_private_plan(
     for mandate in mandates:
         mandate.status = "revoked"
         mandate.revoked_at = now
+        mandate.terminated_at = now
+        mandate.termination_reason = "Client revoked future scheduled payments"
+        await ach_fee_workflow.extend_mandate_retention(db, mandate, anchor=now)
     await pay.cancel_unclaimed_transfer_intents(
         db,
         mandate_ids=mandate_ids,
         reason="schedule_authorization_revoked",
     )
     plan.status = "paused"
+    plan.paused_at = now
     plan.record_version += 1
     await pay.log_event(
         db, profile_id=profile.id, actor_id=None, event_type="private_plan.authorization_revoked",

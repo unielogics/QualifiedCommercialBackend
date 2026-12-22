@@ -340,6 +340,22 @@ async def test_asset_report_ready_webhook_is_idempotent_after_ingestion():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["SUCCESS", "FAILURE"])
+async def test_statement_checkpoint_advances_only_for_successful_extraction(result):
+    from datetime import UTC, datetime, timedelta
+
+    requested = datetime.now(UTC) - timedelta(days=3)
+    prior = requested.date() - timedelta(days=30)
+    item = _item(statements_refresh_requested_at=requested, statements_refresh_state="pending",
+                 statements_through=prior)
+    await plaid_webhook.handle(_FakeDB(item), {
+        "webhook_type": "STATEMENTS", "webhook_code": "STATEMENTS_REFRESH_COMPLETE",
+        "item_id": "itm_1", "result": result,
+    })
+    assert item.statements_through == (requested.date() if result == "SUCCESS" else prior)
+
+
+@pytest.mark.asyncio
 async def test_a_successful_statements_refresh_queues_a_sync():
     item = _item(error="stale warning")
     out = await plaid_webhook.handle(

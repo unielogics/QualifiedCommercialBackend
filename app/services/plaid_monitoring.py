@@ -5,11 +5,11 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dealer_os.models import DealerBankConsent, DealerBusiness, DealerDocument, DealerPlaidItem
-from app.dealer_os.services import plaid_client
+from app.dealer_os.services import plaid_cadence, plaid_client
 from app.models.application_profile import (
     ApplicationBankConsent,
     ApplicationPlaidItem,
@@ -32,6 +32,15 @@ def _evidence_dates(item, supplied):
     return dates
 
 
+def _products(item) -> tuple[set[str], set[str], set[str]]:
+    policy = plaid_policy.from_owner(item)
+    authorized = set(plaid_policy.products_for_consent(item.disclosure_version, item.product_scope)
+                     if item.granted and not item.revoked_at else [])
+    wanted = set(policy.selected_products) - set(item.plaid_unavailable_products or [])
+    supported = set(item.plaid_products or [])
+    return wanted, authorized, supported
+
+
 def _summarize(items, reports, *, enabled: bool, now: datetime) -> PlaidMonitoring:
     # Reports are ordered newest first. Only credit a receipt to the connections
     # that supplied it. A later request or a failed attempt is never evidence.
@@ -41,11 +50,7 @@ def _summarize(items, reports, *, enabled: bool, now: datetime) -> PlaidMonitori
     states = set()
     latest = None
     for item in live:
-        policy = plaid_policy.from_owner(item)
-        authorized = set(plaid_policy.products_for_consent(item.disclosure_version, item.product_scope)
-                         if item.granted and not item.revoked_at else [])
-        wanted = set(policy.selected_products) - set(item.plaid_unavailable_products or [])
-        supported = set(item.plaid_products or [])
+        wanted, authorized, supported = _products(item)
         allowed = wanted & authorized & supported
         if not enabled or not wanted:
             states.add("error")
@@ -82,11 +87,17 @@ def _summarize(items, reports, *, enabled: bool, now: datetime) -> PlaidMonitori
                 states.add("error" if now - requested > timedelta(days=1) else "pending")
             elif report.status != "ingested" or not report.ingested_at or not report.archived or report.has_error:
                 states.add("error")
+            elif item.auto_refresh and item.refresh_cadence and (
+                plaid_cadence.next_activity(report.ingested_at, item.refresh_cadence)
+                + timedelta(hours=1) < now
+            ):
+                # PDF receipts cannot stand in for stale transaction history.
+                states.add("overdue")
         if item.statements_refresh_state in {"pending", "ready"}:
             states.add("pending")
         if not dates:
             states.add("error" if not supplied and now - _utc(item.created_at) > timedelta(days=1) else "pending")
-        elif max(dates) < now - timedelta(days=plaid_client.REFRESH_EVERY_DAYS + 1):
+        elif item.auto_refresh and max(dates) < now - timedelta(days=plaid_client.REFRESH_EVERY_DAYS + 1):
             states.add("overdue")
     if not live:
         states.add("disconnected")
@@ -155,6 +166,9 @@ async def bank_groups(
                 foreign.label("owner_id"), item.id, item.status, item.created_at, item.auto_refresh,
                 item.institution_name, item.updated_at, item.last_pulled_at, item.last_webhook_at,
                 item.next_refresh_at, item.update_mode_reason, item.statements_refresh_state,
+                item.refresh_cadence if kind == "dealer" else literal(None).label("refresh_cadence"),
+                item.next_activity_at if kind == "dealer" else literal(None).label("next_activity_at"),
+                item.next_statement_at if kind == "dealer" else literal(None).label("next_statement_at"),
                 item.plaid_products, item.plaid_products_checked_at, item.plaid_unavailable_products,
                 item.encrypted_access_token.is_not(None).label("has_token"),
                 owner.plaid_assets_enabled, owner.plaid_statements_enabled,

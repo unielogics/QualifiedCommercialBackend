@@ -24,7 +24,12 @@ from app.models.financial_form_version import (
     FinancialFormVersion,
 )
 from app.models.message_send import MessageSend
-from app.models.payments import ActualFundingConfirmation, PaymentTransfer, ServicingInstallment
+from app.models.payments import (
+    ActualFundingConfirmation,
+    PaymentInstallment,
+    PaymentTransfer,
+    ServicingInstallment,
+)
 from app.models.production_package import (
     ProductionPackage,
     ProductionPackageRevision,
@@ -253,13 +258,31 @@ async def test_separate_funded_agreements_keep_terms_and_authorizations_on_each_
         await production_packages._load_family(db, access)
         assert access.term_sheet.id == old.id
 
+        due = date(2030, 4, 10)
+        snapshot = {
+            "agreement_sha256": original.executed_pdf_sha256,
+            "creditor_name": loan.creditor_name,
+            "payee_name": loan.creditor_name,
+            "settlement_destination_ref": None,
+            "installments": [{"due_date": due.isoformat(), "amount_cents": 8500}],
+        }
         plan = SimpleNamespace(
+            id=uuid4(), installment_count=1, total_amount_cents=8500,
+            schedule_snapshot=snapshot, schedule_sha256=payments._canonical_hash(snapshot),
+            payee_name=loan.creditor_name, settlement_destination_ref=None,
             application_profile_id=profile.id, servicing_facility_id=loan.id, creditor_name=loan.creditor_name,
             production_term_sheet_id=old.id, production_term_sheet_version=1, production_package_id=original.id,
             production_package_revision_id=original.frozen_revision_id, agreement_sha256=original.executed_pdf_sha256,
             agreement_executed_at=original.executed_at,
         )
+        installment = PaymentInstallment(plan_id=plan.id, sequence=1, due_date=due, amount_cents=8500)
+        db.add(installment)
+        await db.flush()
         assert await payments._sheet_supports_collection(db, old, profile.id, plan=plan)
+        assert await payments._private_agreement_is_current(db, plan=plan)
+        installment.due_date += timedelta(days=1)
+        assert not await payments._private_agreement_is_current(db, plan=plan)
+        installment.due_date = due
         assert await payments._private_agreement_is_current(db, plan=plan)
         assert not await payments._sheet_supports_collection(db, new, profile.id, plan=plan)
         assert not await payments._sheet_supports_collection(db, old, uuid4(), plan=plan)

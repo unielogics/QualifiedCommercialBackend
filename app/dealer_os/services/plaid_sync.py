@@ -18,14 +18,15 @@ from __future__ import annotations
 
 import logging
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services import plaid_policy
 
-from ..models import DealerDocument, DealerPlaidItem
-from . import plaid_client
+from ..models import DealerBusiness, DealerDocument, DealerPlaidItem
+from . import bank_consent, plaid_cadence, plaid_client
 from .audit import log_action
 from .extract import extract_document, store_document_bytes
 
@@ -44,6 +45,7 @@ def _now() -> datetime:
 async def _bookkeep(
     db: AsyncSession, item_pk, *, error: str | None, retry_days: int,
     pulled: bool = False, retry_download: bool = False,
+    product: str | None = None, activity_anchor: datetime | None = None,
 ) -> None:
     """Stamp the item's sync outcome in its OWN short transaction, immune to
     whatever state the sync loop left the session in."""
@@ -61,7 +63,21 @@ async def _bookkeep(
         item.last_pulled_at = _now()
     if retry_download:
         item.statements_refresh_state = "ready"
-    item.next_refresh_at = _now() + timedelta(days=retry_days)
+    retry_at = _now() + timedelta(days=retry_days)
+    if product == "assets":
+        item.next_activity_at = (
+            plaid_cadence.next_activity(activity_anchor, item.refresh_cadence)
+            if activity_anchor else retry_at
+        )
+        if plaid_cadence.utc(item.next_activity_at) <= _now():
+            # An older in-flight report is still handled by the recovery job.
+            item.next_activity_at = _now() + timedelta(days=1)
+        plaid_cadence.update_deadline(item)
+    elif product == "statements":
+        item.next_statement_at = retry_at
+        plaid_cadence.update_deadline(item)
+    else:
+        item.next_refresh_at = retry_at
     item.status = "error" if error else "active"
     if error or not item.update_mode_reason:
         item.error = (error or None) and error[:500]
@@ -72,7 +88,10 @@ async def _bookkeep(
         "plaid.sync",
         "plaid_item",
         entity_id=item.id,
-        after={"status": item.status, "error": item.error, "retry_days": retry_days},
+        after={
+            "status": item.status, "error": item.error, "product": product,
+            "next_refresh_at": item.next_refresh_at, "refresh_cadence": item.refresh_cadence,
+        },
     )
     await db.commit()
 
@@ -82,6 +101,7 @@ async def sync_item(
     item: DealerPlaidItem,
     *,
     scheduled: bool = False,
+    automatic: bool = False,
 ) -> dict:
     """Refresh configured bank evidence for one connected bank.
 
@@ -89,8 +109,8 @@ async def sync_item(
     race with a concurrent sync) never discards the others' work or poisons
     the session, and extract_document's internal failure rollback can only
     affect the statement being processed. Returns {pulled, skipped, failed}.
-    Bookkeeping: next_refresh_at +30 days on success, +1 day on listing
-    failure so transient errors retry daily instead of stalling a month.
+    The activity interval and the statement PDF interval are independent.
+    The next sweep only processes products that are due and still authorized.
     """
     if item.status in {"removed", "revoked"} or item.environment != plaid_client.environment():
         return {"pulled": 0, "skipped": 0, "failed": 0}
@@ -106,8 +126,10 @@ async def sync_item(
     except (plaid_policy.InvalidPlaidPolicy, plaid_policy.PlaidProductUnavailable) as exc:
         await _bookkeep(db, item_pk, error=str(exc), retry_days=1)
         return {"pulled": 0, "skipped": 0, "failed": 1}
-    consented = await plaid_policy.consented_products(db, item)
+    grant = await bank_consent.state(db, dealer_id)
+    consented = plaid_policy.products_for_consent(grant.version, grant.product_scope) if grant.granted else []
     if not set(consented).intersection(policy.selected_products):
+        item.next_activity_at = item.next_statement_at = None
         item.next_refresh_at = None
         await db.flush()
         return {"pulled": 0, "skipped": 1, "failed": 0}
@@ -126,8 +148,14 @@ async def sync_item(
         item.next_refresh_at = None
         return {"pulled": 0, "skipped": 1, "failed": 0}
     policy = plaid_policy.refresh_policy(item, policy, consented)
-    statements_collectible = policy.statements_enabled
-    if not policy.assets_enabled and not statements_collectible:
+    now = _now()
+    if item.refresh_cadence not in (None, "monthly") and not grant.monitoring_authorized:
+        plaid_cadence.change_cadence(item, "monthly", now)
+    if not policy.assets_enabled:
+        item.next_activity_at = None
+    if not policy.statements_enabled:
+        item.next_statement_at = None
+    if not policy.assets_enabled and not policy.statements_enabled:
         # Await consent or use the fallback without scheduling a provider call.
         item.next_refresh_at = None
         await db.flush()
@@ -135,14 +163,30 @@ async def sync_item(
         return {"pulled": 0, "skipped": skipped, "failed": 0}
     asset_pulled = asset_skipped = asset_failed = 0
 
-    if policy.assets_enabled:
+    statements_collectible = policy.statements_enabled and (
+        not scheduled or item.next_statement_at is None
+        or plaid_cadence.utc(item.next_statement_at) <= now
+    )
+    activity_due = policy.assets_enabled and (
+        not scheduled or item.next_activity_at is None or plaid_cadence.utc(item.next_activity_at) <= now
+    )
+    if not activity_due and not statements_collectible:
+        plaid_cadence.update_deadline(item)
+        return {"pulled": 0, "skipped": 1, "failed": 0}
+    if activity_due:
         from . import plaid_assets
 
+        # If this process exits after ordering, the statement request is
+        # still due. Report recovery does not advance the PDF deadline.
+        if statements_collectible and not item.next_statement_at:
+            item.next_statement_at = now
+        await db.commit()
         try:
             report, created = await plaid_assets.ensure_asset_report(
                 db,
                 dealer_id=dealer_id,
                 trigger_id=item_pk,
+                automatic=automatic,
             )
             await db.commit()
             if report.status in {"ready", "ingest_error"}:
@@ -154,51 +198,50 @@ async def sync_item(
                 "dealer-os plaid: asset report refresh failed for item %s", item_label
             )
             asset_failed = 1
-            if not statements_collectible:
-                await _bookkeep(db, item_pk, error=str(exc), retry_days=1)
-                return {"pulled": 0, "skipped": 0, "failed": 1}
+            await _bookkeep(db, item_pk, error=str(exc), retry_days=1, product="assets")
         else:
             asset_pulled = int(created)
             asset_skipped = 0 if created else 1
             asset_failed = int(report_status in {"error", "ingest_error"})
-            if not statements_collectible:
-                await _bookkeep(
-                    db,
-                    item_pk,
-                    error=report.error if report_status == "error" else None,
-                    retry_days=plaid_client.REFRESH_EVERY_DAYS,
-                )
-                return {
-                    "pulled": asset_pulled,
-                    "skipped": asset_skipped,
-                    "failed": asset_failed,
-                }
+            anchor = getattr(report, "ingested_at", None) or getattr(report, "created_at", None) or now
+            await _bookkeep(
+                db, item_pk, error=report.error if report_status == "error" else None,
+                retry_days=1, product="assets", activity_anchor=anchor,
+            )
+        if not statements_collectible:
+            return {"pulled": asset_pulled, "skipped": asset_skipped, "failed": asset_failed}
+        if (
+            item.status in {"revoked", "removed"} or (item.status == "error" and item.update_mode_reason)
+            or (automatic and not item.auto_refresh)
+        ):
+            return {"pulled": asset_pulled, "skipped": asset_skipped + 1, "failed": asset_failed}
 
     token = plaid_client.decrypt_token(item.encrypted_access_token)
     if not token:
         await _bookkeep(
             db, item_pk,
             error="Stored bank credentials could not be read — reconnect the bank.",
-            retry_days=1,
+            retry_days=1, product="statements",
         )
         return {"pulled": 0, "skipped": 0, "failed": 1}
 
     if scheduled and item.statements_refresh_state != "ready":
+        # A fast completion webhook can arrive during the provider request.
+        # Persist pending first so a later response cannot overwrite "ready".
+        item.statements_refresh_state = "pending"
+        item.statements_refresh_requested_at = _now()
+        item.next_statement_at = _now() + timedelta(days=1)
+        plaid_cadence.update_deadline(item)
+        await db.commit()
         try:
-            await plaid_client.statements_refresh(token)
+            await plaid_client.statements_refresh(token, through=item.statements_through)
         except plaid_client.PlaidUnavailable as exc:
-            await _bookkeep(db, item_pk, error=str(exc), retry_days=1)
+            await _bookkeep(db, item_pk, error=str(exc), retry_days=1, product="statements")
             return {
                 "pulled": asset_pulled,
                 "skipped": asset_skipped,
                 "failed": asset_failed + 1,
             }
-        item.statements_refresh_state = "pending"
-        item.statements_refresh_requested_at = _now()
-        # Safety retry if Plaid never delivers a webhook. The next scheduled
-        # run requests again; no PDFs are downloaded until completion.
-        item.next_refresh_at = _now() + timedelta(days=1)
-        await db.flush()
         return {
             "pulled": asset_pulled,
             "skipped": asset_skipped + 1,
@@ -208,10 +251,9 @@ async def sync_item(
     try:
         listing = await plaid_client.statements_list(token)
     except plaid_client.PlaidUnavailable as exc:
-        await _bookkeep(db, item_pk, error=str(exc), retry_days=1)
+        await _bookkeep(db, item_pk, error=str(exc), retry_days=1, product="statements")
         return {"pulled": 0, "skipped": 0, "failed": 1}
-    item.statements_refresh_state = None
-    item.statements_refresh_requested_at = None
+    plaid_policy.record_statement_listing(item)
 
     institution = listing.get("institution_name")
     if institution and not item.institution_name:
@@ -294,11 +336,15 @@ async def sync_item(
             await db.rollback()  # reset for the next statement
             failed += 1
 
-    retry_download = bool(failed or len(fresh) > len(capped))
+    # Link can complete before its first listing is populated. Recheck the
+    # listing once without making another metered statement refresh request.
+    first_empty = not scheduled and not listing["statements"]
+    retry_download = bool(first_empty or failed or len(fresh) > len(capped))
     await _bookkeep(
         db, item_pk,
         error="Some bank evidence could not be collected. Review the connection." if failed or asset_failed else None,
-        retry_days=1 if retry_download or asset_failed else plaid_client.REFRESH_EVERY_DAYS,
+        retry_days=1 if retry_download else plaid_client.REFRESH_EVERY_DAYS,
+        product="statements",
         pulled=bool(pulled), retry_download=retry_download,
     )
     logger.info(
@@ -312,10 +358,58 @@ async def sync_item(
     }
 
 
+def _available(now: datetime, *, automatic: bool):
+    filters = [
+        DealerPlaidItem.status.in_(("active", "error")),
+        DealerPlaidItem.environment == plaid_client.environment(),
+        DealerPlaidItem.encrypted_access_token.is_not(None),
+        or_(DealerPlaidItem.sync_claim_until.is_(None), DealerPlaidItem.sync_claim_until <= now),
+    ]
+    if automatic:
+        filters.extend([
+            DealerPlaidItem.auto_refresh.is_(True),
+            DealerPlaidItem.next_refresh_at <= now,
+            DealerPlaidItem.dealer_id.in_(
+                select(DealerBusiness.id).where(
+                    DealerBusiness.archived_at.is_(None), DealerBusiness.is_training.is_(False)
+                )
+            ),
+        ])
+    return filters
+
+
+async def run_item(db: AsyncSession, item_id: UUID, *, scheduled: bool, automatic: bool = False) -> bool:
+    """Atomically claim one Item across commits, manual jobs and concurrent sweeps.
+
+    A stopped worker's lease expires without advancing either collection clock.
+    Compare the lease when releasing so an older worker cannot free a new claim.
+    """
+    now = _now()
+    lease = now + timedelta(hours=2)
+    claim = update(DealerPlaidItem).where(
+        DealerPlaidItem.id == item_id, *_available(now, automatic=automatic)
+    ).values(sync_claim_until=lease).returning(DealerPlaidItem.id)
+    if await db.scalar(claim) is None:
+        await db.rollback()
+        return False
+    await db.commit()
+    try:
+        item = await db.get(DealerPlaidItem, item_id, populate_existing=True)
+        if item is None or (automatic and not item.auto_refresh):
+            return False
+        await sync_item(db, item, scheduled=scheduled, automatic=automatic)
+        await db.commit()
+        return True
+    finally:
+        await db.rollback()
+        await db.execute(update(DealerPlaidItem).where(
+            DealerPlaidItem.id == item_id, DealerPlaidItem.sync_claim_until == lease
+        ).values(sync_claim_until=None))
+        await db.commit()
+
+
 async def refresh_due() -> dict:
-    """Scheduler entrypoint: sync every active item whose next_refresh_at is
-    due. One session per item — a bank outage never poisons the sweep. The
-    30-day cadence lives in next_refresh_at, so the daily tick is cheap."""
+    """One session and atomic claim per due Item. Never order for a paused bank."""
     from app.db import SessionLocal  # local import: scheduler runs at app scope
 
     if not plaid_client.enabled():
@@ -325,16 +419,7 @@ async def refresh_due() -> dict:
             (
                 await db.execute(
                     select(DealerPlaidItem.id)
-                    .where(
-                        # 'error' rows stay in the sweep — a transient bank
-                        # blip retries daily instead of silently ending the
-                        # 30-day auto-refresh forever. Only 'removed' is out.
-                        DealerPlaidItem.status.in_(("active", "error")),
-                        DealerPlaidItem.environment == plaid_client.environment(),
-                        DealerPlaidItem.auto_refresh.is_(True),
-                        DealerPlaidItem.next_refresh_at.is_not(None),
-                        DealerPlaidItem.next_refresh_at <= _now(),
-                    )
+                    .where(*_available(_now(), automatic=True))
                     .order_by(DealerPlaidItem.next_refresh_at)
                     .limit(MAX_ITEMS_PER_TICK)
                 )
@@ -346,14 +431,7 @@ async def refresh_due() -> dict:
     for item_id in due_ids:
         try:
             async with SessionLocal() as db:
-                item = (
-                    await db.execute(select(DealerPlaidItem).where(DealerPlaidItem.id == item_id))
-                ).scalar_one_or_none()
-                if item is None:
-                    continue
-                await sync_item(db, item, scheduled=True)
-                await db.commit()
-                synced += 1
+                synced += int(await run_item(db, item_id, scheduled=True, automatic=True))
         except Exception:
             logger.exception("dealer-os plaid: refresh failed for item %s", item_id)
     return {"items": synced}

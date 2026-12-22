@@ -196,6 +196,11 @@ def _funding_source_snapshot(source: PaymentFundingSource) -> dict[str, Any]:
         "account_subtype": source.account_subtype,
         "institution_name": source.institution_name,
         "holder_name": source.holder_name,
+        # Bind the exact source of the debit without exposing raw provider
+        # identifiers in the certificate or the public application room.
+        "payment_account_sha256": _canonical_hash(
+            [source.plaid_environment, source.plaid_item_id, source.plaid_account_id]
+        ),
         "verified_at": source.verified_at.isoformat() if source.verified_at else None,
         "business_account_attestation": business_attestation,
     }
@@ -223,6 +228,7 @@ def _mandate_matches_source(
     snapshot = _funding_source_snapshot(source)
     return bool(
         mandate.funding_source_id == source.id
+        and bool((source.holder_name or "").strip())
         and str(mandate.ach_class).upper() == str(source.ach_class).upper()
         and mandate.funding_source_snapshot == snapshot
         and mandate.funding_source_sha256 == _canonical_hash(snapshot)
@@ -829,15 +835,22 @@ async def fee_obligation_sha256(db: AsyncSession, obligation: FeeObligation) -> 
 
 
 async def _profile_identity(db: AsyncSession, profile: ApplicationProfile) -> tuple[str | None, str | None, str | None]:
-    if profile.client_id:
-        client = await db.get(Client, profile.client_id)
-        if client:
-            return client.name, client.name, client.email
-    if profile.intake_id:
-        intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
-        if intake:
-            return intake.business_name, intake.full_name, intake.email
-    return None, None, None
+    # The CRM contact can be the signing officer. Its display name alone
+    # cannot identify the legal business whose account is being debited.
+    from app.dealer_os.models import DealerBusiness
+
+    client = await db.get(Client, profile.client_id) if profile.client_id else None
+    intake = await db.get(PublicUnderwritingIntake, profile.intake_id) if profile.intake_id else None
+    dealer_id = getattr(profile, "dealer_id", None)
+    dealer = await db.get(DealerBusiness, dealer_id) if dealer_id else None
+    business = (dealer.legal_name or "").strip() if dealer else ""
+    if not business and intake:
+        business = (intake.business_name or "").strip()
+    if client:
+        return business or None, client.name, client.email
+    if intake:
+        return business or None, intake.full_name, intake.email
+    return business or None, None, None
 
 
 def _is_sha256(value: str | None) -> bool:
@@ -1937,6 +1950,46 @@ async def fee_obligation_snapshot_blockers(
     return blockers
 
 
+async def _mandate_proof_accepted(db: AsyncSession, mandate: AchMandate) -> bool:
+    """A signed PDF and the matching outbox acceptance are separate evidence."""
+    from app.services import ach_authorization, ach_fee_workflow
+
+    if not (
+        mandate.signer_session_id
+        and mandate.signature_sha256 == ach_authorization.signature_hash(
+            typed_name=mandate.typed_name, obligation_sha256=mandate.obligation_sha256,
+            signed_at=ach_fee_workflow._utc(mandate.signed_at), ip_address=mandate.ip_address,
+        )
+        and mandate.authorization_text_snapshot
+        and hashlib.sha256(mandate.authorization_text_snapshot.encode()).hexdigest()
+        == mandate.authorization_text_sha256
+        and mandate.certificate_bucket_file_id
+        and mandate.certificate_s3_key
+        and _is_sha256(mandate.certificate_sha256)
+        and mandate.payer_email
+    ):
+        return False
+    proof = await db.get(BucketFile, mandate.certificate_bucket_file_id)
+    if (
+        not proof or proof.deleted_at or proof.status != "uploaded"
+        or proof.retention_class != "ach_authorization_proof"
+        or proof.source_entity_type != "ach_mandate" or proof.source_entity_id != mandate.id
+        or proof.s3_key != mandate.certificate_s3_key or proof.content_hash != mandate.certificate_sha256
+    ):
+        return False
+    message = await ach_fee_workflow.sync_mandate_proof_delivery(db, mandate)
+    return bool(
+        message
+        and mandate.proof_copy_sent_at
+        and message.id == mandate.proof_copy_message_send_id
+        and message.context == "ach_mandate_proof"
+        and (message.template_key or "").startswith(f"ach_mandate_proof_{mandate.id}")
+        and message.profile_id == mandate.application_profile_id
+        and (message.to_email or "").strip().casefold() == mandate.payer_email.strip().casefold()
+        and message.status in {"sent", "delivered"}
+    )
+
+
 async def fee_release_readiness(
     db: AsyncSession,
     obligation: FeeObligation,
@@ -1996,17 +2049,7 @@ async def fee_release_readiness(
     if mandate:
         from app.services import ach_fee_workflow
 
-        proof_message = await ach_fee_workflow.sync_mandate_proof_delivery(db, mandate)
-        proof_status = (
-            proof_message.status
-            if proof_message is not None
-            else (mandate.proof_copy_delivery_status or "")
-        ).lower()
-        proof_delivered = bool(
-            mandate.proof_copy_sent_at
-            and mandate.proof_copy_message_send_id
-            and proof_status in {"sent", "delivered"}
-        )
+        proof_delivered = await _mandate_proof_accepted(db, mandate)
         if not proof_delivered:
             blockers.append(
                 "The executed ACH authorization copy was not accepted for customer delivery"
@@ -2021,6 +2064,11 @@ async def fee_release_readiness(
         notice_delivered = bool(
             notice
             and notice.provider_accepted_at
+            and notice_message
+            and notice_message.context == "ach_debit_notice"
+            and (notice_message.template_key or "").startswith(f"ach_debit_notice_{notice.id}")
+            and notice_message.profile_id == mandate.application_profile_id
+            and (notice_message.to_email or "").strip().casefold() == (mandate.payer_email or "").strip().casefold()
             and notice_delivery_status in {"sent", "delivered"}
         )
         if notice and (
@@ -2028,26 +2076,24 @@ async def fee_release_readiness(
             or notice.amount_cents != obligation.client_ach_cents
             or notice.authorization_text_sha256 != mandate.authorization_text_sha256
             or notice.scheduled_debit_at != mandate.scheduled_debit_at
+            or not notice.debit_window_start_at or notice.debit_window_start_at != mandate.debit_window_start_at
+            or not notice.debit_window_end_at or notice.debit_window_end_at != mandate.debit_window_end_at
+            or notice.revocation_cutoff_at != mandate.revocation_cutoff_at
+            or (notice.notice_business_days or 0) < 2
+            or notice.notice_business_days != mandate.notice_business_days
+            or notice.transfer_id != ignore_transfer_id
+            or not notice.notice_bucket_file_id
         ):
             blockers.append("Advance debit notice does not match the signed authorization")
+        elif not notice_delivered:
+            blockers.append("Confirm delivery of the exact advance debit notice to the signer")
         else:
             blockers.extend(
                 ach_fee_workflow.notice_release_blockers(notice, notice_message)
             )
     transfer_filters = [PaymentTransfer.fee_obligation_id == obligation.id]
     if ignore_transfer_id is not None:
-        current_transfer = await db.get(PaymentTransfer, ignore_transfer_id)
-        transfer_filters.extend(
-            [
-                PaymentTransfer.id != ignore_transfer_id,
-                PaymentTransfer.attempt_group_id
-                != (
-                    current_transfer.attempt_group_id
-                    if current_transfer is not None
-                    else obligation.id
-                ),
-            ]
-        )
+        transfer_filters.append(PaymentTransfer.id != ignore_transfer_id)
     existing = (
         await db.execute(
             select(PaymentTransfer.id).where(*transfer_filters).limit(1)
@@ -2278,6 +2324,7 @@ async def transfer_dispatch_readiness(
             obligation is None
             or obligation.application_profile_id != transfer.application_profile_id
             or mandate.fee_obligation_id != obligation.id
+            or transfer.amount_cents != mandate.authorized_amount_cents
             or obligation.superseded_at is not None
             or obligation.status == "cancelled"
         ):
@@ -2299,6 +2346,10 @@ async def transfer_dispatch_readiness(
         installment = await db.get(PaymentInstallment, transfer.installment_id, with_for_update=True, populate_existing=True)
         from app.services.loan_servicing_payments import servicing_collection_blocker
 
+        if not installment or transfer.amount_cents != installment.amount_cents:
+            return source, mandate, "The transfer amount differs from the scheduled installment"
+        if transfer.attempt_no == 1 and installment.due_date != _firm_today():
+            return source, mandate, "The authorized installment date is not today"
         if installment and (blocker := await servicing_collection_blocker(db, installment, ignore_transfer_id=transfer.id)):
             return source, mandate, blocker
         plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id) if installment else None
@@ -2353,6 +2404,8 @@ async def resume_action_required_transfer(
     ).scalar_one_or_none()
     if not transfer or transfer.application_profile_id != profile_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment transfer not found")
+    if transfer.installment_id and not get_settings().private_funding_payments_enabled:
+        raise HTTPException(503, "Private-funding payments are not enabled")
     if transfer.status in {"authorizing", "submitting"}:
         return transfer
     if (
@@ -2428,6 +2481,20 @@ async def resume_action_required_transfer(
     return transfer
 
 
+async def _hold_installment(db: AsyncSession, installment: PaymentInstallment) -> None:
+    """Stop future automatic payments until staff reviews the affected installment."""
+    from app.services.loan_servicing_payments import MANUAL_STATES
+
+    if installment.status in MANUAL_STATES | {"completed", "cancelled", "returned"}:
+        return
+    installment.status = "action_required"
+    plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id, with_for_update=True)
+    if plan and plan.status == "active":
+        plan.status = "paused"
+        plan.paused_at = _now()
+        plan.record_version += 1
+
+
 async def materialize_due_installment_transfers(
     db: AsyncSession, *, through_date: date | None = None, limit: int = 100
 ) -> int:
@@ -2436,7 +2503,8 @@ async def materialize_due_installment_transfers(
     This function is safe to run repeatedly.  The installment row lock and the
     unique idempotency key ensure one intent per scheduled installment.
     """
-    due = through_date or _firm_today()
+    today = _firm_today()
+    due = min(through_date or today, today)
     installments = (
         await db.execute(
             select(PaymentInstallment)
@@ -2454,12 +2522,23 @@ async def materialize_due_installment_transfers(
     created = 0
     for installment in installments:
         plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id)
-        if not plan:
+        if not plan or plan.status != "active":
             continue
         from app.services.loan_servicing_payments import servicing_collection_blocker
 
         if await servicing_collection_blocker(db, installment):
             installment.status = "credited_elsewhere"
+            continue
+        # A scheduler outage or disabled feature must never turn missed dates
+        # into a batch of catch-up debits. Require a new future schedule.
+        if installment.due_date < today:
+            await _hold_installment(db, installment)
+            await log_event(
+                db, profile_id=plan.application_profile_id, actor_id=None,
+                event_type="private_plan.missed_debit", entity_type="private_payment_plan",
+                entity_id=plan.id, summary="Missed the authorized date. Review a future schedule.",
+                metadata={"installment_id": str(installment.id), "due_date": str(installment.due_date)},
+            )
             continue
         mandate = (
             await db.execute(
@@ -2489,10 +2568,7 @@ async def materialize_due_installment_transfers(
             or source.revoked_at
             or runtime_blocker
         ):
-            installment.status = "action_required"
-            plan.status = "paused"
-            plan.paused_at = _now()
-            plan.record_version += 1
+            await _hold_installment(db, installment)
             continue
         idempotency_key = f"private:{plan.id}:v{plan.version}:installment:{installment.sequence}:attempt:1"
         existing = (
@@ -2648,16 +2724,20 @@ async def claim_due_transfers(
     for transfer in rows:
         source, _mandate, blocker = await transfer_dispatch_readiness(db, transfer)
         if blocker or source is None:
-            transfer.status = "cancelled"
-            transfer.cancelled_at = _now()
+            # A stale claim with a provider authorization may already have
+            # crossed the network. Keep it reconcilable, never declare it void.
+            ambiguous = bool(transfer.status == "submitting" and transfer.plaid_authorization_id)
+            transfer.status = "action_required" if ambiguous else "cancelled"
+            if not ambiguous:
+                transfer.cancelled_at = _now()
             transfer.claimed_at = None
             transfer.provider_failure_code = "authorization_no_longer_valid"
             transfer.provider_failure_message = blocker or "Payment authorization is unavailable"
             if transfer.installment_id:
                 installment = await db.get(PaymentInstallment, transfer.installment_id)
-                if installment and installment.status == "processing":
-                    installment.status = "action_required"
-            if transfer.fee_obligation_id:
+                if installment:
+                    await _hold_installment(db, installment)
+            if transfer.fee_obligation_id and not ambiguous:
                 obligation = await db.get(FeeObligation, transfer.fee_obligation_id)
                 if obligation and obligation.status == "processing":
                     obligation.status = "prepared"
@@ -2697,10 +2777,13 @@ async def record_transfer_submission(
         raise RuntimeError("Transfer already linked to a different Plaid transfer")
     row.plaid_authorization_id = plaid_authorization_id
     row.plaid_transfer_id = plaid_transfer_id
-    row.provider_status = provider_status
-    row.status = _normalized_transfer_status(provider_status)
+    # A webhook may have advanced the debit (including a return) while
+    # /transfer/create was still in flight.
+    if _should_apply_transfer_status(row.status, provider_status):
+        row.provider_status = provider_status
+        row.status = _normalized_transfer_status(provider_status)
     row.submitted_at = row.submitted_at or _now()
-    row.provider_metadata = metadata or {}
+    row.provider_metadata = {**(row.provider_metadata or {}), **(metadata or {})}
     row.provider_failure_retryable = False
     return row
 
@@ -2753,7 +2836,7 @@ async def record_transfer_submission_failure(
     row = (
         await db.execute(select(PaymentTransfer).where(PaymentTransfer.id == transfer_id).with_for_update())
     ).scalar_one()
-    if row.status in FINAL_TRANSFER_STATUSES:
+    if row.plaid_transfer_id or row.status in FINAL_TRANSFER_STATUSES:
         return row
     row.status = "action_required" if retryable else "failed"
     row.provider_failure_code = code[:64]
@@ -2768,12 +2851,7 @@ async def record_transfer_submission_failure(
     if row.installment_id:
         installment = await db.get(PaymentInstallment, row.installment_id)
         if installment:
-            installment.status = "action_required"
-            plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id)
-            if plan and plan.status == "active":
-                plan.status = "paused"
-                plan.paused_at = _now()
-                plan.record_version += 1
+            await _hold_installment(db, installment)
     return row
 
 
@@ -3048,17 +3126,18 @@ async def apply_plaid_transfer_event(db: AsyncSession, event: dict[str, Any]) ->
                         plan.status = "paused"
                         plan.paused_at = event_time or _now()
                         plan.record_version += 1
-        elif new_status == "cancelled":
-            transfer.cancelled_at = event_time or _now()
+        elif new_status in {"cancelled", "failed"}:
+            if new_status == "cancelled":
+                transfer.cancelled_at = event_time or _now()
+            else:
+                (
+                    transfer.provider_failure_code,
+                    transfer.provider_failure_message,
+                ) = _provider_failure_details(event, default_code="failed")
             if transfer.installment_id:
                 installment = await db.get(PaymentInstallment, transfer.installment_id)
                 if installment:
-                    installment.status = "cancelled"
-        elif new_status == "failed":
-            (
-                transfer.provider_failure_code,
-                transfer.provider_failure_message,
-            ) = _provider_failure_details(event, default_code="failed")
+                    await _hold_installment(db, installment)
         await log_event(
             db,
             profile_id=transfer.application_profile_id,
@@ -3551,6 +3630,29 @@ async def _private_agreement_is_current(
         from app.services import filed_loan_ach
 
         return await filed_loan_ach.is_current(db, plan)
+    snapshot = plan.schedule_snapshot or {}
+    if (
+        _canonical_hash(snapshot) != plan.schedule_sha256
+        or snapshot.get("agreement_sha256") != plan.agreement_sha256
+        or snapshot.get("creditor_name") != plan.creditor_name
+        or snapshot.get("payee_name") != plan.payee_name
+        or snapshot.get("settlement_destination_ref") != plan.settlement_destination_ref
+    ):
+        return False
+    rows = (await db.scalars(
+        select(PaymentInstallment)
+        .where(PaymentInstallment.plan_id == plan.id)
+        .order_by(PaymentInstallment.sequence)
+    )).all()
+    if (
+        not rows or len(rows) != plan.installment_count
+        or sum(row.amount_cents for row in rows) != plan.total_amount_cents
+        or snapshot.get("installments") != [
+            {"due_date": row.due_date.isoformat(), "amount_cents": row.amount_cents}
+            for row in rows
+        ]
+    ):
+        return False
     sheet = await db.get(ProductionTermSheet, plan.production_term_sheet_id)
     if sheet is None:
         return False
@@ -3760,6 +3862,18 @@ async def create_private_plan_from_term_sheet(
     return await create_private_plan(db, profile=profile, payload=derived, actor=actor)
 
 
+async def _schedule_proof_blocker(db, plan, mandate) -> str | None:
+    if (
+        mandate.authorization_type != "fixed_business_ccd"
+        or mandate.authorized_amount_cents != plan.total_amount_cents
+        or mandate.obligation_sha256 != plan.schedule_sha256
+    ):
+        return "Client authorization does not match this fixed schedule"
+    if not await _mandate_proof_accepted(db, mandate):
+        return "Confirm the signed schedule and delivery of the client's authorization copy"
+    return None
+
+
 async def _private_plan_runtime_blocker(
     db: AsyncSession,
     *,
@@ -3773,8 +3887,8 @@ async def _private_plan_runtime_blocker(
         return "Private-funding schedule is not active"
     if not _mandate_is_current(mandate) or mandate.private_plan_id != plan.id:
         return "Private-funding ACH mandate is no longer current"
-    if mandate.obligation_sha256 != plan.schedule_sha256:
-        return "Private-funding authorization does not match this schedule version"
+    if blocker := await _schedule_proof_blocker(db, plan, mandate):
+        return blocker
     if (
         source.application_profile_id != plan.application_profile_id
         or source.status != "verified"
@@ -3873,6 +3987,11 @@ async def _supersede_private_plan(
     for mandate in mandates:
         mandate.status = "superseded"
         mandate.revoked_at = now
+        mandate.terminated_at = now
+        mandate.termination_reason = "Replaced by a new fixed schedule"
+        from app.services import ach_fee_workflow
+
+        await ach_fee_workflow.extend_mandate_retention(db, mandate, anchor=now)
     installments = (
         await db.execute(
             select(PaymentInstallment)
@@ -4194,6 +4313,8 @@ async def activate_private_plan(
         or mandate.obligation_sha256 != plan.schedule_sha256
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, "Valid business ACH mandate is required")
+    if blocker := await _schedule_proof_blocker(db, plan, mandate):
+        raise HTTPException(409, blocker)
     source = await db.get(PaymentFundingSource, mandate.funding_source_id) if mandate else None
     if (
         source is None
@@ -4355,6 +4476,11 @@ async def cancel_private_plan(
         mandate.status = "revoked"
         mandate.revoked_at = now
         mandate.revoked_by_user_id = actor.id
+        mandate.terminated_at = now
+        mandate.termination_reason = "Fixed schedule cancelled by staff"
+        from app.services import ach_fee_workflow
+
+        await ach_fee_workflow.extend_mandate_retention(db, mandate, anchor=now)
     installments = (
         await db.execute(
             select(PaymentInstallment)
@@ -4665,8 +4791,8 @@ async def build_summary(
             activation_blockers.append("Actual funding confirmation is required")
         if not plan_mandate or not _mandate_is_current(plan_mandate):
             activation_blockers.append("Client business ACH authorization is required")
-        elif plan_mandate.obligation_sha256 != plan.schedule_sha256:
-            activation_blockers.append("Client authorization does not match this schedule")
+        elif blocker := await _schedule_proof_blocker(db, plan, plan_mandate):
+            activation_blockers.append(blocker)
         if (
             not plan_source
             or plan_source.status != "verified"
