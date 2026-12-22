@@ -640,6 +640,10 @@ class CapitalReadinessDiagnosticAnswers(BaseModel):
     business_type: Literal["dealer", "main_street", "real_estate", ""] = Field(
         default="", alias="businessType"
     )
+    # Self-reported legal form is independent from the financial model/route.
+    legal_structure: Literal[
+        "llc", "s_corp", "c_corp", "sole_proprietor", "partnership", "nonprofit", "other", "unknown", ""
+    ] = Field(default="", alias="legalStructure")
     years: Literal["under_1", "one_two", "over_2", ""] = ""
     revenue: str = Field(default="", max_length=40)
     gross_profit: str = Field(default="", alias="grossProfit", max_length=40)

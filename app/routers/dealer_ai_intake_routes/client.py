@@ -312,10 +312,17 @@ async def claim_capital_readiness_diagnostic(
         db.add(client)
         await db.flush()
 
+    claim_values = payload.model_dump(
+        mode="json", exclude={"secure_room_pin"} if payload.email_marketing_consent
+        else {"secure_room_pin", "email_marketing_consent"},
+    )
+    # Older version-1 diagnostics had no legal-structure answer. Preserve their
+    # exact retry hash without dropping any other existing/defaulted fields.
+    if not diagnostic.answers.legal_structure:
+        claim_values["capital_readiness_diagnostic"]["answers"].pop("legal_structure", None)
     claim_hash = hashlib.sha256(
         json.dumps(
-            payload.model_dump(mode="json", exclude={"secure_room_pin"} if payload.email_marketing_consent
-                               else {"secure_room_pin", "email_marketing_consent"}),
+            claim_values,
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
