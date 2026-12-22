@@ -232,9 +232,10 @@ async def upload_init(payload: UploadInit, request: Request, db: AsyncSession = 
 
     intake, _, link = await sessions.authorize(db, payload.blueprint_token)
     mobile = blueprint_verification.mobile(intake)
-    if mobile and (payload.document_kind != "tax_return" or payload.content_type not in blueprint_mobile.IMAGE_TYPES
-                   or payload.size_bytes > 12 * 1024 * 1024):
-        raise HTTPException(422, "Add tax-return photos in JPG, PNG or WebP format.")
+    tax_photo = payload.content_type in blueprint_mobile.IMAGE_TYPES
+    if mobile and (payload.document_kind != "tax_return" or not (tax_photo or payload.content_type == "application/pdf")
+                   or tax_photo and payload.size_bytes > 12 * 1024 * 1024):
+        raise HTTPException(422, "Add a tax-return PDF or photos in JPG, PNG or WebP format.")
     # A scoped blueprint token can supply a new document before PIN setup.
     # Reading source analysis, downloading and sharing still use _owner.
     if payload.document_kind is None:
@@ -254,7 +255,7 @@ async def upload_init(payload: UploadInit, request: Request, db: AsyncSession = 
         if doc is None:
             raise HTTPException(409, "The document request is unavailable. Refresh your playbook and retry.")
     label = ("Blueprint bank-statement upload" if payload.document_kind == "bank_statement"
-             else blueprint_mobile.PHOTO_SOURCE if mobile else "Blueprint tax-return upload")
+             else blueprint_mobile.PHOTO_SOURCE if mobile and tax_photo else "Blueprint tax-return upload")
     return await core._start_upload(
         db,
         intake,

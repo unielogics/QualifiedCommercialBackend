@@ -322,7 +322,9 @@ def analyze_program(program, answers: dict, *, quote_only: bool = False, today: 
         context["credit_score"] = number(answers.get("estimated_credit_score"))
     rules = _value(_value(program, "published_version"), "rules")
     band = answers.get("business_age_band")
-    if band in {"2_to_4", "5_plus"}:
+    from app.services.blueprint_forecast import BUSINESS_AGE_BANDS
+
+    if isinstance(band, str) and band in BUSINESS_AGE_BANDS:
         from app.services.blueprint_forecast import evaluate_business_age_band
 
         evaluation, age_pending = evaluate_business_age_band(rules, context, band)
@@ -470,7 +472,8 @@ async def configuration_health(db) -> dict:
 
     settings = get_settings()
     programs = await funding_programs.admin_catalog(db)
-    included = [row for row in programs if row.blueprint_readiness and row.blueprint_readiness.status != "not_applicable"]
+    included = [row for row in programs if row.program_key in PLAYBOOK_PROGRAM_KEYS
+                and row.blueprint_readiness and row.blueprint_readiness.status != "not_applicable"]
     checks = []
 
     def check(key, label, ready, detail, target, *, optional=False):
@@ -479,7 +482,7 @@ async def configuration_health(db) -> dict:
 
     ready_count = sum(row.blueprint_readiness.capabilities.get("capacity", False) for row in included)
     check("programs", "Program calculations", bool(ready_count),
-          f"{ready_count} of {len(included)} term programs have a published capacity model.", "/settings?section=funding_programs")
+          f"{ready_count} of {len(included)} Playbook term programs have a published capacity model.", "/settings?section=funding_programs")
     if 0 < ready_count < len(included):
         checks[-1]["status"] = "warn"
     check("private_storage", "Private evidence storage", bool(settings.s3_bucket),
@@ -498,9 +501,9 @@ async def configuration_health(db) -> dict:
                          and (settings.twilio_auth_token or settings.twilio_api_key_secret))
                      or (settings.sms_provider == "android" and settings.relay_sms_url))
     check("sms", "Text delivery", sms_ready,
-          "A text delivery provider is configured." if sms_ready else "Text follow-up is unavailable until its provider is configured.", "/settings?section=connections", optional=True)
+          "A text delivery provider is configured." if sms_ready else "Text verification is unavailable until its production provider is configured.", "/settings?section=connections", optional=not settings.blueprint_mobile_enabled)
     check("extraction", "Funding AI extraction", bool(settings.bedrock_enabled),
-          "AI extraction is enabled." if settings.bedrock_enabled else "AI extraction is unavailable; manual numbers remain usable.", "/admin/lending-ai", optional=True)
+          "AI extraction is enabled." if settings.bedrock_enabled else "Automatic tax-return analysis is unavailable; source-dependent figures stay pending until analysis is enabled or reviewed tax inputs are confirmed.", "/admin/lending-ai", optional=True)
     try:
         from app.dealer_os.services import plaid_client
 
@@ -510,9 +513,15 @@ async def configuration_health(db) -> dict:
     except Exception:
         plaid_ready = False
         plaid_environment = None
-    check("banking", "Plaid configuration", plaid_ready,
-          "Bank evidence products are configured." if plaid_ready else "Bank connection is unavailable; statement upload remains available.", "/settings?section=client_access", optional=True)
-    if plaid_ready and plaid_environment != "production":
+    public_banking_ready = bool(plaid_ready and plaid_environment == "production" and plaid_client.assets_enabled())
+    banking_ready = public_banking_ready if settings.blueprint_mobile_enabled else plaid_ready
+    check("banking", "Plaid configuration", banking_ready,
+          "Production Plaid Assets is configured for mobile bank evidence." if public_banking_ready
+          else "Mobile bank evidence requires production Plaid Assets. Bank PDF uploads and manually entered bank amounts are unavailable in the mobile Playbook."
+          if settings.blueprint_mobile_enabled else "Bank evidence products are configured." if plaid_ready
+          else "Bank connection is unavailable. Source-dependent bank figures remain pending.",
+          "/settings?section=client_access", optional=not settings.blueprint_mobile_enabled)
+    if plaid_ready and plaid_environment != "production" and not settings.blueprint_mobile_enabled:
         checks[-1].update(status="warn", detail="Plaid is configured in sandbox. Production access is required for live client bank evidence.")
     mobile_active = blueprint_verification.configuration(settings)["enabled"]
     if mobile_active:
@@ -530,7 +539,7 @@ async def configuration_health(db) -> dict:
     check("mobile_bot_check", "Playbook bot protection", bot_configured,
           "The AWS WAF challenge and web proxy credentials are configured." if bot_configured
           else "Configure the AWS WAF challenge script and matching private web proxy credentials.",
-          "/settings?section=connections#public-playbook", optional=waf_origin_ready or waf_script_ready)
+          "/settings?section=connections#public-playbook", optional=not settings.blueprint_mobile_enabled and (waf_origin_ready or waf_script_ready))
     redirect_set = bool(settings.blueprint_plaid_redirect_uri)
     check("mobile_plaid_redirect", "Playbook Plaid return URL", redirect_set,
           "The return URL is configured. Plaid registration must be verified separately." if redirect_set

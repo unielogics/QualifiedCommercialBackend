@@ -9,6 +9,8 @@ from datetime import date
 from app.services.blueprint_bank_metrics import number
 
 FORECAST_VERSION = 1
+BUSINESS_AGE_BANDS = {"under_1": (0.0, 1.0), "1_to_2": (1.0, 2.0),
+                      "2_to_4": (2.0, 5.0), "5_plus": (5.0, float("inf"))}
 LINES = ("revenue", "cost_of_goods_sold", "gross_profit", "operating_expenses", "ebitda",
          "interest", "depreciation", "amortization", "profit")
 DRIVERS = ("earlier_sales_growth_pct", "earlier_expense_growth_pct", "cost_ratio_pct",
@@ -248,7 +250,9 @@ def projected_answers(answers, forecast):
 def evaluate_business_age_band(rules, context, band):
     from app.services.program_rules import evaluate_rules
 
-    low, high = (2.0, 5.0) if band == "2_to_4" else (5.0, float("inf"))
+    if not isinstance(band, str) or band not in BUSINESS_AGE_BANDS:
+        return evaluate_rules(rules, context), False
+    low, high = BUSINESS_AGE_BANDS[band]
     boundaries = {low}
 
     def visit(node):

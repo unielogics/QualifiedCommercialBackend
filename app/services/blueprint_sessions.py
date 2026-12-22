@@ -120,15 +120,26 @@ async def start(db, payload, request):
     from app.services.payment_authorization import primary_super_admin
 
     mobile_flow = payload.answers.get("public_flow_version") == 3
+    if not mobile_flow:
+        # An old page may retry a completed start. An exact existing request
+        # can resume through canonical authorization, but cannot create a file.
+        identifier = uuid5(NAMESPACE_URL, f"qc:blueprint:{payload.idempotency_key}")
+        existing = await db.get(PublicUnderwritingIntake, identifier)
+        if existing is not None:
+            if blueprint_data(existing).get("start_stamp") != _stamp(payload):
+                raise HTTPException(409, "Use a new request key for changed contact details.")
+            token = token_for(existing)
+            intake, profile, link = await authorize(db, token)
+            return state_for(intake, profile, link, token)
+        raise HTTPException(409, {"code": "blueprint_refresh_required", "message": "Refresh for the current playbook."})
     mobile_enabled = blueprint_verification.configuration()["enabled"]
     if mobile_flow and not mobile_enabled:
         raise HTTPException(503, "Mobile playbook access is temporarily unavailable.")
-    if mobile_enabled:
-        if not mobile_flow:
-            raise HTTPException(409, {"code": "blueprint_refresh_required", "message": "Refresh for the current playbook."})
-        blueprint_verification.require_waf_origin(request)
-        if payload.answers.get("business_age_band") not in ("2_to_4", "5_plus"):
-            raise HTTPException(422, "The playbook is for businesses operating at least two years.")
+    blueprint_verification.require_waf_origin(request)
+    from app.services.blueprint_forecast import BUSINESS_AGE_BANDS
+
+    if not isinstance(payload.answers.get("business_age_band"), str) or payload.answers["business_age_band"] not in BUSINESS_AGE_BANDS:
+        raise HTTPException(422, "Choose a supported business age range.")
 
     identifier = uuid5(NAMESPACE_URL, f"qc:blueprint:{payload.idempotency_key}")
     email = str(payload.contact.email).casefold()
@@ -260,8 +271,10 @@ async def save_authorized(db, intake, profile, link, payload):
     if mobile_flow:
         answers["public_flow_version"] = 3
         answers.pop("business_age_years", None)
-        if answers.get("business_age_band") not in ("2_to_4", "5_plus"):
-            raise HTTPException(422, "Choose a business age of two years or more.")
+        from app.services.blueprint_forecast import BUSINESS_AGE_BANDS
+
+        if not isinstance(answers.get("business_age_band"), str) or answers["business_age_band"] not in BUSINESS_AGE_BANDS:
+            raise HTTPException(422, "Choose a supported business age range.")
         for key in ("forecast_confirmed_fingerprint", "forecast_cpa_review"):
             if payload.answers.get(key) is not None:
                 raise HTTPException(422, "Review and confirm this forecast in your private room.")
@@ -342,16 +355,12 @@ async def room(db, payload, request):
 
 
 async def resume(db, email, request):
-    from app import request_context
     from app.config import get_settings
-    from app.routers import dealer_ai_intake as core
     from app.services.messaging import outbox
     protected = blueprint_verification.configuration()["enabled"]
-    if protected:
-        blueprint_verification.require_waf_origin(request)
-    else:
-        core._throttle_or_429(_RESUMES, request_context.client_ip(request) or "unknown", 30,
-                             "Please wait before requesting another access email.")
+    if not protected:
+        raise HTTPException(503, "Playbook recovery is temporarily unavailable.")
+    blueprint_verification.require_waf_origin(request)
     recovery_handle = secrets.token_urlsafe(24)
     intake = (await db.execute(select(PublicUnderwritingIntake).where(
         func.lower(PublicUnderwritingIntake.email) == email.strip().casefold(),
