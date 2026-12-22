@@ -59,6 +59,34 @@ class PrivateDraftRoute(APIRoute):
 router = APIRouter(prefix="/draft", tags=["ultraflex-draft"], route_class=PrivateDraftRoute)
 
 
+class SessionDiscoveryRoute(PrivateDraftRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def discover(request: Request):
+            response = await handler(request)
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers.add_vary_header("Origin")
+            response.headers.add_vary_header("Cookie")
+            return response
+
+        return discover
+
+
+async def session(request: Request, db: AsyncSession = Depends(get_db)) -> dict[str, bool]:
+    """Discover an authorized browser session without exposing the saved draft."""
+    try:
+        await service.authorize(db, request)
+    except HTTPException as exc:
+        if exc.status_code != 401:
+            raise
+        return {"has_session": False}
+    return {"has_session": True}
+
+
+router.add_api_route("/session", session, methods=["GET"], route_class_override=SessionDiscoveryRoute)
+
+
 @router.post("/start")
 async def start(payload: StartDraft, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     draft = await service.start(db, request, response, payload)
@@ -108,7 +136,12 @@ async def resume(payload: ResumeDraft, request: Request, background: BackgroundT
 
 @router.post("/resume/confirm")
 async def confirm_resume(payload: ConfirmResume, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
-    draft = await service.confirm_resume(db, request, response, payload.challenge, payload.code,
-                                         payload.pin.get_secret_value() if payload.pin is not None else None)
+    draft, resume_base_revision = await service.confirm_resume(
+        db, request, response, payload.challenge, payload.code,
+        payload.pin.get_secret_value() if payload.pin is not None else None,
+    )
     await db.commit()
-    return service.public_state(draft)
+    state = service.public_state(draft)
+    if resume_base_revision is not None:
+        state["resume_base_revision"] = resume_base_revision
+    return state

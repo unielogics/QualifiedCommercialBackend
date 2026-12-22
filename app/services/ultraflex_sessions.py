@@ -671,10 +671,11 @@ async def confirm_resume(db, request, response, challenge, code, pin):
         verification.consume(draft, "email")
         verification.consume(draft, "sms")
     verification.consume(draft, "resume")
+    resume_base_revision = draft.revision if protected else None
     draft.revision += 1
     _rotate_session(draft, response, protected=protected)
     await sync_progress(db, draft, intake=intake)
-    return draft
+    return draft, resume_base_revision
 
 
 async def request_staff_resume(db, request, draft):
