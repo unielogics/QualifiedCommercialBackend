@@ -18,6 +18,21 @@ from app.schemas.payments import FeeObligationCreate
 from app.services import ach_authorization, ach_fee_workflow, payments
 
 
+@pytest.mark.asyncio
+async def test_business_holder_and_signer_are_separate_and_missing_business_blocks_ccd():
+    officer = SimpleNamespace(name="Officer", email="officer@example.test")
+    intake = SimpleNamespace(business_name="Sample Company LLC", full_name="Other", email="other@example.test")
+    profile = SimpleNamespace(client_id=uuid4(), intake_id=uuid4(), dealer_id=None)
+    db = SimpleNamespace(get=AsyncMock(side_effect=[officer, intake, officer]))
+    assert await payments._profile_identity(db, profile) == ("Sample Company LLC", officer.name, officer.email)
+    profile.intake_id = None
+    business, _, _ = await payments._profile_identity(db, profile)
+    assert business is None
+    with pytest.raises(HTTPException) as blocked:
+        public_payments._bind_ccd_holder(SimpleNamespace(holder_name=None), business)
+    assert blocked.value.status_code == 409
+
+
 def _signed_terms() -> dict[str, object]:
     return {
         "include_origination_fee": True,

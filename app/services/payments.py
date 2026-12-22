@@ -835,15 +835,22 @@ async def fee_obligation_sha256(db: AsyncSession, obligation: FeeObligation) -> 
 
 
 async def _profile_identity(db: AsyncSession, profile: ApplicationProfile) -> tuple[str | None, str | None, str | None]:
-    if profile.client_id:
-        client = await db.get(Client, profile.client_id)
-        if client:
-            return client.name, client.name, client.email
-    if profile.intake_id:
-        intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
-        if intake:
-            return intake.business_name, intake.full_name, intake.email
-    return None, None, None
+    # The CRM contact can be the signing officer. Its display name alone
+    # cannot identify the legal business whose account is being debited.
+    from app.dealer_os.models import DealerBusiness
+
+    client = await db.get(Client, profile.client_id) if profile.client_id else None
+    intake = await db.get(PublicUnderwritingIntake, profile.intake_id) if profile.intake_id else None
+    dealer_id = getattr(profile, "dealer_id", None)
+    dealer = await db.get(DealerBusiness, dealer_id) if dealer_id else None
+    business = (dealer.legal_name or "").strip() if dealer else ""
+    if not business and intake:
+        business = (intake.business_name or "").strip()
+    if client:
+        return business or None, client.name, client.email
+    if intake:
+        return business or None, intake.full_name, intake.email
+    return business or None, None, None
 
 
 def _is_sha256(value: str | None) -> bool:

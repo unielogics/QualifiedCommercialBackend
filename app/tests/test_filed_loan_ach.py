@@ -29,6 +29,7 @@ from app.models.payments import (
     PrivateFundingPaymentPlan,
     ServicingInstallment,
 )
+from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.servicing_contract import ServicingContract
 from app.services import ach_authorization, payment_processing, payments, plaid_transfer
 from app.services import filed_loan_ach as filed
@@ -120,8 +121,12 @@ def test_reviewed_agreement_certificate_identifies_source_and_preserves_the_ccd_
 
 async def file_and_loan(db):
     today = payments._firm_today()
-    client = Client(id=uuid4(), name="Test Corporation")
-    profile = ApplicationProfile(id=uuid4(), vertical="main_street", client_id=client.id)
+    client = Client(id=uuid4(), name="Business Officer", email="owner@example.test")
+    intake = PublicUnderwritingIntake(
+        id=uuid4(), bucket_id=uuid4(), token_hash=uuid4().hex, client_id=client.id,
+        business_name="Test Corporation", full_name=client.name, email=client.email,
+    )
+    profile = ApplicationProfile(id=uuid4(), vertical="main_street", client_id=client.id, intake_id=intake.id)
     sheet = ApplicationTermSheet(
         id=uuid4(),
         profile_id=profile.id,
@@ -202,7 +207,7 @@ async def file_and_loan(db):
         )
         for i in (1, 2)
     ]
-    db.add_all([client, profile, sheet, funded, loan, contract, authority, *rows])
+    db.add_all([client, intake, profile, sheet, funded, loan, contract, authority, *rows])
     await db.flush()
     return profile, sheet, loan, contract, authority, rows
 
