@@ -590,8 +590,7 @@ async def sync_item(
             item.accounts_label = (" | ".join(labels))[:200] or None
         except plaid_client.PlaidUnavailable:
             pass  # The display label is optional; retain downloaded statements.
-    item.statements_refresh_state = None
-    item.statements_refresh_requested_at = None
+    plaid_policy.record_statement_listing(item)
 
     existing = set(
         (
@@ -685,7 +684,10 @@ async def sync_item(
     if item is not None and item.status not in {"removed", "revoked"} and not (
         item.status == "error" and item.update_mode_reason
     ):
-        retry = bool(failed or asset_failed or len(fresh) > MAX_STATEMENTS_PER_SYNC)
+        # Link may finish ahead of extraction. Retry the list once, without
+        # placing a second paid refresh order or waiting a whole month.
+        retry_list = failed or len(fresh) > MAX_STATEMENTS_PER_SYNC or (not scheduled and not listing.get("statements"))
+        retry = bool(retry_list or asset_failed)
         item.status = "error" if failed or asset_failed else "active"
         if failed or asset_failed:
             item.error = "Some bank evidence could not be collected. Review the connection."
@@ -693,7 +695,7 @@ async def sync_item(
             item.error = None
         if pulled:
             item.last_pulled_at = _now()
-        if failed or len(fresh) > MAX_STATEMENTS_PER_SYNC:
+        if retry_list:
             item.statements_refresh_state = "ready"
         item.next_refresh_at = _now() + timedelta(days=1 if retry else plaid_client.REFRESH_EVERY_DAYS)
         await db.flush()

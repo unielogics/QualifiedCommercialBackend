@@ -253,8 +253,7 @@ async def sync_item(
     except plaid_client.PlaidUnavailable as exc:
         await _bookkeep(db, item_pk, error=str(exc), retry_days=1, product="statements")
         return {"pulled": 0, "skipped": 0, "failed": 1}
-    item.statements_refresh_state = None
-    item.statements_refresh_requested_at = None
+    plaid_policy.record_statement_listing(item)
 
     institution = listing.get("institution_name")
     if institution and not item.institution_name:

@@ -229,6 +229,33 @@ async def test_statement_callback_does_not_reorder_activity_or_bill_an_empty_ret
     plaid_client.asset_report_create.assert_not_awaited()
 
 
+async def test_funding_empty_initial_listing_retries_without_another_paid_refresh(db, monkeypatch):
+    from app.models.application_profile import ApplicationPlaidItem, ApplicationProfile
+    from app.services import application_plaid_sync, plaid_policy
+
+    now = datetime.now(UTC)
+    profile = ApplicationProfile(id=uuid4(), primary_bucket_id=uuid4(),
+                                 plaid_assets_enabled=False, plaid_statements_enabled=True)
+    item = ApplicationPlaidItem(
+        profile_id=profile.id, item_id=uuid4().hex, plaid_products=["statements"],
+        plaid_products_checked_at=now, encrypted_access_token="synthetic",
+        environment="sandbox", accounts_label="Checking", created_at=now - timedelta(days=2),
+    )
+    monkeypatch.setattr(plaid_policy, "consented_products", AsyncMock(return_value=["statements"]))
+    db.add_all([profile, item])
+    await db.commit()
+    await application_plaid_sync.sync_item(db, item)
+    assert item.statements_through == item.created_at.date()
+    assert item.statements_refresh_state == "ready"
+    assert item.next_refresh_at < now + timedelta(days=2)
+    await application_plaid_sync.sync_item(db, item, scheduled=True)
+    assert item.statements_refresh_state is None
+    assert item.next_refresh_at >= now + timedelta(days=30)
+    assert item.last_pulled_at is None
+    assert plaid_client.statements_list.await_count == 2
+    plaid_client.statements_refresh.assert_not_awaited()
+
+
 async def test_claim_pause_revocation_and_archived_or_training_files(db):
     owner, grant, item = await setup(db)
     item.sync_claim_until = datetime.now(UTC) + timedelta(hours=1)
