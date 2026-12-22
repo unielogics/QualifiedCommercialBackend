@@ -159,3 +159,51 @@ async def test_mobile_reports_require_sms_and_chosen_pin(monkeypatch):
     monkeypatch.setattr(routes.blueprint_verification, "confirmed", lambda *args: True)
     with pytest.raises(HTTPException):
         await routes._owner(Mock(), "a" * 97)
+
+
+async def test_pdf_template_release_creates_new_snapshot_without_rewriting_prior_pdf(monkeypatch):
+    from copy import deepcopy
+
+    from app.models.app_settings import AppSettings
+    from app.models.blueprint import BlueprintSnapshot
+    from app.models.bucket import BucketFile
+    from app.models.public_underwriting_intake import PublicUnderwritingIntake
+    from app.services import blueprint_reports as reports
+
+    intake, profile, _ = session()
+    intake.intake_state["blueprint"].update(mobile=True, answers={"public_flow_version": 3,
+        "business_age_band": "1_to_2", "tax_input_mode": "later", "bank_input_mode": "later"})
+    monkeypatch.setattr(reports, "suggested_evidence", AsyncMock(return_value={}))
+    monkeypatch.setattr("app.services.blueprint_programs.build_blueprint_program_report", AsyncMock(return_value={
+        "program_results": [], "missing_information": [], "status": "needs_information"}))
+    stored = {}
+
+    def execute(query):
+        entity = query.column_descriptions[0].get("entity")
+        if entity is PublicUnderwritingIntake:
+            return SimpleNamespace(scalar_one=lambda: intake)
+        if entity is AppSettings:
+            return SimpleNamespace(scalar_one_or_none=lambda: None)
+        if entity is BucketFile:
+            return SimpleNamespace(all=lambda: [])
+        assert entity is BlueprintSnapshot
+        mark = next(value for key, value in query.compile().params.items() if "input_fingerprint" in key)
+        return SimpleNamespace(scalar_one_or_none=lambda: stored.get(mark))
+
+    def add(row):
+        row.id = uuid4()
+        stored[row.input_fingerprint] = row
+
+    db = Mock(execute=AsyncMock(side_effect=execute), add=Mock(side_effect=add), flush=AsyncMock())
+    monkeypatch.setattr(reports, "PDF_TEMPLATE_VERSION", 2)
+    previous = await reports.snapshot_for(db, intake, profile)
+    previous.pdf_status, previous.pdf_file_id = "ready", uuid4()
+    previous_payload = deepcopy(previous.report)
+    old_file = previous.pdf_file_id
+    assert await reports.snapshot_for(db, intake, profile) is previous
+    monkeypatch.setattr(reports, "PDF_TEMPLATE_VERSION", 3)
+    updated = await reports.snapshot_for(db, intake, profile)
+    assert updated.id != previous.id and updated.input_fingerprint != previous.input_fingerprint
+    assert updated.report["pdf_template_version"] == 3 and updated.pdf_status == "queued"
+    assert previous.report == previous_payload and previous.pdf_file_id == old_file and previous.pdf_status == "ready"
+    assert len(stored) == 2

@@ -16,7 +16,7 @@ from app.config import get_settings
 from app.models.blueprint import BlueprintDelivery, BlueprintSnapshot
 from app.models.bucket import BucketFile, BucketFileAnalysis, BucketShare, BucketUploadLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.services.blueprint_pdf import DEFAULT_BRANDING, render_blueprint_pdf
+from app.services.blueprint_pdf import DEFAULT_BRANDING, PDF_TEMPLATE_VERSION, render_blueprint_pdf
 
 
 def fingerprint(value: dict) -> str:
@@ -361,6 +361,8 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
     except ValidationError:
         brand = BlueprintBrandingSettings()
     report["branding"] = brand.model_dump(mode="json")
+    # New renderer releases create a new immutable PDF even when inputs match.
+    report["pdf_template_version"] = PDF_TEMPLATE_VERSION
     # Evidence changes invalidate the snapshot even before the owner accepts suggested values.
     files = (
         await db.execute(

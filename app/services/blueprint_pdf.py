@@ -16,6 +16,9 @@ INK = (0.12, 0.16, 0.20)
 MUTED = (0.39, 0.43, 0.46)
 LINE = (0.83, 0.86, 0.85)
 GOLD = (0.63, 0.52, 0.34)
+# Increment for any personalized PDF template, layout or copy release.
+PDF_TEMPLATE_VERSION = 2
+
 DEFAULT_BRANDING = {
     "company_name": "Qualified Commercial LLC",
     "address_line1": "275 Huyler St",
