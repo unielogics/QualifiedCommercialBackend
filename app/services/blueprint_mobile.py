@@ -50,15 +50,16 @@ def assessable_answers(intake, answers, evidence):
     else:
         for key in STATEMENT_ANSWER_KEYS:
             sanitized.pop(key, None)
-    if answers.get("tax_input_mode") == "later":
+    tax_mode = answers.get("tax_input_mode")
+    if tax_mode in {"later", "upload"}:
+        # Keep the manual draft for switching back to it. The report uses the selected source only.
+        use_return = tax_mode == "upload" and progress["tax_status"] == "ready"
         for key in ("tax_form", "tax_year", "annual_revenue", "tax_income", "period_months",
-                    "cost_of_goods_sold", "interest", "depreciation", "amortization"):
-            sanitized.pop(key, None)
-    elif progress["tax_status"] == "ready" and answers.get("tax_input_mode") == "upload":
-        for key in ("tax_form", "tax_year", "annual_revenue", "tax_income", "period_months",
-                    "cost_of_goods_sold", "interest", "depreciation", "amortization"):
-            if sanitized.get(key) is None and proposed.get(key) is not None:
+                    "cost_of_goods_sold", "operating_expenses", "interest", "depreciation", "amortization"):
+            if use_return and proposed.get(key) is not None:
                 sanitized[key] = proposed[key]
+            else:
+                sanitized.pop(key, None)
     return sanitized
 
 

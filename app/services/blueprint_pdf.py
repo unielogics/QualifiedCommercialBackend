@@ -680,10 +680,15 @@ def _pdf_accountant(b, report):
                     "El objetivo numérico sigue pendiente. Pida conciliar bancos, libros y declaración, confirmar deuda vigente e identificar mejoras operativas justificables para el próximo año sin declarar."))
     adjustment = report.get("cpa_what_if")
     if adjustment:
-        b.callout(t("Accountant-reviewed what-if", "Alternativa revisada por el contador"),
+        b.callout(t("Tax scenario reported by the owner", "Escenario fiscal comunicado por el titular"),
                   adjustment["reference"] + " · " + adjustment["explanation"] + " · " +
-                  t("Projected profit", "Ganancia proyectada") + " " + money(adjustment["projected_profit"]))
+                  t("Change in projected profit", "Cambio en la ganancia proyectada") + " " + money(adjustment["profit_change"]) + " · " +
+                  t("Scenario profit", "Ganancia del escenario") + " " + money(adjustment["projected_profit"]))
+        b.paragraph(t("Ask your accountant to verify the supporting documentation. This scenario is separate from the base forecast and lending calculations.",
+                      "Pida a su contador que verifique el respaldo. Este escenario va separado del pronóstico base y de los cálculos de financiamiento."), size=8, color=MUTED)
     if report.get("mobile"):
+        b.paragraph(t("Review lawful options for planned purchases and eligible tax elections with your accountant. Compare the effect on cash, projected profit and taxes separately. Keep actual costs in the books and retain the records supporting each option.",
+                      "Revise con su contador las opciones legales para compras previstas y elecciones fiscales aplicables. Compare por separado el efecto en caja, ganancia proyectada e impuestos. Conserve los costos reales en los libros y el respaldo de cada opción."), size=8.5, color=MUTED)
         b.paragraph(t("Prepare a separate post-funding monthly cash plan. Include use of proceeds, expected operating benefit and all continuing payments.",
                       "Prepare una proyección mensual de caja posterior al financiamiento. Incluya el uso de los fondos, el beneficio y los pagos que continúan."))
     conflicts = worksheet.get("conflicts") or []
@@ -784,9 +789,16 @@ def _pdf_forecast(b, report):
              f"{year} " + t("forecast", "pronóstico"), t("Change", "Cambio"), t("Basis / review", "Base / revisión")],
             rows, [141, 83, 87, 65, 148], row_min=26)
     if not reviewed:
+        reasons = {
+            "filed_period": t("Provide the filed business return and its full reporting period that precedes this forecast.", "Agregue la declaración del negocio y el período completo que precede a este pronóstico."),
+            "bank_history_or_books": t("Connect at least three closed months with reconciled receipts, or review three complete months of books. Six months of bank history are preferred.", "Conecte al menos tres meses cerrados con cobros conciliados, o revise tres meses completos de libros. Se prefieren seis meses bancarios."),
+            "revenue_assumptions": t("Confirm sales for the remaining months.", "Confirme las ventas de los meses restantes."),
+            "expense_assumptions": t("Reconcile costs and confirm expense assumptions, including zero amounts when supported.", "Concilie los costos y confirme los supuestos de gastos, incluidos los valores de cero respaldados."),
+        }
+        missing = [reasons[key] for key in forecast.get("missing", []) if key in reasons]
         b.callout(t("Forecast pending", "Pronóstico pendiente"),
-                  t("Review and confirm the period, source records and assumptions in your private playbook. The preparation steps below explain how to complete the forecast.",
-                    "Revise y confirme el período, los documentos y los supuestos en su plan privado. Los pasos explican cómo completar el pronóstico."))
+                  " ".join(missing) if missing else t("Review and confirm the source records and assumptions in your private playbook.",
+                                                       "Revise y confirme documentos y supuestos en su plan privado."))
         return
     months = forecast.get("monthly") or []
     b.new_page(t("How the forecast was built.", "Cómo se construyó el pronóstico."),
