@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -23,12 +23,7 @@ from sqlalchemy import and_, or_, select, text
 
 from app.config import get_settings
 from app.db import SessionLocal
-from app.models.payments import (
-    AchMandate,
-    PaymentFundingSource,
-    PaymentRefund,
-    PaymentTransfer,
-)
+from app.models.payments import PaymentRefund, PaymentTransfer
 from app.services import ach_fee_workflow, payments, plaid_transfer
 
 log = logging.getLogger(__name__)
@@ -61,46 +56,41 @@ class _ProviderContext:
 
 
 async def _provider_context(transfer_id: UUID) -> _ProviderContext | None:
+    settings = get_settings()
+    if not settings.payments_enabled or not plaid_transfer.enabled() or ach_fee_workflow.legal_approval_required():
+        return None
     async with SessionLocal() as db:
         transfer = await db.get(PaymentTransfer, transfer_id)
-        if transfer is None or transfer.status != "submitting":
+        if transfer is None or transfer.status != "submitting" or transfer.plaid_transfer_id:
             return None
-        if transfer.installment_id and not get_settings().private_funding_payments_enabled:
+        if transfer.installment_id and not settings.private_funding_payments_enabled:
             return None
-        source = await db.get(PaymentFundingSource, transfer.funding_source_id)
-        mandate = await db.get(AchMandate, transfer.mandate_id)
-        # Mandate/source/plan eligibility was checked under the transfer row
-        # lock immediately before claim_due_transfers changed this intent from
-        # authorizing to submitting. A later revocation stops future intents,
-        # but cannot claim that this provider handoff was cancelled.
-        if source is None or mandate is None:
+        # An earlier job in this batch, or Link/risk processing, can run past
+        # the date boundary. Read fresh facts immediately before each handoff.
+        source, mandate, blocker = await payments.transfer_dispatch_readiness(db, transfer)
+        if blocker or source is None or mandate is None:
             return None
         if (
-            source.status != "verified"
-            or source.plaid_environment != plaid_transfer.environment()
-            or source.revoked_at is not None
-            or mandate.status != "active"
-            or mandate.revoked_at is not None
-            or not payments._mandate_matches_source(mandate, source)
-            or str(transfer.ach_class).upper() != str(mandate.ach_class).upper()
+            source.plaid_environment != plaid_transfer.environment()
+            or not (source.holder_name or "").strip()
+            or transfer.ach_class != "CCD"
+            or mandate.ach_class != "CCD"
+            or source.ach_class != "CCD"
         ):
             return None
         access_token = plaid_transfer.decrypt_access_token(source.access_token_ciphertext)
         if not access_token or not source.plaid_account_id:
             return None
-        ach_class = str(source.ach_class or mandate.ach_class).strip().lower()
-        if ach_class not in {"ccd", "web"}:
-            return None
         review = (transfer.provider_metadata or {}).get("authorization_review") or {}
         return _ProviderContext(
             transfer_id=transfer.id,
             amount_cents=transfer.amount_cents,
-            ach_class=ach_class,  # type: ignore[arg-type]
+            ach_class="ccd",
             idempotency_key=transfer.idempotency_key,
             attempt_no=transfer.attempt_no,
             account_id=source.plaid_account_id,
             access_token=access_token,
-            legal_name=mandate.payer_name or mandate.typed_name,
+            legal_name=source.holder_name,
             email=mandate.payer_email,
             ip_address=mandate.ip_address,
             user_agent=mandate.user_agent,
@@ -145,6 +135,11 @@ async def _record_authorization(
         await db.commit()
 
 
+async def _still_authorized(context: _ProviderContext, authorization_id: str) -> bool:
+    fresh = await _provider_context(context.transfer_id)
+    return fresh == replace(context, authorization_id=authorization_id, authorization_risk_checked=True)
+
+
 async def _recover_ambiguous_create(
     *,
     context: _ProviderContext,
@@ -161,6 +156,8 @@ async def _recover_ambiguous_create(
         return None
     if recovered:
         return recovered
+    if not await _still_authorized(context, authorization_id):
+        return None
     # Plaid guarantees transfer/create idempotency for an authorization_id.
     # This retry cannot create a second debit and only follows a definitive
     # provider lookup showing no transfer for that authorization.
@@ -311,6 +308,14 @@ async def dispatch_payment_transfers(*, limit: int = 25) -> int:
                         retryable=decision == "user_action_required",
                     )
                     continue
+            if not await _still_authorized(context, authorization_id):
+                await _submission_failed(
+                    context.transfer_id,
+                    code="payment_authorization_changed",
+                    message="The authorized account, date, proof or collection terms changed. Review before collecting.",
+                    retryable=False,
+                )
+                continue
             transfer = await plaid_transfer.create_transfer(
                 access_token=context.access_token,
                 account_id=context.account_id,
@@ -544,7 +549,10 @@ async def enqueue_due_private_installments(*, limit: int = 50) -> int:
     """
 
     settings = get_settings()
-    if not (settings.payments_enabled and settings.private_funding_payments_enabled):
+    if not (
+        settings.payments_enabled and settings.private_funding_payments_enabled
+        and plaid_transfer.enabled() and not ach_fee_workflow.legal_approval_required()
+    ):
         return 0
     async with SessionLocal() as db:
         created = await payments.materialize_due_installment_transfers(

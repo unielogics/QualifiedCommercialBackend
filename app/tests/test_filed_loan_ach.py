@@ -1,8 +1,10 @@
 import sys
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from html import unescape
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -13,8 +15,10 @@ from sqlalchemy import select
 from app.enums import Role
 from app.models.application_profile import ApplicationProfile
 from app.models.application_terms import ApplicationTermSheet
+from app.models.bucket import BucketFile
 from app.models.client import Client
 from app.models.coverage_closing import CoverageClosing
+from app.models.message_send import MessageSend
 from app.models.payments import (
     AchMandate,
     ActualFundingConfirmation,
@@ -26,7 +30,7 @@ from app.models.payments import (
     ServicingInstallment,
 )
 from app.models.servicing_contract import ServicingContract
-from app.services import ach_authorization, payments
+from app.services import ach_authorization, payment_processing, payments, plaid_transfer
 from app.services import filed_loan_ach as filed
 from app.services.servicing_funding import plan_confirmation
 from app.tests._sqlite_schema import sqlite_session, sqlite_template
@@ -34,9 +38,6 @@ from app.tests._sqlite_schema import sqlite_session, sqlite_template
 
 @pytest.fixture(scope="module")
 def template(tmp_path_factory):
-    # Register the foreign-key target of the mandate proof delivery record.
-    from app.models import message_send  # noqa: F401
-
     return sqlite_template(tmp_path_factory, "filed_schedule")
 
 
@@ -223,7 +224,7 @@ def affirmation(view, contract, authority):
 
 
 async def test_filed_agreement_requires_review_and_separate_current_borrower_consent(
-    template, tmp_path
+    template, tmp_path, monkeypatch
 ):
     actor = SimpleNamespace(id=uuid4(), role=Role.LOAN_EXEC)
     async with sqlite_session(template, tmp_path) as db:
@@ -296,6 +297,13 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
             status="verified",
             owner_type="business",
             ach_class="CCD",
+            holder_name=plan.schedule_snapshot["borrower_name"],
+            plaid_account_id="business-checking",
+            plaid_item_id="test-item",
+            plaid_environment="sandbox",
+            access_token_ciphertext="test-only",
+            account_mask="1234",
+            account_subtype="checking",
             metadata_json={
                 "business_account_attestation": {
                     "attested": True,
@@ -307,6 +315,12 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
         db.add(source)
         await db.flush()
         signed_source = payments._funding_source_snapshot(source)
+        text = ach_authorization.private_schedule_authorization_text(
+            total_amount_cents=plan.total_amount_cents,
+            account_subtype=source.account_subtype,
+            account_mask=source.account_mask,
+            business_name=source.holder_name,
+        )
         mandate = AchMandate(
             id=uuid4(),
             application_profile_id=profile.id,
@@ -316,6 +330,14 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
             ach_class="CCD",
             authorized_amount_cents=plan.total_amount_cents,
             authorization_text_version="test-fixed",
+            authorization_type="fixed_business_ccd",
+            authorization_text_snapshot=text,
+            authorization_text_sha256=sha256(text.encode()).hexdigest(),
+            signer_session_id=str(uuid4()),
+            certificate_bucket_file_id=uuid4(),
+            certificate_s3_key="test-proof.pdf",
+            certificate_sha256="b" * 64,
+            payer_email="test@example.com",
             obligation_sha256=plan.schedule_sha256,
             signed_at=datetime.now(UTC),
             funding_source_snapshot=signed_source,
@@ -323,7 +345,30 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
             typed_name="Test Payer",
             payer_name="Test Payer",
         )
-        db.add(mandate)
+        mandate.signature_sha256 = ach_authorization.signature_hash(
+            typed_name=mandate.typed_name, obligation_sha256=mandate.obligation_sha256,
+            signed_at=mandate.signed_at, ip_address=mandate.ip_address,
+        )
+        artifact = BucketFile(
+            id=mandate.certificate_bucket_file_id, bucket_id=uuid4(), file_name="test-proof.pdf",
+            retention_class="ach_authorization_proof", source_entity_type="ach_mandate",
+            source_entity_id=mandate.id, content_hash=mandate.certificate_sha256,
+            s3_key=mandate.certificate_s3_key, status="uploaded",
+        )
+        db.add_all([mandate, artifact])
+        await db.flush()
+        with pytest.raises(HTTPException, match="delivery"):
+            await payments.activate_private_plan(
+                db, plan_id=plan.id, expected_record_version=plan.record_version, actor=actor
+            )
+        proof = MessageSend(
+            id=uuid4(), channel="email", context="ach_mandate_proof",
+            template_key=f"ach_mandate_proof_{mandate.id}", profile_id=profile.id,
+            status="sent", to_email=mandate.payer_email,
+        )
+        db.add(proof)
+        mandate.proof_copy_message_send_id = proof.id
+        mandate.proof_copy_sent_at = datetime.now(UTC)
         await db.flush()
         assert (
             await payments.activate_private_plan(
@@ -336,6 +381,20 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
             )
             is None
         )
+        proof.status = "bounced"
+        assert await payments._private_plan_runtime_blocker(
+            db, plan=plan, mandate=mandate, source=source
+        )
+        proof.status = "sent"
+        artifact.content_hash = "1" * 64
+        assert not await payments._mandate_proof_accepted(db, mandate)
+        artifact.content_hash = mandate.certificate_sha256
+        proof.to_email = "different@example.com"
+        assert not await payments._mandate_proof_accepted(db, mandate)
+        proof.to_email = mandate.payer_email
+        source.plaid_account_id = "another-account-same-mask"
+        assert not payments._mandate_matches_source(mandate, source)
+        source.plaid_account_id = "business-checking"
         mandate.obligation_sha256 = "f" * 64
         assert await payments._private_plan_runtime_blocker(
             db, plan=plan, mandate=mandate, source=source
@@ -345,8 +404,72 @@ async def test_filed_agreement_requires_review_and_separate_current_borrower_con
         assert await payments._private_plan_runtime_blocker(
             db, plan=plan, mandate=mandate, source=source
         )
+        authority.status = "active"
+        monkeypatch.setattr(payments, "_firm_today", lambda: bound[0].due_date)
+        assert await payments.materialize_due_installment_transfers(db) == 1
+        assert await payments.materialize_due_installment_transfers(db) == 0
+        transfer = (await db.scalars(select(PaymentTransfer))).one()
+        transfer.amount_cents += 1
+        assert (await payments.transfer_dispatch_readiness(db, transfer))[2]
+        transfer.amount_cents -= 1
+        monkeypatch.setattr(payments, "_firm_today", lambda: bound[0].due_date + timedelta(days=1))
+        assert "date" in (await payments.transfer_dispatch_readiness(db, transfer))[2]
+        monkeypatch.setattr(payments, "_firm_today", lambda: bound[0].due_date)
+
+        @asynccontextmanager
+        async def local_session():
+            yield db
+
+        monkeypatch.setattr(payment_processing, "SessionLocal", local_session)
+        monkeypatch.setattr(payment_processing, "get_settings", lambda: SimpleNamespace(
+            payments_enabled=True, private_funding_payments_enabled=True,
+        ))
+        monkeypatch.setattr(plaid_transfer, "enabled", lambda: True)
+        monkeypatch.setattr(plaid_transfer, "environment", lambda: "sandbox")
+        monkeypatch.setattr(plaid_transfer, "decrypt_access_token", lambda _: "test-account")
+        risk = AsyncMock(return_value={"id": "test-auth", "decision": "approved"})
+        create = AsyncMock(return_value={"id": "test-transfer", "status": "pending"})
+        monkeypatch.setattr(plaid_transfer, "create_authorization", risk)
+        monkeypatch.setattr(plaid_transfer, "create_transfer", create)
+        assert await payment_processing.dispatch_payment_transfers() == 1
+        assert await payment_processing.dispatch_payment_transfers() == 0
+        assert risk.await_args.kwargs["legal_name"] == source.holder_name
+        assert risk.await_args.kwargs["ach_class"] == "ccd"
+        assert create.await_count == risk.await_count == 1
+        assert transfer.provider_metadata["authorization_review"]["risk_check_passed"] is True
+        for number, event in enumerate(("posted", "settled", "funds_available", "returned"), 1):
+            await payments.apply_plaid_transfer_event(
+                db, {"event_id": str(number), "event_type": event, "transfer_id": "test-transfer"},
+            )
+        assert plan.status == "paused" and transfer.status == "returned"
+        await payments.record_transfer_submission(
+            db, transfer_id=transfer.id, plaid_transfer_id="test-transfer",
+            plaid_authorization_id="test-auth", provider_status="pending",
+        )
+        assert transfer.status == "returned"
         loan.refinanced_by_id = uuid4()
         assert not await filed.is_current(db, plan)
+
+
+async def test_scheduler_never_batches_missed_dates_or_pulls_future_installments(template, tmp_path, monkeypatch):
+    async with sqlite_session(template, tmp_path) as db:
+        profile, _, loan, contract, authority, _ = await file_and_loan(db)
+        preview = await filed.preview(db, loan, profile)
+        plan = await filed.prepare(
+            db, loan, profile, affirmation(preview, contract, authority),
+            SimpleNamespace(id=uuid4(), role=Role.LOAN_EXEC),
+        )
+        plan.status = "active"
+        first, second = (await db.scalars(
+            select(PaymentInstallment).order_by(PaymentInstallment.sequence)
+        )).all()
+        assert await payments.materialize_due_installment_transfers(db, through_date=second.due_date) == 0
+        assert plan.status == "active" and first.status == "scheduled"
+        monkeypatch.setattr(payments, "_firm_today", lambda: second.due_date)
+        assert await payments.materialize_due_installment_transfers(db) == 0
+        assert plan.status == "paused" and first.status == "action_required"
+        assert second.status == "scheduled"
+        assert not (await db.scalars(select(PaymentTransfer))).all()
 
 
 async def test_unusable_agreement_and_stale_schedule_are_rejected(template, tmp_path):

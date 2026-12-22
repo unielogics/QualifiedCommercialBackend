@@ -521,6 +521,7 @@ async def test_new_one_time_signature_uses_exact_savings_terms_and_trusted_forwa
     source = SimpleNamespace(
         id=uuid4(), application_profile_id=profile.id, status="verified", revoked_at=None,
         owner_type="business", ach_class="CCD", account_mask=mask, account_subtype=subtype,
+        holder_name=None,
         metadata_json={"business_account_attestation": {
             "attested": True, "attested_at": "recorded", "room_link_id": str(link.id),
         }},
@@ -581,6 +582,8 @@ async def test_new_one_time_signature_uses_exact_savings_terms_and_trusted_forwa
     signed = create_mandate.await_args.kwargs
     assert signed["ip_address"] == "203.0.113.9"
     assert signed["payload"].payer_email == "payer@example.com"
+    assert signed["payload"].payer_name == "Example Officer"
+    assert source.holder_name == "Example Business"
     assert signed["payload"].authorization_text_sha256 == accepted_hash
     assert signed["payload"].authorization_text_snapshot == accepted_terms
     assert "business savings account ending 6789" in accepted_terms
