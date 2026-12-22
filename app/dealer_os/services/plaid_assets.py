@@ -27,7 +27,7 @@ from app.dealer_os.models import (
 from app.models.application_profile import PlaidAssetReport
 from app.services import plaid_lifecycle, plaid_policy
 
-from . import buckets_link, plaid_client
+from . import bank_consent, buckets_link, plaid_cadence, plaid_client
 from .accounts import match_or_create_account
 from .audit import log_action
 from .extract import _persist_plan, apply_extraction, load_active_rules, store_document_bytes
@@ -35,7 +35,6 @@ from .extract import _persist_plan, apply_extraction, load_active_rules, store_d
 logger = logging.getLogger(__name__)
 
 DEFAULT_ASSET_REPORT_DAYS = 210
-ASSET_REPORT_REFRESH_DAYS = 30
 _NSF_TERMS = (
     "non-sufficient",
     "nonsufficient",
@@ -338,15 +337,36 @@ async def ensure_asset_report(
     dealer_id: UUID,
     trigger_id: UUID,
     days_requested: int = DEFAULT_ASSET_REPORT_DAYS,
+    automatic: bool = False,
 ) -> tuple[PlaidAssetReport, bool]:
-    """Return a current report or create one for all active production Items."""
-    await db.get(DealerBusiness, dealer_id, with_for_update=True)
+    """Reuse per-bank coverage, grouping only banks due for the same interval.
+
+    The owner lock serializes different connection workers. A new bank, a
+    statement callback or another bank's daily schedule must not cause a
+    second metered order for an already covered connection.
+    """
+    owner = await db.get(DealerBusiness, dealer_id, with_for_update=True, populate_existing=True)
+    grant = await bank_consent.state(db, dealer_id)
+    if (
+        not owner or not plaid_policy.from_owner(owner).assets_enabled
+        or (automatic and (owner.archived_at or owner.is_training))
+        or not grant.granted
+        or "assets" not in plaid_policy.products_for_consent(grant.version, grant.product_scope)
+    ):
+        raise plaid_client.PlaidUnavailable("Authorize Plaid Assets before collecting activity")
+    now = _now()
     items = list(
         (
             await db.execute(
                 select(DealerPlaidItem).where(
                     DealerPlaidItem.dealer_id == dealer_id,
-                    or_(DealerPlaidItem.id == trigger_id, DealerPlaidItem.auto_refresh.is_(True)),
+                    or_(
+                        DealerPlaidItem.id == trigger_id,
+                        and_(
+                            DealerPlaidItem.auto_refresh.is_(True),
+                            DealerPlaidItem.next_activity_at <= now,
+                        ),
+                    ),
                     or_(
                         DealerPlaidItem.status == "active",
                         and_(
@@ -356,7 +376,8 @@ async def ensure_asset_report(
                         ),
                     ),
                     DealerPlaidItem.environment == plaid_client.environment(),
-                )
+                    DealerPlaidItem.encrypted_access_token.is_not(None),
+                ).execution_options(populate_existing=True)
             )
         ).scalars().all()
     )
@@ -364,12 +385,48 @@ async def ensure_asset_report(
         raise plaid_client.PlaidUnavailable("Connect at least one healthy production bank first")
     items = [
         item for item in items if "assets" in plaid_policy.item_products(item)
+        and "assets" not in plaid_policy.unavailable_products(item)
         and item.update_mode_reason != plaid_policy.NO_BANK_ACCOUNTS
     ]
-    if not items:
+    trigger = next((row for row in items if row.id == trigger_id), None)
+    if trigger is None or (automatic and not trigger.auto_refresh):
         raise plaid_client.PlaidUnavailable(
             "Authorize Plaid Assets on at least one connected bank first"
         )
+    if trigger.refresh_cadence != "monthly" and not grant.monitoring_authorized:
+        raise plaid_client.PlaidUnavailable("The client must authorize more frequent monitoring")
+    items = [item for item in items if item.refresh_cadence == trigger.refresh_cadence]
+    latest: dict[str, PlaidAssetReport] = {}
+    # Include old in-flight reports. Completion/removal is handled by the
+    # dedicated recovery job, never by ordering a duplicate report.
+    reports = await db.scalars(
+        select(PlaidAssetReport)
+        .where(
+            PlaidAssetReport.dealer_id == dealer_id,
+            PlaidAssetReport.environment == plaid_client.environment(),
+            PlaidAssetReport.removed_at.is_(None),
+            or_(
+                PlaidAssetReport.ingested_at.is_not(None),
+                PlaidAssetReport.provider_removal_requested_at.is_(None),
+            ),
+            or_(
+                PlaidAssetReport.created_at >= now - timedelta(days=32),
+                PlaidAssetReport.status.in_(("pending", "ready", "ingest_error")),
+            ),
+        )
+        .order_by(PlaidAssetReport.created_at.desc(), PlaidAssetReport.id.desc())
+    )
+    for report in reports:
+        for source in report.source_item_ids or []:
+            latest.setdefault(str(source), report)
+    fresh = {
+        source: report for source, report in latest.items()
+        if report.status in {"ready", "ingest_error", "pending"}
+        or plaid_cadence.next_activity(report.created_at, trigger.refresh_cadence) > now
+    }
+    if str(trigger_id) in fresh:
+        return fresh[str(trigger_id)], False
+    items = [item for item in items if str(item.id) not in fresh]
     # A failed Statements pull (for example, an unentitled product) used to
     # mark an otherwise valid Item `error`. Assets may safely retry those
     # token-bearing Items. Login/revocation errors carry update_mode_reason or
@@ -378,34 +435,6 @@ async def ensure_asset_report(
         if item.status == "error":
             item.status = "active"
             item.error = None
-    source_ids = sorted(str(item.id) for item in items)
-    latest = (
-        await db.execute(
-            select(PlaidAssetReport)
-            .where(
-                PlaidAssetReport.dealer_id == dealer_id,
-                PlaidAssetReport.environment == plaid_client.environment(),
-                PlaidAssetReport.removed_at.is_(None),
-                or_(PlaidAssetReport.ingested_at.is_not(None), PlaidAssetReport.provider_removal_requested_at.is_(None)),
-            )
-            .order_by(PlaidAssetReport.created_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if latest is not None and sorted(latest.source_item_ids or []) == source_ids:
-        age = _now() - latest.created_at
-        if latest.status in {"ready", "ingest_error"}:
-            return latest, False
-        if latest.status == "pending":
-            return latest, False
-        if (
-            latest.status == "ingested"
-            and age < timedelta(days=ASSET_REPORT_REFRESH_DAYS)
-        ):
-            return latest, False
-        if latest.status == "error" and age < timedelta(days=ASSET_REPORT_REFRESH_DAYS):
-            return latest, False
-
     report = await plaid_lifecycle.create_asset_report(
         db,
         items=items,

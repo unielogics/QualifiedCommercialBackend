@@ -547,6 +547,7 @@ from .services import (
     sms_consent as sms_consent_svc,
     mca_readiness as mca_svc,
     payment_timing,
+    plaid_cadence,
     plaid_client,
     plaid_sync,
     refinance as refinance_svc,
@@ -17642,6 +17643,10 @@ def _dealer_plaid_item_read(
         update_mode_reason=item.update_mode_reason,
         update_mode_account_selection=item.update_mode_account_selection,
         auto_refresh=item.auto_refresh,
+        refresh_cadence=item.refresh_cadence or "monthly",
+        last_activity_at=item.last_activity_at,
+        next_activity_at=item.next_activity_at,
+        next_statement_at=item.next_statement_at,
         last_pulled_at=item.last_pulled_at,
         next_refresh_at=item.next_refresh_at,
         created_at=item.created_at,
@@ -17657,6 +17662,32 @@ def _dealer_plaid_item_read(
     )
 
 
+def _audit_consent_read(
+    cs: bank_consent.ConsentState, products: list[str], granted: bool,
+) -> BankConsentState:
+    standard = bank_consent.disclosure(products)
+    monitoring = bank_consent.disclosure(products, monitoring=True) if "assets" in products else {}
+    # A legacy Assets-only client can opt in without adding PDF permission,
+    # even when the file now offers Statements as an additional product.
+    upgrade = {}
+    if (
+        monitoring and "statements" in products and cs.granted
+        and plaid_policy.products_for_consent(cs.version, cs.product_scope) == ["assets"]
+    ):
+        upgrade = bank_consent.disclosure(["assets"], monitoring=True)
+    return BankConsentState(
+        granted=granted, version=cs.version, at=cs.at, consenter_name=cs.consenter_name,
+        disclosure_version=str(standard["version"]), disclosure_text=str(standard["text"]),
+        product_scope=list(cs.product_scope),
+        monitoring_disclosure_text=monitoring.get("text"),
+        monitoring_disclosure_hash=monitoring.get("hash"),
+        monitoring_product_scope=monitoring.get("product_scope", []),
+        monitoring_upgrade_text=upgrade.get("text"),
+        monitoring_upgrade_hash=upgrade.get("hash"),
+        monitoring_authorized=bool(monitoring and cs.monitoring_authorized),
+    )
+
+
 async def _dealer_plaid_state(
     db: AsyncSession, dealer: DealerBusiness
 ) -> PlaidStateRead:
@@ -17664,7 +17695,6 @@ async def _dealer_plaid_state(
     items = await _plaid_items(db, dealer.id)
     months = await _plaid_statement_months_by_item(db, dealer.id)
     consent_state = await bank_consent.state(db, dealer.id)
-    disclosure = bank_consent.disclosure(policy.selected_products)
     consent_granted = await bank_consent.has_consent(
         db, dealer.id, policy.selected_products
     )
@@ -17679,15 +17709,7 @@ async def _dealer_plaid_state(
     return PlaidStateRead(
         enabled=plaid_client.enabled(),
         environment=plaid_client.environment(),
-        consent=BankConsentState(
-            granted=consent_granted,
-            version=consent_state.version,
-            at=consent_state.at,
-            consenter_name=consent_state.consenter_name,
-            disclosure_version=str(disclosure["version"]),
-            disclosure_text=str(disclosure["text"]),
-            product_scope=list(consent_state.product_scope),
-        ),
+        consent=_audit_consent_read(consent_state, policy.selected_products, consent_granted),
         items=rows,
         assets_enabled=policy.assets_enabled,
         statements_enabled=policy.statements_enabled,
@@ -17944,6 +17966,15 @@ async def grant_bank_consent(
     """
     require_dealer(user)
     dealer = await resolve_dealer_scope(db, user, dealer_id)
+    await _lock_dealer_related_writes(db, dealer.id)
+    await db.refresh(dealer)
+    products = plaid_policy.from_owner(dealer).selected_products
+    current = await bank_consent.state(db, dealer.id)
+    already_granted = await bank_consent.has_consent(db, dealer.id, products)
+    offer = _audit_consent_read(current, products, already_granted)
+    upgrade_only = bool(
+        offer.monitoring_upgrade_hash and payload.monitoring_disclosure_hash == offer.monitoring_upgrade_hash
+    )
     try:
         await bank_consent.record(
             db,
@@ -17954,7 +17985,8 @@ async def grant_bank_consent(
             user_agent=request.headers.get("user-agent"),
             captured_by_user_id=user.id,
             captured_by_name=user.name,
-            product_scope=plaid_policy.from_owner(dealer).selected_products,
+            product_scope=["assets"] if upgrade_only else products,
+            monitoring_disclosure_hash=payload.monitoring_disclosure_hash,
         )
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
@@ -17965,20 +17997,19 @@ async def grant_bank_consent(
         "plaid.consent.client",
         "dealer",
         entity_id=dealer.id,
-        after={"via": "authenticated_client", "consenter_name": payload.consenter_name},
+        after={
+            "via": "authenticated_client", "consenter_name": payload.consenter_name,
+            "monitoring": bool(payload.monitoring_disclosure_hash),
+        },
     )
     await db.commit()
-    for item in await _plaid_items(db, dealer.id):
-        if item.status == "active":
-            background.add_task(_background_plaid_first_sync, item.id)
+    # A frequency-only permission change is not a request for billable bank data.
+    if not already_granted and not upgrade_only:
+        for item in await _plaid_items(db, dealer.id):
+            if item.auto_refresh and item.status == "active":
+                background.add_task(_background_plaid_first_sync, item.id)
     cs = await bank_consent.state(db, dealer.id)
-    d = bank_consent.disclosure(plaid_policy.from_owner(dealer).selected_products)
-    return BankConsentState(
-        granted=cs.granted, version=cs.version, at=cs.at,
-        consenter_name=cs.consenter_name,
-        disclosure_version=str(d["version"]), disclosure_text=str(d["text"]),
-        product_scope=list(cs.product_scope),
-    )
+    return _audit_consent_read(cs, products, cs.granted and set(products) <= set(cs.product_scope))
 
 
 @router.delete("/dealers/{dealer_id}/bank-consent", response_model=BankConsentState)
@@ -19309,12 +19340,7 @@ async def _background_plaid_first_sync(
 
     try:
         async with SessionLocal() as db:
-            item = (
-                await db.execute(select(DealerPlaidItem).where(DealerPlaidItem.id == item_pk))
-            ).scalar_one_or_none()
-            if item is not None:
-                await plaid_sync.sync_item(db, item, scheduled=scheduled)
-                await db.commit()
+            await plaid_sync.run_item(db, item_pk, scheduled=scheduled)
     except Exception:
         logger.exception("dealer-os plaid: first sync failed for %s", item_pk)
 
@@ -19388,7 +19414,7 @@ async def plaid_patch(
             status.HTTP_403_FORBIDDEN,
             "Only the client may select the main operating bank",
         )
-    if payload.auto_refresh is not None and user.role != Role.SUPER_ADMIN:
+    if (payload.auto_refresh is not None or payload.refresh_cadence is not None) and user.role != Role.SUPER_ADMIN:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             "Only a super admin may change automatic bank refresh",
@@ -19399,13 +19425,38 @@ async def plaid_patch(
         await db.execute(
             select(DealerPlaidItem).where(
                 DealerPlaidItem.id == item_pk, DealerPlaidItem.dealer_id == dealer.id
-            )
+            ).with_for_update()
         )
     ).scalar_one_or_none()
     if item is None or item.status == "removed" or item.environment != plaid_client.environment():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Bank connection not found for this client")
     if item.status == "revoked":
         raise HTTPException(status.HTTP_409_CONFLICT, "Reconnect this bank before updating it")
+    if payload.refresh_cadence is not None and payload.refresh_cadence != item.refresh_cadence:
+        if dealer.archived_at or dealer.is_training:
+            raise HTTPException(status.HTTP_409_CONFLICT, "Choose an active Audit file")
+        if payload.refresh_cadence != "monthly":
+            policy = plaid_policy.from_owner(dealer)
+            grant = await bank_consent.state(db, dealer.id)
+            if not grant.monitoring_authorized:
+                raise HTTPException(
+                    status.HTTP_409_CONFLICT,
+                    "The client must first authorize more frequent bank activity checks in Audit.",
+                )
+            if (
+                not policy.assets_enabled or "assets" not in plaid_policy.item_products(item)
+                or "assets" in plaid_policy.unavailable_products(item)
+                or item.update_mode_reason == plaid_policy.NO_BANK_ACCOUNTS
+                or item.status != "active" or not item.encrypted_access_token
+            ):
+                raise HTTPException(status.HTTP_409_CONFLICT, "Connect and authorize Plaid Assets first")
+        before = item.refresh_cadence
+        plaid_cadence.change_cadence(item, payload.refresh_cadence, datetime.now(timezone.utc))
+        await log_action(
+            db, dealer.id, user, "plaid.refresh_cadence", "plaid_item", entity_id=item.id,
+            before={"refresh_cadence": before},
+            after={"refresh_cadence": item.refresh_cadence, "next_activity_at": item.next_activity_at},
+        )
     if payload.auto_refresh is not None:
         item.auto_refresh = payload.auto_refresh
         if payload.auto_refresh and item.next_refresh_at is None and item.status == "active":

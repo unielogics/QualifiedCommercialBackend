@@ -38,6 +38,7 @@ from app.models.application_profile import (
 from app.services import plaid_lifecycle, plaid_policy
 
 from ..models import DealerBusiness, DealerPlaidItem
+from . import plaid_cadence
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,8 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
         item.auto_refresh = False
         item.is_primary_operating = False
         item.next_refresh_at = None
+        if isinstance(item, DealerPlaidItem):
+            item.next_activity_at = item.next_statement_at = None
         item.statements_refresh_state = None
         item.statements_refresh_requested_at = None
         # The token cannot be used after revocation, and keeping bank
@@ -249,6 +252,9 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
             # Due immediately — the scheduler tick picks it up and does the
             # actual pull, so the webhook stays fast and this stays idempotent.
             item.next_refresh_at = _now()
+            if isinstance(item, DealerPlaidItem):
+                item.next_statement_at = item.next_refresh_at
+                plaid_cadence.update_deadline(item)
             if getattr(item, "update_mode_reason", None) != plaid_policy.NO_BANK_ACCOUNTS:
                 item.error = None
             item.statements_refresh_state = "ready"
@@ -256,6 +262,9 @@ async def handle(db: AsyncSession, payload: dict[str, Any]) -> str:
         item.error = "Plaid could not extract statements from this connection."
         item.statements_refresh_state = "failed"
         item.next_refresh_at = _now() + timedelta(days=1)
+        if isinstance(item, DealerPlaidItem):
+            item.next_statement_at = item.next_refresh_at
+            plaid_cadence.update_deadline(item)
         return "refresh failed"
 
     logger.info("plaid webhook: unhandled %s/%s for item %s", wtype, code, item_id)

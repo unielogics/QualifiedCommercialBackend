@@ -17,6 +17,7 @@ from app.lead_types import (
     normalize_lead_type,
 )
 from app.schemas.booking_settings import UserBookingSettingsRead
+from app.dealer_os.services.plaid_cadence import RefreshCadence
 
 
 class ORM(BaseModel):
@@ -3075,6 +3076,10 @@ class PlaidItemRead(ORM):
     update_mode_reason: str | None = None
     update_mode_account_selection: bool = False
     auto_refresh: bool = True
+    refresh_cadence: RefreshCadence = "monthly"
+    last_activity_at: datetime | None = None
+    next_activity_at: datetime | None = None
+    next_statement_at: datetime | None = None
     last_pulled_at: datetime | None = None
     next_refresh_at: datetime | None = None
     created_at: datetime
@@ -3091,6 +3096,7 @@ class PlaidItemRead(ORM):
 
 class PlaidItemPatch(BaseModel):
     auto_refresh: bool | None = None
+    refresh_cadence: RefreshCadence | None = None
     is_primary_operating: bool | None = None
 
 
@@ -3105,6 +3111,12 @@ class BankConsentState(BaseModel):
     # sends back only the fact of agreement, never the text.
     disclosure_version: str = ""
     disclosure_text: str = ""
+    monitoring_disclosure_text: str | None = None
+    monitoring_disclosure_hash: str | None = None
+    monitoring_product_scope: list[str] = Field(default_factory=list)
+    monitoring_upgrade_text: str | None = None
+    monitoring_upgrade_hash: str | None = None
+    monitoring_authorized: bool = False
     product_scope: list[str] = []
 
 
@@ -3118,6 +3130,7 @@ class BankConsentGrant(BaseModel):
 
     consenter_name: str = Field(min_length=2, max_length=160)
     method: str = Field(default="self_web", max_length=24)
+    monitoring_disclosure_hash: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class RoomBankConsentGrant(BankConsentGrant):

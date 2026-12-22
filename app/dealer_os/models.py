@@ -1232,7 +1232,13 @@ class DealerPlaidItem(TimestampMixin, Base):
     """
 
     __tablename__ = "dos_plaid_items"
-    __table_args__ = (Index("ix_dos_plaid_items_dealer", "dealer_id"),)
+    __table_args__ = (
+        Index("ix_dos_plaid_items_dealer", "dealer_id"),
+        CheckConstraint(
+            "refresh_cadence IN ('daily','every_3_days','every_5_days','weekly','biweekly','monthly')",
+            name="ck_dos_plaid_refresh_cadence",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = _pk()
     dealer_id: Mapped[uuid.UUID] = mapped_column(
@@ -1249,8 +1255,12 @@ class DealerPlaidItem(TimestampMixin, Base):
     error: Mapped[str | None] = mapped_column(Text)
     last_pulled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_refresh_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    # 0128: super-admin controls — pause/resume the 30-day cycle; the
-    # connected accounts' names + last-4 for the row label.
+    # A connection is a Plaid Item, possibly containing multiple bank accounts.
+    refresh_cadence: Mapped[str] = mapped_column(String(16), default="monthly", server_default="monthly")
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    next_statement_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    sync_claim_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     auto_refresh: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     accounts_label: Mapped[str | None] = mapped_column(String(200))
     is_primary_operating: Mapped[bool] = mapped_column(

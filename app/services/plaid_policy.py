@@ -193,7 +193,7 @@ def products_for_consent(version: str | None, scope: Iterable[object] | None) ->
     from app.dealer_os.services import bank_consent
 
     products = _clean_products(scope)
-    if version == bank_consent.BANK_DISCLOSURE_VERSION:
+    if version in {bank_consent.BANK_DISCLOSURE_VERSION, bank_consent.MONITORING_VERSION}:
         return products
     if version == "2026-08-24-assets-v1":
         return [product for product in products if product == "assets"]

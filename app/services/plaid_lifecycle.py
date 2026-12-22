@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.dealer_os.models import DealerBusiness, DealerDocument, DealerPlaidItem
-from app.dealer_os.services import plaid_client
+from app.dealer_os.services import plaid_cadence, plaid_client
 from app.models.application_profile import (
     ApplicationPlaidItem,
     ApplicationProfile,
@@ -254,7 +254,12 @@ def record_asset_delivery(
             item.error = report.error
             continue
         item.last_pulled_at = now
-        if item.auto_refresh and not item.statements_refresh_state and not item.error:
+        if isinstance(item, DealerPlaidItem):
+            item.last_activity_at = now
+            if item.auto_refresh:
+                item.next_activity_at = plaid_cadence.next_activity(now, item.refresh_cadence)
+                plaid_cadence.update_deadline(item)
+        elif item.auto_refresh and not item.statements_refresh_state and not item.error:
             item.next_refresh_at = now + timedelta(days=plaid_client.REFRESH_EVERY_DAYS)
     queue_report_cleanup(report)
 
@@ -382,7 +387,7 @@ async def report_pdf(db: AsyncSession, report: PlaidAssetReport) -> bytes:
 async def cleanup_asset_reports(*, limit: int = 25) -> int:
     """Retry provider removal only after the ingestion transaction committed.
 
-    Remote deletion does not expire ingested evidence or its 30-day freshness.
+    Remote deletion does not expire ingested evidence or its scheduled freshness.
     Reports that ever reached ready/ingested remain archive-gated even when a
     legacy path already changed their current status to removed.
     """
@@ -464,6 +469,8 @@ async def disconnect_item(
     item.auto_refresh = False
     item.is_primary_operating = False
     item.next_refresh_at = None
+    if isinstance(item, DealerPlaidItem):
+        item.next_activity_at = item.next_statement_at = None
     item.update_mode_reason = None
     item.update_mode_account_selection = False
 

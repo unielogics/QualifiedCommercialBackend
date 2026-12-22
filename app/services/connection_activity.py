@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.dealer_os.models import DealerBusiness, DealerPlaidItem
 from app.dealer_os.services import plaid_client
+from app.dealer_os.services.plaid_cadence import RefreshCadence
 from app.enums import Role
 from app.models.application_profile import ApplicationPlaidItem, ApplicationProfile
 from app.models.bucket import Bucket
@@ -23,7 +24,7 @@ from app.models.connection_event import ConnectionEvent
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.models.user_access import UserProductAccess
-from app.services import plaid_monitoring
+from app.services import plaid_monitoring, plaid_policy
 from app.services.plaid_monitoring import _evidence_dates, _summarize, _utc
 from app.services.prospect_outreach import is_suppressed, valid_email
 
@@ -90,6 +91,9 @@ class Connection(_Business):
     status: Literal["active", "pending", "reconnect", "error", "overdue", "paused", "disconnected", "not_connected"]
     reason: str | None = None
     auto_refresh: bool = False
+    refresh_cadence: RefreshCadence | None = None
+    next_activity_at: datetime | None = None
+    next_statement_at: datetime | None = None
     connected_at: datetime | None = None
     last_change_at: datetime | None = None
     last_updated_at: datetime | None = None
@@ -228,11 +232,17 @@ def _connection(owner, item, reports, last_change, enabled, now) -> Connection:
         reason = _REASONS["user_permission_revoked"] if item.status == "revoked" else _HEALTH[status]
     receipt = max(_evidence_dates(item, attributed), default=None)
     latest = state.latest_report_status or (supplied[0].status if supplied else None)
+    allowed = set.intersection(*plaid_monitoring._products(item)) if not disconnected else set()
+    if item.update_mode_reason == plaid_policy.NO_BANK_ACCOUNTS:
+        allowed.discard("assets")
     times = [item.created_at, item.updated_at, last_change, item.last_pulled_at, item.last_webhook_at,
              item.revoked_at, receipt, *(r.updated_at for r in supplied)]
     return Connection(
         **owner.model_dump(), item_id=item.id, institution_name=_clean(item.institution_name),
         status=status, reason=reason, auto_refresh=bool(item.auto_refresh and not disconnected),
+        refresh_cadence=item.refresh_cadence if "assets" in allowed else None,
+        next_activity_at=_utc(item.next_activity_at) if state.next_refresh_at and "assets" in allowed else None,
+        next_statement_at=_utc(item.next_statement_at) if state.next_refresh_at and "statements" in allowed else None,
         connected_at=_utc(item.created_at), last_change_at=_utc(last_change),
         last_updated_at=max(_utc(t) for t in times if t), last_sync_at=_utc(item.last_pulled_at),
         last_webhook_at=_utc(item.last_webhook_at), last_evidence_at=receipt,

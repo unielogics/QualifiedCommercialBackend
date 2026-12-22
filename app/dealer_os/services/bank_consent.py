@@ -47,10 +47,12 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import DealerBankConsent
+from ..models import DealerBankConsent, DealerPlaidItem
+from . import plaid_cadence
 
 __all__ = [
     "BANK_DISCLOSURE_VERSION",
+    "MONITORING_VERSION",
     "BANK_CONSENT_METHODS",
     "disclosure",
     "has_consent",
@@ -62,6 +64,7 @@ __all__ = [
 # Bump on ANY wording change. Separate from SMS_DISCLOSURE_VERSION — they are
 # different disclosures and sharing a counter would misdate one of them.
 BANK_DISCLOSURE_VERSION = "2026-09-02-products-v1"
+MONITORING_VERSION = "2026-12-22-monitor-v1"
 _LEGACY_ASSETS_VERSION = "2026-08-24-assets-v1"
 
 # How the consent was taken. `rep_attested` exists because a rep sometimes sits
@@ -79,9 +82,20 @@ _DISCLOSURE_INTRO = (
     "payments, or create charges.\n\n"
 )
 
-_DISCLOSURE_END = (
+_STANDARD_FREQUENCY = (
     "The selected information may refresh about every 30 days until the bank "
-    "is disconnected or the file setting is changed. Previously collected "
+    "is disconnected or the file setting is changed."
+)
+_MONITORING_FREQUENCY = (
+    "I also authorize Qualified Commercial to monitor activity on the business "
+    "bank connections I share with this Audit file. Qualified Commercial may "
+    "request updated Plaid Asset Reports monthly, every two weeks, weekly, every "
+    "five days, every three days or up to once a day. Any authorized bank "
+    "statement PDF checks remain about every 30 days. Monitoring continues "
+    "until I withdraw permission or disconnect the bank."
+)
+_DISCLOSURE_END = (
+    " Previously collected "
     "underwriting evidence remains in the financing file.\n\n"
     "I understand that Plaid's use of the information it collects is governed "
     "by Plaid's End User Privacy Policy at "
@@ -100,16 +114,24 @@ class ConsentState:
     consenter_name: str | None = None
     product_scope: tuple[str, ...] = ()
 
+    @property
+    def monitoring_authorized(self) -> bool:
+        return self.granted and self.version == MONITORING_VERSION and "assets" in self.product_scope
+
 
 def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def disclosure(products: list[str] | tuple[str, ...] | None = None) -> dict[str, str | list[str]]:
+def disclosure(
+    products: list[str] | tuple[str, ...] | None = None, *, monitoring: bool = False
+) -> dict[str, str | list[str]]:
     """The exact words to put on screen, with the version they belong to."""
     scope = [value for value in ("assets", "statements") if value in set(products or ["assets"])]
     if not scope:
         scope = ["assets"]
+    if monitoring and "assets" not in scope:
+        raise ValueError("Activity monitoring requires Plaid Assets")
     details: list[str] = []
     if "assets" in scope:
         details.append(
@@ -123,9 +145,9 @@ def disclosure(products: list[str] | tuple[str, ...] | None = None) -> dict[str,
         )
     text = _DISCLOSURE_INTRO + "I authorize:\n\n" + "\n".join(
         f"- {detail}" for detail in details
-    ) + "\n\n" + _DISCLOSURE_END
+    ) + "\n\n" + (_MONITORING_FREQUENCY if monitoring else _STANDARD_FREQUENCY) + _DISCLOSURE_END
     return {
-        "version": BANK_DISCLOSURE_VERSION,
+        "version": MONITORING_VERSION if monitoring else BANK_DISCLOSURE_VERSION,
         "text": text,
         "hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "product_scope": scope,
@@ -164,7 +186,7 @@ async def has_consent(
     """The gate requires a live grant to the current product disclosure."""
     current = await state(db, dealer_id)
     required = set(required_products or ["assets"])
-    version_allowed = current.version == BANK_DISCLOSURE_VERSION or (
+    version_allowed = current.version in {BANK_DISCLOSURE_VERSION, MONITORING_VERSION} or (
         current.version == _LEGACY_ASSETS_VERSION and required <= {"assets"}
     )
     return current.granted and version_allowed and required <= set(current.product_scope)
@@ -181,6 +203,7 @@ async def record(
     captured_by_user_id: uuid.UUID | None = None,
     captured_by_name: str | None = None,
     product_scope: list[str] | tuple[str, ...] | None = None,
+    monitoring_disclosure_hash: str | None = None,
 ) -> DealerBankConsent:
     """Store a grant against the wording currently on the server.
 
@@ -191,9 +214,25 @@ async def record(
     if method not in BANK_CONSENT_METHODS:
         raise ValueError(f"unknown consent method: {method}")
 
-    d = disclosure(product_scope)
+    if monitoring_disclosure_hash is not None and "assets" not in (product_scope or []):
+        raise ValueError("Activity monitoring requires Plaid Assets")
+    d = disclosure(product_scope, monitoring=monitoring_disclosure_hash is not None)
+    if monitoring_disclosure_hash is not None:
+        if monitoring_disclosure_hash != d["hash"] or not captured_by_user_id or method != "self_web":
+            raise ValueError("Review the current monitoring disclosure and agree again.")
+    elif (await state(db, dealer_id)).monitoring_authorized:
+        # A newer ordinary grant (including a public room) replaces the
+        # optional permission. Never carry its shorter intervals forward.
+        items = await db.scalars(select(DealerPlaidItem).where(
+            DealerPlaidItem.dealer_id == dealer_id, DealerPlaidItem.refresh_cadence != "monthly",
+        ).with_for_update())
+        for item in items:
+            plaid_cadence.change_cadence(item, "monthly", _now())
     row = DealerBankConsent(
         dealer_id=dealer_id,
+        # Order rapid changes by the moment of acceptance (not the start
+        # of a waiting transaction, or a database clock rounded to seconds).
+        created_at=_now(),
         granted=True,
         method=method,
         disclosure_version=d["version"],
