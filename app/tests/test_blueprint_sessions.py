@@ -83,14 +83,16 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     monkeypatch.setattr("app.services.sms.send_sms_checked", sms)
     db = Mock(get=AsyncMock(return_value=None), flush=AsyncMock(), commit=AsyncMock(),
               execute=AsyncMock(side_effect=[result(), result(), result(), result()]))
-    data = payload()
+    labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
+    data = payload(attribution=labels)
     if version == 3:
-        data = payload(answers={**data.answers, "public_flow_version": version, "business_age_band": "2_to_4"}, email_delivery_requested=email_choice)
+        data = payload(answers={**data.answers, "public_flow_version": version, "business_age_band": "2_to_4"}, email_delivery_requested=email_choice, attribution=labels)
     response = await service.start(db, data, request())
     intake = next(c.args[0] for c in db.add.call_args_list if isinstance(c.args[0], PublicUnderwritingIntake))
     assert intake.variant == "main_street_v1" and intake.status == "collecting"
     assert intake.outcome_status == profile.underwriting_status == "screening"
     assert intake.intake_state["experience_mode"] == "blueprint"
+    assert intake.intake_state["signup_attribution"] == labels
     assert "client_application_submitted_at" not in intake.intake_state
     assert intake.intake_state["legal_acceptance"]["credit_pull_authorized"] is False
     assert response["blueprint_token"] == service.token_for(intake)
@@ -108,6 +110,11 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     before = db.add.call_count
     repeated = await service.start(db, data, request())
     assert repeated["intake_id"] == response["intake_id"]
+    assert db.add.call_count == before
+    assert intake.intake_state["signup_attribution"] == labels
+    with pytest.raises(HTTPException) as changed:
+        await service.start(db, data.model_copy(update={"attribution": {**labels, "utm_content": "tax_filing"}}), request())
+    assert changed.value.status_code == 409
     assert db.add.call_count == before
 
 
@@ -172,6 +179,8 @@ async def test_room_requires_client_pin_choice_before_handoff(monkeypatch):
 async def test_type_change_reuses_every_identity_and_keeps_screening(monkeypatch):
     from app.services import application_profiles as profiles
     intake, profile, link = session()
+    labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
+    intake.intake_state["signup_attribution"] = labels
     bucket = SimpleNamespace(id=intake.bucket_id)
     monkeypatch.setattr(profiles, "resolve_profile", AsyncMock(return_value=profile))
     monkeypatch.setattr(profiles, "log_profile_action", AsyncMock())
@@ -186,6 +195,7 @@ async def test_type_change_reuses_every_identity_and_keeps_screening(monkeypatch
     assert response["variant"] == "real_estate_dscr_v1"
     assert profile.underwriting_status == response["lifecycle"] == "screening"
     assert response["mode"] == "application"
+    assert intake.intake_state["signup_attribution"] == labels
     assert original_evidence.required is False and previous_selection.removed_at is not None
     assert all(not isinstance(c.args[0], (PublicUnderwritingIntake, Client)) for c in db.add.call_args_list)
 

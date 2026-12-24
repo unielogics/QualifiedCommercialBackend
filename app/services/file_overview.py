@@ -9,8 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import load_only, selectinload
 
 from app.models.bucket import Bucket, BucketAIReview, BucketRequestedDocument
+from app.models.payments import ActualFundingConfirmation
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.schemas.file_overview import (
+    FileOverviewCampaign,
     FileOverviewCounts,
     FileOverviewEarnings,
     FileOverviewMissing,
@@ -19,7 +21,12 @@ from app.schemas.file_overview import (
     FileOverviewRequests,
 )
 from app.services import file_economics_projection as projections
-from app.services import funding_requests, intake_lifecycle, locked_file_requests
+from app.services import (
+    funding_requests,
+    intake_lifecycle,
+    locked_file_requests,
+    pilot_campaign_attribution,
+)
 from app.services.bucket_requests import is_open_request
 from app.services.deal_budget import money, number
 
@@ -166,10 +173,38 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         summary.total_amount = None if summary.unknown_count or summary.excluded_currency_count else money(subtotal)
     open_bucket_ids = [row.bucket_id for row in open_rows if row.id in period_ids]
     missing = await missing_items(db, open_bucket_ids)
+    paid_campaigns = await campaign_overview(db, [intake for intake, _ in rows if intake.id in period_ids], owners)
     return FileOverviewRead(period=period, files=FileOverviewCounts(total=len(period_ids), **counts),
-        requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings,
+        requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings, paid_campaigns=paid_campaigns,
         missing_items=FileOverviewMissing(total=sum(missing.get(bucket_id, 0) for bucket_id in open_bucket_ids),
             files_with_missing=sum(bool(missing.get(bucket_id)) for bucket_id in open_bucket_ids), open_file_count=len(open_bucket_ids)))
+
+
+
+async def campaign_overview(db, intakes, owners):
+    """Tag-labelled cohort counts, using original intake identity, not contact
+    matching. Only explicit current funding-confirmation records count as funding.
+    This is a private file report, not Meta conversion reporting."""
+    tagged = [(row, pilot_campaign_attribution.intake_pilot_tags(row.intake_state)) for row in intakes]
+    tagged = [(row, labels) for row, labels in tagged if labels]
+    profile_ids = {owners[row.id].id for row, _ in tagged if row.id in owners}
+    funded_profiles = set()
+    if profile_ids:
+        funded_profiles = set((await db.execute(
+            select(ActualFundingConfirmation.application_profile_id)
+            .where(ActualFundingConfirmation.application_profile_id.in_(profile_ids),
+                   ActualFundingConfirmation.superseded_at.is_(None),
+                   ActualFundingConfirmation.actual_funded_amount > 0)
+        )).scalars().all())
+    counts = {}
+    for row, labels in tagged:
+        key = labels["utm_campaign"], labels["utm_content"]
+        campaign = counts.setdefault(key, Counter())
+        campaign.update(pilot_campaign_attribution.intake_milestones(row.intake_state, labels))
+        profile = owners.get(row.id)
+        if profile and profile.id in funded_profiles:
+            campaign["funding_confirmations"] += 1
+    return [FileOverviewCampaign(campaign=key[0], content=key[1], **counts[key]) for key in sorted(counts)]
 
 
 def in_period(created_at, period):

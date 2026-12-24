@@ -8020,7 +8020,7 @@ async def _response(
     response = DealerIntakeResponse(
         partner_authority=authority_state,
         financial_access_available=financial_access,
-        application_source=source_for_intake(intake) if include_management or admin_thread else None,
+        application_source=source_for_intake(intake, include_paid_campaign=include_management) if include_management or admin_thread else None,
         application_profile_id=readiness_profile.id if readiness_profile is not None and (include_management or admin_thread) else None,
         derived_pending=derived_pending,
         room_pin_setup_required=client_room.passcode_needs_setup(intake.bucket_upload_link),

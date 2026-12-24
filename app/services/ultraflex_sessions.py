@@ -322,7 +322,7 @@ async def start(db, request, response, payload: StartDraft):
     _rotate_session(draft, response, protected=False)
     db.add(draft)
     await db.flush()
-    await _provision_case(db, draft)
+    await _provision_case(db, draft, campaign_attribution=payload.campaign_attribution)
     return draft
 
 
@@ -463,7 +463,7 @@ async def save(db, draft, payload: SaveDraft):
     return draft
 
 
-async def _provision_case(db, draft):
+async def _provision_case(db, draft, *, campaign_attribution=None):
     name = draft.full_name or UNNAMED_APPLICANT
     business = draft.business.get("legal_name") or "UltraFlex application"
     client = Client(name=name, email=draft.email, phone=draft.phone, referral_source="small_business_loans")
@@ -479,7 +479,11 @@ async def _provision_case(db, draft):
         loan_purpose=ULTRAFLEX_PROGRAM_NAME,
         intake_state={"experience_mode": "ultraflex_staged", "source": "small_business_loans",
                       "funding_intent": "working_capital", "requested_program_key": ULTRAFLEX_PROGRAM_KEY,
-                      "messages": []},
+                      "messages": [],
+                      **({"signup_attribution": {
+                          "page": ("/es" if draft.locale == "es" else "") + "/ultraflex",
+                          **campaign_attribution,
+                      }} if campaign_attribution else {})},
     )
     _sync_business(intake, bucket, draft.business)
     db.add(intake)

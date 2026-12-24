@@ -354,3 +354,52 @@ async def test_closed_only_cohort_skips_projection_and_historical_financial_cont
     assert result.potential_earnings.total_amount == 0 and result.missing_items.total == 0
     overview.projections.bulk_contexts.assert_not_awaited()
     assert not any("production_term_sheets" in sql or "application_term_sheets" in sql or "issued_pdf_bytes" in sql or "bucket_ai_reviews" in sql for sql in statements)
+
+
+async def test_private_pilot_counts_link_confirmation_by_intake_not_contact(db):
+    from app.models.payments import ActualFundingConfirmation
+    labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"}
+    started, _, profile = await add_file(db, profile_status="approved", intake_state={
+        "experience_mode": "ultraflex_staged", "signup_attribution": labels,
+    })
+    submitted, _, funded_profile = await add_file(db, profile_status="closed_won", intake_state={
+        "experience_mode": "ultraflex_staged", "signup_attribution": labels,
+        "ultraflex_application": {"submitted_at": "2026-12-03T14:00:00Z"},
+    })
+    # Confirmation must be linked to the same file; superseded confirmation is not actual evidence.
+    for existing_profile, version, superseded in ((profile, 1, datetime(2026,12,3,tzinfo=UTC)), (funded_profile, 1, None)):
+        db.add(ActualFundingConfirmation(application_profile_id=existing_profile.id, version=version,
+            actual_funding_date=date(2026,12,5), actual_funded_amount=25000, funding_party_name="Synthetic lender",
+            confirmed_at=datetime(2026,12,5,tzinfo=UTC), superseded_at=superseded))
+    await add_file(db, profile_status="closed_won", intake_state={
+        "experience_mode": "ultraflex_staged", "signup_attribution": {**labels, "utm_content": "image_b"},
+        "ultraflex_application": {"submitted_at": "2026-12-03T14:00:00Z"},
+    })
+    # Blueprint change type keeps its original state and labels; it isn't a submitted loan.
+    await add_file(db, profile_status="screening", intake_state={
+        "experience_mode": "application", "blueprint": {"converted_at": "2026-12-04T10:00:00Z"},
+        "signup_attribution": {**labels, "utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
+    })
+    await add_file(db, profile_status="submitted", intake_state={
+        "experience_mode": "application", "blueprint": {"converted_at": "2026-12-04T10:00:00Z"},
+        "client_application_submitted_at": "2026-12-04T15:00:00Z",
+        "signup_attribution": {**labels, "utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
+    })
+    bad_tagged, _, _ = await add_file(db, profile_status="closed_won", intake_state={
+        "experience_mode": "ultraflex_staged", "signup_attribution": {**labels, "utm_content": "untrusted@example.com"}
+    })
+    old, _, _ = await add_file(db, intake_state={"experience_mode": "ultraflex_staged", "signup_attribution": labels})
+    old.created_at = datetime(2026,11,3,tzinfo=UTC)
+    await db.commit()
+    async with client_for(db) as client:
+        response = await client.get("/admin/ai-underwriter-leads/overview", params=PARAMS)
+    assert response.status_code == 200, response.text
+    report = {row["content"]: row for row in response.json()["paid_campaigns"]}
+    assert set(report) == {"video_a", "image_b", "earnings_gap"}
+    assert (report["video_a"]["application_starts"], report["video_a"]["application_submissions"], report["video_a"]["funding_confirmations"]) == (2, 1, 1)
+    assert report["image_b"]["funding_confirmations"] == 0  # marked closed-won, no confirmation
+    assert report["earnings_gap"]["playbook_signups"] == report["earnings_gap"]["playbook_converted"] == 2
+    assert report["earnings_gap"]["application_submissions"] == 1
+    assert "example.com" not in str(report) and "Synthetic lender" not in str(report)
+    async with client_for(db, role=Role.CLIENT) as client:
+        assert (await client.get("/admin/ai-underwriter-leads/overview", params=PARAMS)).status_code in {403, 401}

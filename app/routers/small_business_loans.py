@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -59,6 +59,7 @@ from app.services import (
 from app.services.business_ein import normalize_ein
 from app.services.intake_source import safe_source_url
 from app.services.merchant_activities import PUBLIC_ACTIVITIES
+from app.services.pilot_campaign_attribution import ultraflex_attribution
 
 LoanProgram = Literal[
     "small_business_ez_term",
@@ -83,6 +84,12 @@ class LoanReviewRequest(ReviewRequest):
     quidity_consent: Literal[True] | None = None
     quidity_environment: Literal["sandbox", "live"] | None = None
     use_of_funds: list[Purpose] | None = Field(default=None, min_length=1, max_length=7)
+    campaign_attribution: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("campaign_attribution", mode="before")
+    @classmethod
+    def known_campaign_tags(cls, value):
+        return ultraflex_attribution(value)
 
     @model_validator(mode="after")
     def validate_selection(self):
@@ -183,7 +190,7 @@ def _request_values(payload):
     values = payload.model_dump(
         mode="json",
         exclude={
-            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds",
+            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds", "campaign_attribution",
         },
     )
     # Older receipts were hashed before this optional selection field existed.
@@ -469,6 +476,7 @@ async def receive(
             "quidity_application",
             "quidity_consent",
             "quidity_environment",
+            "campaign_attribution",
         },
     )
     facts["sic_code"] = sic
@@ -521,6 +529,7 @@ async def receive(
                     "campaign": campaign,
                     "page": page,
                     "entry_url": safe_source_url(request.headers.get("referer")),
+                    **(payload.campaign_attribution if QUIDITY_PROGRAM in keys else {}),
                 },
                 "funding_intent": intent,
                 "requested_funding_program": snapshot,
