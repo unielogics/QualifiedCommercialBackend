@@ -409,6 +409,8 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
                     mode="json",
                     exclude={
                         "program_keys", "idempotency_key", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds",
+                        # This field did not exist when legacy receipts were written.
+                        "campaign_attribution",
                     },
                 ),
                 sort_keys=True,
