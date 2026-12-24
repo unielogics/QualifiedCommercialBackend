@@ -409,6 +409,8 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
                     mode="json",
                     exclude={
                         "program_keys", "idempotency_key", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds",
+                        # This field did not exist when legacy receipts were written.
+                        "campaign_attribution",
                     },
                 ),
                 sort_keys=True,
@@ -422,3 +424,20 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
         assert loans.funding_requests.requested_programs(intake) == [
             legacy["requested_funding_program"]
         ]
+
+
+async def test_legacy_campaign_tags_are_frozen_without_changing_existing_receipts(database, tmp_path):
+    labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"}
+    async with sqlite_session(database, tmp_path) as db:
+        await db.run_sync(migrate)
+        loans._STARTS.clear()
+        payload = form(campaign_attribution={**labels, "unapproved": "discard"})
+        receipt = await loans.receive(payload, request(), Response(), db)
+        intake = await db.get(PublicUnderwritingIntake, receipt.reference)
+        assert intake_source.source_for_intake(intake, include_paid_campaign=True)["paid_campaign"] == labels
+        assert "campaign_attribution" not in intake.intake_state["small_business_loan_facts"]
+        unchanged = payload.model_copy(update={"campaign_attribution": {**labels, "utm_content": "video_a"}})
+        assert await loans.receive(unchanged, request(), Response(), db) == receipt
+        await db.refresh(intake)
+        assert intake_source.source_for_intake(intake, include_paid_campaign=True)["paid_campaign"] == labels
+        assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1

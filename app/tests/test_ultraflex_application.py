@@ -81,7 +81,9 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
 
     async with browser(app) as client:
         assert (await client.get(f"{URL}/status")).status_code == 401
-        first = await start(client, verification_flow="sms_first")
+        labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"}
+        first = await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True,
+            "verification_flow": "sms_first", "campaign_attribution": labels})
         assert first.status_code == 200, first.text
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         assert (await client.get(f"{URL}/status")).status_code == 403
@@ -146,6 +148,10 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         assert (await client.post(f"{URL}/submit", json=final)).status_code == 200
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         enqueue.assert_awaited_once()
+        await db.refresh(intake)
+        assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **labels}
+        assert "utm_campaign" not in submitted.text
+        assert "utm_campaign" not in str(enqueue.call_args.kwargs)
         assert enqueue.call_args.kwargs["initial_file_ids"] == ["verified-source"]
         if source_locked:
             business = enqueue.call_args.args[2].business

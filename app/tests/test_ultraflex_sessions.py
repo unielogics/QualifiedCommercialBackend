@@ -703,3 +703,40 @@ def test_lender_identity_rejects_substitution_and_clears_unsupported_old_fields(
     with pytest.raises(HTTPException) as long_name:
         business_source.require_submittable_source(draft, submitted)
     assert long_name.value.detail["code"] == "ultraflex_prefill_review_required"
+
+
+async def test_campaign_is_recorded_once_at_new_draft_start_and_never_in_public_receipt(staged_app):
+    from app.services.intake_source import source_for_intake
+    app, db, _, deliveries = staged_app
+    labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"}
+    payload = {"contact": CONTACT, "privacy_acknowledged": True, "campaign_attribution": {**labels, "email": "unwanted@example.com", "fbclid": "do-not-save"}}
+    async with browser(app) as client:
+        started = await client.post(f"{URL}/start", json=payload)
+        assert started.status_code == 200, started.text
+        assert "utm_campaign" not in started.text
+        intake = await db.scalar(select(PublicUnderwritingIntake))
+        assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **labels}
+        assert source_for_intake(intake, include_paid_campaign=True)["paid_campaign"] == labels
+        assert "paid_campaign" not in source_for_intake(intake)
+        # A repeated request carrying a different creative is an existing draft.
+        repeated = await client.post(f"{URL}/start", json={**payload, "campaign_attribution": {**labels, "utm_content": "image_b"}})
+        assert repeated.status_code == 200
+        await db.refresh(intake)
+        assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **labels}
+        # PATCH is not a route for reattribution.
+        rejected = await client.patch(URL, json={"revision": repeated.json()["revision"], "campaign_attribution": labels})
+        assert rejected.status_code == 422
+        assert (await client.get(URL)).status_code == 200
+        assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
+        deliveries.assert_not_called()
+
+
+async def test_unknown_campaign_values_are_discarded_without_blocking_new_draft(staged_app):
+    app, db, _, deliveries = staged_app
+    async with browser(app) as client:
+        response = await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True,
+            "campaign_attribution": {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "applicant@example.com"}})
+        assert response.status_code == 200, response.text
+        intake = await db.scalar(select(PublicUnderwritingIntake))
+        assert "signup_attribution" not in intake.intake_state
+        deliveries.assert_not_called()
