@@ -118,6 +118,22 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     assert db.add.call_count == before
 
 
+@pytest.mark.parametrize("key", ["utm_source", "utm_medium", "utm_campaign", "utm_content"])
+@pytest.mark.parametrize("content", ["earnings_gap", "tax_filing"])
+def test_playbook_pilot_uses_exact_original_tags(key, content):
+    context = {"source": "public_site", "page": "/funding-playbook", "campaign": "funding_playbook"}
+    tags = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "underwriting_secrets",
+            "utm_content": content}
+    raw = {**context, **tags, "utm_term": "unused", "gbraid": "discard", "gclid": "discard"}
+    assert service._signup_attribution(raw) == {**context, **tags}
+    for value in (" " + tags[key], tags[key] + "\t"):
+        assert service._signup_attribution({**raw, key: value}) == context
+    assert service._signup_attribution({**raw, "utm_content": "video_a"}) == context
+    assert service._signup_attribution({**raw, "utm_source": None}) == context
+    legacy = {**raw, "utm_campaign": "funding_playbook"}
+    assert service._signup_attribution(legacy) == service.resource_assessments.safe_attribution(legacy)
+
+
 async def test_save_merges_partial_answers_keeps_unknown_and_preserves_file_identity(monkeypatch):
     intake, profile, link = session()
     authorize = AsyncMock(return_value=(intake, profile, link))

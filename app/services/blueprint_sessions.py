@@ -18,6 +18,7 @@ from app.models.bucket import Bucket, BucketRequestedDocument, BucketUploadLink
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.services import blueprint_verification, resource_assessments
+from app.services.pilot_campaign_attribution import safe_pilot_tags
 
 _STARTS: dict[str, float] = {}
 _RESUMES: dict[str, float] = {}
@@ -37,6 +38,16 @@ def token_for(intake, *, nonce=None):
     message = f"blueprint:{intake.id.hex}:{nonce}"
     signature = hmac.new(resource_assessments._secret(), message.encode(), hashlib.sha256).hexdigest()
     return intake.id.hex + "." + signature
+
+
+def _signup_attribution(values):
+    attribution = resource_assessments.safe_attribution(values)
+    if attribution.get("utm_campaign") != "underwriting_secrets":
+        return attribution
+    # Validate original strings before generic resource normalization can turn
+    # a padded label into a match. Keep the ordinary first-party page context.
+    context = {key: attribution[key] for key in ("source", "page", "campaign", "cta") if key in attribution}
+    return {**context, **safe_pilot_tags(values, campaign="underwriting_secrets")}
 
 
 def _stamp(payload):
@@ -216,7 +227,7 @@ async def start(db, payload, request):
               business_name=payload.contact.business_name, preferred_language=payload.locale,
               intake_state={"experience_mode": "blueprint", "blueprint": data, "messages": [],
                             "source": "capital_blueprint", "funding_goal": "term_loan", "funding_intent": "working_capital",
-                            "lead_type": "main_street", "signup_attribution": resource_assessments.safe_attribution(payload.attribution),
+                            "lead_type": "main_street", "signup_attribution": _signup_attribution(payload.attribution),
                             "legal_acceptance": {"terms_accepted": True, "privacy_accepted": True,
                                 "terms_version": core.TERMS_VERSION, "privacy_version": core.PRIVACY_VERSION,
                                 "blueprint_delivery_requested": payload.email_delivery_requested, "credit_pull_authorized": False,
