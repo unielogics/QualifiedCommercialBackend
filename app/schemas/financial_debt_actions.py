@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class FinancialDebtAction(BaseModel):
     family_id: UUID | None = None
     expected_revision: int = Field(ge=0)
-    op: Literal["delete", "restore", "duplicate", "link_document", "unlink_document", "select_payoff"]
+    op: Literal["delete", "mark_paid_off", "restore", "duplicate", "link_document", "unlink_document", "select_payoff"]
     row_id: UUID
     target_row_id: UUID | None = None
     file_id: UUID | None = None

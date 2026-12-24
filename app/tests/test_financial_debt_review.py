@@ -150,6 +150,100 @@ def test_repeated_statement_copies_do_not_double_observed_amounts():
     assert candidate["monthly_average"] == 400
 
 
+def _working(body, **draft):
+    return {"body": body, "draft": {"revision": 6, "dirty": True, **draft}}
+
+
+def test_working_schedule_replaces_old_balances_and_omits_paid_credit_line_until_restored():
+    rows = [{"id": str(uuid4()), "lender": lender, "balance": balance, "monthly_payment": monthly,
+             "status": "active", "origin": "admin"} for lender, balance, monthly in (
+                 ("LOC", 250000, 2500), ("Advance", 280000, 22988), ("Loan", None, 3200),
+                 ("Advance 2", None, 12080), ("LOC 2", 92436, 11176))]
+    body = {"debts": [{**row, "balance": balance} for row, balance in
+                      zip(rows, (250000, 237000, 35000, "$102,109.20", "91,897.13"), strict=True)]}
+    body["debts"][0]["status"] = "dismissed"
+    analyses = sources(payee="LOC", total_amount=2500)
+    pending = cockpit.build_cockpit(analyses, rows, working_schedule=_working(body))
+    preview = pending["debt"]["review"]["preview"]
+    assert preview["complete"] and preview["excluded_count"] == 1
+    assert (preview["monthly"], preview["balance"]) == (49444, 466006.33)
+    assert {row["id"] for row in preview["obligations"]} == {"row:" + row["id"] for row in rows[1:]}
+    assert sorted(row["payoff"] for row in preview["obligations"]) == [35000, 91897.13, 102109.2, 237000]
+    assert pending["debt"]["service"]["monthly"] == 51944
+    assert pending["debt"]["review"]["candidates"]
+    from app.services.financial_metric_review import redact_for_external
+
+    assert "review" not in redact_for_external(pending, SimpleNamespace(role=Role.CLIENT))["debt"]
+    assert "preview" in redact_for_external(pending, SimpleNamespace(role=Role.REGIONAL_MANAGER))["debt"]["review"]
+    assert redact_for_external(pending, SimpleNamespace(role=Role.LOAN_EXEC))["debt"]["review"]["preview"] == preview
+    saved = {"version_id": "v2", "body": body, "saved_at": "2026-11-30T18:00:00Z"}
+    filed = cockpit.build_cockpit(analyses, rows, accepted_schedule=saved,
+                                  working_schedule={**_working(body, dirty=False), "current_version_id": "v2"})
+    assert "preview" not in filed["debt"]["review"]
+    assert len(filed["debt"]["obligations"]) == 4
+    assert filed["debt"]["service"]["annual"] == 593328
+    assert filed["debt"]["service"]["schedule_balance"] == 466006.33
+    restored = deepcopy(body)
+    restored["debts"][0]["status"] = "active"
+    reopened = cockpit.build_cockpit(analyses, rows, accepted_schedule=saved, working_schedule=_working(restored))
+    assert reopened["debt"]["review"]["preview"]["monthly"] == 51944
+    assert reopened["debt"]["service"]["annual"] == 593328
+
+
+def test_working_preview_never_converts_incomplete_or_empty_service_to_zero():
+    row = {"id": str(uuid4()), "lender": "Credit line", "balance": 100, "monthly_payment": 10}
+
+    def preview(**fields):
+        declaration = fields.pop("no_debt", False)
+        body = {"debts": [{**row, **fields}], "no_debt": declaration}
+        return cockpit.build_cockpit([], [row], working_schedule=_working(body))["debt"]["review"].get("preview")
+
+    assert preview() is None
+    assert preview(monthly_payment=None)["monthly"] is None
+    assert preview(status="dismissed")["monthly"] is None
+    assert preview(status="dismissed")["obligations"] == []
+    assert preview(status="dismissed", no_debt=True)["monthly"] == 0
+    assert preview(count_in_dscr=False)["monthly"] == 0
+    assert not preview(count_in_dscr=False)["obligations"][0]["in_debt_service"]
+
+    cleared = cockpit.build_cockpit([], [row], accepted_schedule={"version_id": "v1", "body": {"debts": [row]}},
+                                    working_schedule=_working({"debts": []}))
+    assert cleared["debt"]["review"]["preview"]["monthly"] is None
+    assert cleared["debt"]["review"]["preview"]["obligations"] == []
+
+
+def test_working_schedule_updates_balance_date_and_normalizes_native_payments():
+    row = {"id": str(uuid4()), "lender": "Loan", "balance": 100, "monthly_payment": 10, "balance_as_of": "2026-08-01"}
+    changed = {**row, "balance_as_of": "2026-11-01"}
+    result = cockpit.build_cockpit([], [row], working_schedule=_working({"debts": [changed]}))
+    assert result["debt"]["review"]["preview"]["obligations"][0]["balance_as_of"] == "2026-11-01"
+    other = {**row, "id": str(uuid4()), "monthly_payment": None, "payment_frequency": "weekly", "payment_amount": "100"}
+    body = {"debts": [changed, other, {**row, "id": str(uuid4()), "status": "duplicate", "duplicate_of_id": row["id"]}]}
+    draft = cockpit.build_cockpit([], [row], working_schedule=_working(body))
+    saved = cockpit.build_cockpit([], [row], accepted_schedule={"version_id": "v2", "body": body})
+    preview = draft["debt"]["review"]["preview"]
+    assert preview["monthly"] == saved["debt"]["service"]["monthly"] > 410
+    assert preview["balance"] == 200 and len(preview["obligations"]) == 2
+    assert preview["excluded_count"] == 1
+
+
+def test_working_preview_respects_published_membership_and_payoff_review():
+    first = {"id": str(uuid4()), "lender": "Same lender", "balance": 100, "monthly_payment": 10, "origin": "ai_draft"}
+    second = {**first, "id": str(uuid4()), "origin": "admin"}
+    saved = {"version_id": "v1", "body": {"debts": [first, second]}}
+    draft = _working({"debts": [first, {**second, "status": "dismissed"}]})
+    result = cockpit.build_cockpit([], [], accepted_schedule=saved, working_schedule=draft,
+                                   superseded_payoffs={first["id"]})
+    preview = result["debt"]["review"]["preview"]
+    assert preview["monthly"] == 10
+    obligation, = preview["obligations"]
+    assert obligation["payoff"] is None and obligation["payoff_requires_review"]
+    draft["body"]["debts"].append({**first, "id": str(uuid4())})
+    mixed = cockpit.build_cockpit([], [], accepted_schedule=saved, working_schedule=draft)
+    assert mixed["debt"]["review"]["preview"]["monthly"] is None
+    assert len(mixed["debt"]["review"]["preview"]["obligations"]) == 1
+
+
 def test_complete_automated_draft_is_not_mistaken_for_staff_curation():
     row = {"id": str(uuid4()), "lender": "Unreviewed", "origin": "ai_draft", "balance": 100, "monthly_payment": 10}
     result = cockpit.build_cockpit(sources(), [row], working_schedule={"body": {"debts": [row]}})

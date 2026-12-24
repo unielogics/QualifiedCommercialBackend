@@ -2329,6 +2329,73 @@ def _notes(
     return notes
 
 
+def _schedule_entries(body, current, *, saved_at=None, draft=False):
+    """Apply the same row identity, cadence and balance dates to both schedule views."""
+    return [
+        {**normalize_terms(raw, strict=not draft),
+         "category": raw.get("debt_type") or raw.get("category") or "loan",
+         "vendor_key": current.get(str(raw.get("id")), {}).get("vendor_key", raw.get("vendor_key")),
+         "balance_as_of": stated_on(raw, current.get(str(raw.get("id"))), saved_at)}
+        for raw in financial_version_selection.active_debt_schedule_rows(body)
+    ]
+
+
+def _working_debt_preview(review, current, recurring, obligations, service, today, superseded):
+    """Model staff edits without replacing the published ledger, evidence or approved terms."""
+    from app.services import financial_debt_actions, financial_plan
+
+    snapshot = review["workspace"]
+    draft = snapshot.get("draft") or {}
+    body = snapshot["body"]
+    filed_version = review["published"].get("version_id")
+    if not draft.get("revision") or (not draft.get("dirty") and filed_version
+                                    and str(snapshot.get("current_version_id")) == filed_version):
+        return None
+    excluded = sum(1 for row in body.get("debts") or [] if isinstance(row, dict) and
+                   (row.get("status", "active") != "active" or row.get("duplicate_of_id")))
+    entries = _schedule_entries(body, current, draft=True)
+    no_debt = body.get("no_debt") is True
+    if not entries and not excluded and not no_debt and not (filed_version and draft.get("dirty") and obligations):
+        return None
+    # A statement detection does not become an obligation just because another row was edited.
+    included = {str(item.get("row_id")) for item in (body.get("observed_debt_reviews") or {}).values()
+                if item.get("status") == "included" and item.get("actor_id")}
+    if service.get("schedule_authoritative"):
+        included.update(row["id"].removeprefix("row:") for row in obligations)
+    active = [row for row in entries if row.get("origin") != "ai_draft" or str(row.get("id")) in included]
+    if not active and entries and not excluded:
+        return None
+    needs_review = set(superseded or ())
+    for row in active:
+        if financial_debt_actions.manual_payoff_review_reason(row, today=today):
+            needs_review.add(str(row.get("id")))
+    rows = debt_rows(financial_debt_actions.payoff_review_projection(active, needs_review), today=today)
+    # Keep statement observations beside the schedule. Never add an excluded lender back
+    # from bank payments, and never infer zero debt from an empty or partial schedule.
+    working = review["working"]
+    all_reviewed = len(active) == len(entries) and not (no_debt and entries)
+    monthly = working["monthly"] if all_reviewed else None
+    projected = financial_plan.obligations({
+        "rows": rows,
+        "service": {"source": "debt_schedule_rows", "schedule_authoritative": True},
+    }, recurring)
+
+    def terms(items):
+        return {row["id"]: tuple(row.get(key) for key in (
+            "lender", "category", "balance", "monthly", "payoff", "in_debt_service",
+            "payoff_requires_review", "original_amount", "originated_on", "cadence", "balance_as_of", "today",
+        )) for row in items}
+
+    if (monthly is not None and monthly == service.get("monthly") and terms(projected) == terms(obligations)
+            and no_debt == bool(service.get("declared_none"))):
+        return None
+    balance = (round(sum(row["balance"] for row in rows), 2)
+               if all_reviewed and (rows or no_debt) and all(row["balance"] is not None for row in rows) else None)
+    return {"obligations": projected, "monthly": monthly, "balance": balance, "excluded_count": excluded,
+            "complete": bool(all_reviewed and working["complete"] and monthly is not None),
+            "no_debt": no_debt and not entries}
+
+
 def build_cockpit(
     analyses: list[dict[str, Any]],
     debts: list[dict[str, Any]],
@@ -2345,6 +2412,7 @@ def build_cockpit(
     now: datetime | None = None,
     accepted_schedule: dict[str, Any] | None = None,
     working_schedule: dict[str, Any] | None = None,
+    superseded_payoffs: set[str] | None = None,
     metric_review_state: dict[str, Any] | None = None,
     business_entity: str | None = None,
     profile_id: str | None = None,
@@ -2395,12 +2463,9 @@ def build_cockpit(
     years = tax_years(analyses, business_entity=business_entity)
     statement = profit_and_loss(analyses, business_entity=business_entity)
     sheet = balance_sheet(analyses)
+    current = {str(row.get("id")): row for row in debts}
     if accepted_schedule is not None:
-        current = {str(row.get("id")): row for row in debts}
-        debts = [{**normalize_terms(raw), "category": raw.get("debt_type") or raw.get("category") or "loan",
-                  "vendor_key": current.get(str(raw.get("id")), {}).get("vendor_key", raw.get("vendor_key")),
-                  "balance_as_of": stated_on(raw, current.get(str(raw.get("id"))), accepted_schedule.get("saved_at"))}
-                 for raw in financial_version_selection.active_debt_schedule_rows(accepted_schedule.get("body"))]
+        debts = _schedule_entries(accepted_schedule.get("body"), current, saved_at=accepted_schedule.get("saved_at"))
         no_debt = (accepted_schedule.get("body") or {}).get("no_debt") is True
         schedule_state = {**(schedule_state or {}), "requirement_status": "verified",
                           "received_at": accepted_schedule.get("saved_at"),
@@ -2521,6 +2586,9 @@ def build_cockpit(
         published = SimpleNamespace(id=accepted_schedule.get("version_id"), body=accepted_schedule.get("body")) if accepted_schedule else None
         review = financial_debt_review.compare(working_schedule, analyses, accounts, account_aliases, published)
         review["unresolved_previous_selections"] = unresolved_selections
+        preview = _working_debt_preview(review, current, recurring, obligations, service, today, superseded_payoffs)
+        if preview is not None:
+            review["preview"] = preview
     evaluation = plans.evaluate_plan(
         plan_record,
         obligations_list=obligations,
@@ -3300,6 +3368,7 @@ async def load_cockpit(db: AsyncSession, profile: ApplicationProfile) -> dict[st
                            "version_id": str(accepted_version.id), "saved_at": accepted_version.created_at.isoformat(),
                            "actor_name": accepted_version.actor_name} if accepted_version is not None else None,
         working_schedule=working_schedule,
+        superseded_payoffs=superseded_payoffs,
         metric_review_state=getattr(profile, "financial_metric_review", None) or {},
         business_entity=expected_entity,
         profile_id=str(profile.id), association_owner=document_associations.owner_context(profile),
