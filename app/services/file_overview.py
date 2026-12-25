@@ -16,6 +16,7 @@ from app.schemas.file_overview import (
     FileOverviewCounts,
     FileOverviewEarnings,
     FileOverviewGoogleCampaign,
+    FileOverviewGoogleSearchCampaign,
     FileOverviewMissing,
     FileOverviewPeriod,
     FileOverviewRead,
@@ -174,12 +175,13 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         summary.total_amount = None if summary.unknown_count or summary.excluded_currency_count else money(subtotal)
     open_bucket_ids = [row.bucket_id for row in open_rows if row.id in period_ids]
     missing = await missing_items(db, open_bucket_ids)
-    paid_campaigns, google_campaigns = await campaign_overview(
+    paid_campaigns, google_campaigns, search_campaigns = await campaign_overview(
         db, [intake for intake, _ in rows if intake.id in period_ids], owners
     )
     return FileOverviewRead(period=period, files=FileOverviewCounts(total=len(period_ids), **counts),
         requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings,
         paid_campaigns=paid_campaigns, google_campaigns=google_campaigns,
+        google_search_campaigns=search_campaigns,
         missing_items=FileOverviewMissing(total=sum(missing.get(bucket_id, 0) for bucket_id in open_bucket_ids),
             files_with_missing=sum(bool(missing.get(bucket_id)) for bucket_id in open_bucket_ids), open_file_count=len(open_bucket_ids)))
 
@@ -214,14 +216,16 @@ async def campaign_overview(db, intakes, owners):
         profile = owners.get(row.id)
         if profile and profile.id in funded_profiles:
             campaign["funding_confirmations"] += 1
-    meta, google = [], []
+    meta, pmax, search = [], [], []
     for (source, medium, campaign, content), totals in sorted(counts.items()):
         fields = dict(source=source, medium=medium, campaign=campaign, content=content, **totals)
-        if source == "google":
-            google.append(FileOverviewGoogleCampaign(**fields))
-        else:
+        if source == "meta":
             meta.append(FileOverviewCampaign(**fields))
-    return meta, google
+        elif campaign == "ultraflex_search":
+            search.append(FileOverviewGoogleSearchCampaign(**fields))
+        else:
+            pmax.append(FileOverviewGoogleCampaign(**fields))
+    return meta, pmax, search
 
 
 def in_period(created_at, period):

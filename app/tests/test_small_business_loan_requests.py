@@ -429,6 +429,7 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
 @pytest.mark.parametrize("labels", [
     {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"},
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
+    {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_search", "utm_content": "core_en"},
 ])
 async def test_legacy_campaign_tags_are_frozen_without_changing_existing_receipts(database, tmp_path, labels):
     async with sqlite_session(database, tmp_path) as db:

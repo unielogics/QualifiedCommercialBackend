@@ -55,6 +55,7 @@ IG = META | {"utm_source": "instagram"}
 GOOGLE = dict(
     utm_source="google", utm_medium="cpc", utm_campaign="ultraflex_pmax", utm_content="asset_en"
 )
+SEARCH = GOOGLE | {"utm_campaign": "ultraflex_search", "utm_content": "core_en"}
 CSV = ",".join(HEADER) + "\n"
 
 
@@ -161,6 +162,21 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         assert result["cost_per_lead_usd"] is result["spend_usd"] is None
 
 
+@pytest.mark.parametrize("with_receipt", [False, True])
+async def test_search_is_direct_only_even_with_a_real_offer_receipt(setup_offer, with_receipt):
+    app, db, *_ = setup_offer
+    visit = entry(GOOGLE)
+    body = start_body(visit)
+    body["campaign_attribution"] = dict(SEARCH)
+    async with browser(app) as client:
+        if with_receipt:
+            assert (await client.post(VISITS, json=visit)).status_code == 204
+            body["campaign_attribution"]["offer_visit_id"] = visit["visit_id"]
+        assert (await client.post(f"{URL}/start", json=body)).status_code == 200
+    intake = (await db.scalars(select(Intake))).one()
+    assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **SEARCH}
+
+
 async def test_receipts_are_bounded_before_shared_financial_dependencies(setup_offer):
     from fastapi import Depends, FastAPI, Request
 
@@ -208,6 +224,7 @@ async def test_invalid_visits_are_discarded_without_echo_or_application_side_eff
             {"campaign_attribution": IG | {"utm_content": "asset_en"}},
             {"campaign_attribution": GOOGLE | {"utm_source": "instagram"}},
             {"campaign_attribution": GOOGLE | {"utm_content": "asset_es"}},
+            {"campaign_attribution": SEARCH},
             {"campaign_attribution": None},
         ):
             answer = await client.post(VISITS, json=payload | bad)
@@ -490,6 +507,7 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
         line(amount="=123"),
         line(amount="NaN"),
         line(GOOGLE | {"utm_content": "asset_es"}),
+        line(SEARCH),
         line(FB | {"utm_source": "ig"}),
         line(IG | {"utm_medium": "cpc"}),
         "sensitive\n",

@@ -67,6 +67,7 @@ async def _set_uploads(db, intake, owner_id, statements=3):
     {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"},
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
     {"utm_source": "facebook", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"},
+    {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_search", "utm_content": "core_en"},
 ])
 async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(
     staged_app, monkeypatch, source_locked, labels,  # noqa: F811

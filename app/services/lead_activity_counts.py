@@ -20,7 +20,7 @@ from app.models.event import CalendarEvent
 from app.models.payments import ActualFundingConfirmation
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.models.ultraflex_draft import UltraFlexDraft
-from app.services.pilot_campaign_attribution import google_pmax_file
+from app.services.pilot_campaign_attribution import google_pmax_file, google_search_file
 
 _CONTACT_REQUESTS = (
     "resource.lead_received",
@@ -143,6 +143,7 @@ async def daily_counts(
         select(
             func.count().label("new_files"),
             func.count().filter(google_pmax_file(state)).label("google_pmax_files"),
+            func.count().filter(google_search_file(state)).label("google_search_files"),
             func.count()
             .filter(state["blueprint"].as_string().like("{%"))
             .label("playbook_signups"),

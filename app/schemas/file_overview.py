@@ -71,6 +71,14 @@ class FileOverviewGoogleCampaign(_CampaignCounts):
     tagged_files: int = Field(ge=0)
 
 
+class FileOverviewGoogleSearchCampaign(_CampaignCounts):
+    source: Literal["google"]
+    medium: Literal["cpc"]
+    campaign: Literal["ultraflex_search"]
+    content: Literal["core_en"]
+    tagged_files: int = Field(ge=0)
+
+
 class FileOverviewRead(BaseModel):
     period: FileOverviewPeriod
     files: FileOverviewCounts
@@ -81,3 +89,5 @@ class FileOverviewRead(BaseModel):
     paid_campaigns: list[FileOverviewCampaign] = Field(default_factory=list)
     # Older clients validate every paid_campaigns row as a Meta tuple.
     google_campaigns: list[FileOverviewGoogleCampaign] = Field(default_factory=list)
+    # Existing dashboards require every google_campaigns row to be Performance Max.
+    google_search_campaigns: list[FileOverviewGoogleSearchCampaign] = Field(default_factory=list)
