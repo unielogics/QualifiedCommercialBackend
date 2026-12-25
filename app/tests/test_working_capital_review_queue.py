@@ -78,9 +78,10 @@ def environment(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_receive_links_file_and_replay_never_exposes_staff_notes(environment):
+@pytest.mark.parametrize("sms", [False, True])
+async def test_receive_links_file_and_replay_never_exposes_staff_notes(environment, sms):
     db, _published, _access = environment
-    before = sample()
+    before = sample(sms_consent=sms)
     response = await desk.receive(before, request(), db)
     row = next(
         call.args[0]
@@ -90,7 +91,7 @@ async def test_receive_links_file_and_replay_never_exposes_staff_notes(environme
     assert response["reference"] == row.id and response["status"] == "received"
     assert "Internal policy outcome" not in response["reasons"]
     assert row.applicant_data["sic_code"] == "1234"
-    assert row.consent["email"] and row.consent["sms"]
+    assert row.consent["email"] and row.consent["sms"] is sms
     assert set(response) == {"reference", "screen", "status", "reasons"}
     row.screening = {
         "screen": "review",
@@ -209,7 +210,8 @@ def test_application_cannot_supply_verification_controls_or_partner_data():
     for values in (
         {"industry_review_verified": True},
         {"bank_share_consent": True},
-        {"sms_consent": False},
+        {"sms_consent": 1},
+        {"email_consent": False},
     ):
         with pytest.raises(ValidationError):
             sample(**values)

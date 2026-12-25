@@ -41,15 +41,16 @@ def reset_limits():
 
 @pytest.mark.parametrize("changes", [{"goal": "merchant_cash_advance"}, {"secure_room_pin": "12345"},
     {"secure_room_pin": None},
-    {"application_email_consent": False}, {"sms_transactional_consent": False}, {"business_phone": "1"},
+    {"application_email_consent": False}, {"sms_transactional_consent": "true"}, {"sms_marketing_consent": 1}, {"business_phone": "1"},
     {"requested_amount": -1}, {"years_in_business": -1}])
 def test_start_has_its_own_consent_profile_and_product_boundary(changes):
     with pytest.raises(ValidationError):
         BusinessIntakeStart.model_validate(body(**changes))
 
 
-async def test_term_start_creates_main_street_room_and_same_client_without_mca_rules(monkeypatch):
-    payload = BusinessIntakeStart.model_validate(body(requested_amount=None, years_in_business=None, credit_band="660_699"))
+@pytest.mark.parametrize("sms", [False, True])
+async def test_term_start_creates_main_street_room_and_same_client_without_mca_rules(monkeypatch, sms):
+    payload = BusinessIntakeStart.model_validate(body(requested_amount=None, years_in_business=None, credit_band="660_699", sms_transactional_consent=sms))
     client = Client(id=uuid4(), name="Saved relationship", email=payload.email)
     capture = SimpleNamespace(client_id=client.id)
     bucket = SimpleNamespace(id=uuid4(), ai_context={})
@@ -68,6 +69,7 @@ async def test_term_start_creates_main_street_room_and_same_client_without_mca_r
     result = await service.start(db, payload, request())
     intake = next(call.args[0] for call in db.add.call_args_list if isinstance(call.args[0], PublicUnderwritingIntake))
     assert intake.client_id == client.id and intake.variant == "main_street_v1"
+    assert intake.intake_state["legal_acceptance"]["sms_choices"]["transactional"] is sms
     assert intake.intake_state["funding_goal"] == "term_loan"
     assert intake.intake_state["funding_intent"] == "working_capital"
     assert intake.intake_state["main_street_details"]["estimated_credit_band"] == "660_699"

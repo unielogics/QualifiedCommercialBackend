@@ -41,6 +41,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.user import User
+from app.qc_address import QC_ADDRESS
 
 from ..models import (
     ContractDocument,
@@ -59,8 +60,6 @@ __all__ = ["FillResult", "build_values", "fill_pdf", "generate", "COMMISSION_PCT
 # changing the deal changes one line.
 COMMISSION_PCT = "3"
 
-# Qualified Commercial's principal place of business, as printed in the Terms.
-QC_ADDRESS = "14 53rd St #408N, Brooklyn, NY 11232"
 QC_LAW_STATE = "New Jersey"
 
 # Overlay maps are verified against a specific upload of each PDF. A replaced

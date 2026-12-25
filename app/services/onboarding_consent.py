@@ -45,8 +45,8 @@ def client_ip(request: Any) -> str | None:
 
 def choices_of(payload: Any) -> dict[str, bool]:
     return {
-        "transactional": bool(getattr(payload, "sms_transactional_consent", False)),
-        "marketing": bool(getattr(payload, "sms_marketing_consent", False)),
+        "transactional": getattr(payload, "sms_transactional_consent", False) is True,
+        "marketing": getattr(payload, "sms_marketing_consent", False) is True,
     }
 
 
@@ -55,8 +55,8 @@ def require_application_choices(payload: Any, *, business_answers: bool = True) 
 
     ``business_answers=False`` is for a real-estate start: it is about a
     property, so there is no business phone or employee count to give (see
-    ``business_profile.applies_to``). The consent to application messages is
-    required of every start.
+    ``business_profile.applies_to``). Application email remains required.
+    Customer care and promotional texts are independent, optional choices.
     """
     from fastapi import HTTPException
 
@@ -65,8 +65,8 @@ def require_application_choices(payload: Any, *, business_answers: bool = True) 
             raise HTTPException(422, "Enter a valid business phone number.")
         if getattr(payload, "employee_count", None) is None:
             raise HTTPException(422, "Enter the number of employees.")
-    if not payload.application_email_consent or not payload.sms_transactional_consent:
-        raise HTTPException(422, "Consent to application text messages and emails is required.")
+    if not payload.application_email_consent:
+        raise HTTPException(422, "Consent to application emails is required.")
 
 
 def choices_record(payload: Any, *, email: str | None = None) -> dict[str, Any]:

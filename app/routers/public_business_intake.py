@@ -42,8 +42,8 @@ class BusinessIntakeStart(RequiredBusinessProfileFields, ClientRoomPinChoice):
     terms_accepted: Literal[True]
     privacy_accepted: Literal[True]
     application_email_consent: Literal[True]
-    sms_transactional_consent: Literal[True]
-    sms_marketing_consent: bool = False
+    sms_transactional_consent: bool = Field(default=False, strict=True)
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
     resource_handoff_token: str | None = Field(default=None, max_length=180, repr=False)
     attribution: dict[str, Any] = Field(default_factory=dict)

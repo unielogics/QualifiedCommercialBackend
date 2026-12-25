@@ -45,7 +45,7 @@ class ReviewRequest(ReviewFacts):
     average_daily_balance: float = Field(ge=-1e13, le=1e13)
     locale: Literal["en", "es"] = "en"
     email_consent: Literal[True]
-    sms_consent: Literal[True]
+    sms_consent: StrictBool = False
 
 
 class FromProfile(BaseModel):

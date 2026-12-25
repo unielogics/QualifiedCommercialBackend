@@ -169,6 +169,7 @@ from app.services import (
     retention_holds,  # noqa: F401  (handlers reach this through core)
     subject_property,
     upload_validation,  # noqa: F401  (handlers reach this through core)
+    user_acknowledgment,
 )
 from app.services import (
     capital_readiness as capital_readiness_service,  # noqa: F401  (handlers reach this through core)
@@ -235,8 +236,8 @@ broker_router = APIRouter(prefix="/broker/ai-underwriter-leads", tags=["broker-a
 mca_router = APIRouter(prefix="/public/mca-refinance", tags=["public-mca-refinance"])
 log = logging.getLogger(__name__)
 
-TERMS_VERSION = "2026-05-19"
-PRIVACY_VERSION = "2026-05-19"
+TERMS_VERSION = user_acknowledgment.TERMS_VERSION
+PRIVACY_VERSION = user_acknowledgment.PRIVACY_VERSION
 EQUIPMENT_PUBLIC_PATH = "/equipment-financing-intake"
 
 # Client-facing welcome copy in English/Spanish, keyed by Language. Spanish
@@ -749,8 +750,8 @@ class CapitalReadinessClaimRequest(RequiredBusinessProfileFields, ClientRoomPinC
     privacy_version: str = Field(default=PRIVACY_VERSION, max_length=32)
     # Texts are optional (the disclosure says so); declining starts the file just the same.
     application_email_consent: bool = False
-    sms_transactional_consent: bool = False
-    sms_marketing_consent: bool = False
+    sms_transactional_consent: bool = Field(default=False, strict=True)
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
 
 
@@ -774,8 +775,8 @@ class DealerIntakeStart(PublicIntakeAttribution, RequiredBusinessProfileFields, 
     privacy_version: str = Field(default=PRIVACY_VERSION, max_length=32)
     # Texts are optional (the disclosure says so); declining starts the file just the same.
     application_email_consent: bool = False
-    sms_transactional_consent: bool = False
-    sms_marketing_consent: bool = False
+    sms_transactional_consent: bool = Field(default=False, strict=True)
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
     preferred_language: Language = Language.EN
     capital_readiness_diagnostic: CapitalReadinessDiagnostic | None = None
@@ -820,8 +821,8 @@ class FundingReviewStart(PublicIntakeAttribution, BusinessProfileFields, ClientR
     privacy_version: str = Field(default=PRIVACY_VERSION, max_length=32)
     # Texts are optional (the disclosure says so); declining starts the file just the same.
     application_email_consent: bool = False
-    sms_transactional_consent: bool = False
-    sms_marketing_consent: bool = False
+    sms_transactional_consent: bool = Field(default=False, strict=True)
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
     preferred_language: Language = Language.EN
     capital_readiness_diagnostic: CapitalReadinessDiagnostic | None = None
@@ -11195,8 +11196,8 @@ class McaRefiStart(PublicIntakeAttribution, RequiredBusinessProfileFields, Clien
     privacy_version: str = Field(default=PRIVACY_VERSION, max_length=32)
     # Texts are optional (the disclosure says so); declining starts the file just the same.
     application_email_consent: bool = False
-    sms_transactional_consent: bool = False
-    sms_marketing_consent: bool = False
+    sms_transactional_consent: bool = Field(default=False, strict=True)
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
     preferred_language: Language = Language.EN
 

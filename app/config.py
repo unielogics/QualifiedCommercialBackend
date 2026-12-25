@@ -9,6 +9,8 @@ from typing import Literal
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from app.qc_address import QC_ADDRESS, is_retired_qc_address
+
 
 def _preserve_provider_key_blanks(source):
     """Explicit blanks for current provider keys disable legacy credential fallback."""
@@ -332,7 +334,8 @@ class Settings(BaseSettings):
     prospect_from_name: str = "Qualified Commercial Dealer Desk"
     prospect_reply_to_email: str = "support@qualifiedcommercial.com"
     prospect_alternate_contact_email: str = "franco@qualifiedcommercial.com"
-    prospect_mailing_address: str = "14 53rd St #408N, Brooklyn, NY 11232"
+    prospect_mailing_address: str = QC_ADDRESS
+    qc_notice_address: str = QC_ADDRESS
     prospect_email_review_seconds: int = 60
     # SES v1 raw messages have a 10 MB wire limit; MIME/base64 overhead makes
     # seven million attachment bytes a conservative all-or-none ceiling.
@@ -360,6 +363,12 @@ class Settings(BaseSettings):
             if normalized in {"0", "false", "no", "off"}:
                 return False
         return True
+
+    @field_validator("prospect_mailing_address", "qc_notice_address", mode="after")
+    @classmethod
+    def migrate_retired_qc_address(cls, value: str) -> str:
+        # Keep an old runtime setting from taking precedence over the corrected default.
+        return QC_ADDRESS if is_retired_qc_address(value) else value
 
     @field_validator("prospect_from_email", mode="after")
     @classmethod

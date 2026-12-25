@@ -230,9 +230,9 @@ class McaIntakeAttribution(Attribution):
 class McaIntakeStart(McaLeadRequest, RequiredBusinessProfileFields):
     resource_handoff_token: str | None = Field(default=None, max_length=180, repr=False)
     employee_count: int = Field(ge=0, le=2147483647)
-    sms_transactional_consent: Literal[True]
+    sms_transactional_consent: bool = Field(default=False, strict=True)
     application_email_consent: Literal[True]
-    sms_marketing_consent: bool = False
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     attribution: McaIntakeAttribution
     monthly_revenue: Range | None = None
     time_in_business: Literal["under_6_months", "6_12_months", "1_2_years", "2_plus_years"] | None = None

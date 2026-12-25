@@ -200,6 +200,31 @@ async def test_first_application_and_retries(workspace, variant, intent):
     ).one().profile_id == profile.id
 
 
+@pytest.mark.parametrize("omit", [False, True])
+async def test_application_without_texts_saves_no_grant_and_retries_safely(workspace, omit):
+    from app.dealer_os.models import DealerSmsConsent
+
+    body = application()
+    if omit:
+        body.pop("sms_transactional_consent")
+    else:
+        body["sms_transactional_consent"] = False
+    first = await workspace.api.post(URL + "/start", json=body)
+    assert first.status_code == 201 and first.json()["created"]
+    body["sms_transactional_consent"] = False
+    retry = await workspace.api.post(URL + "/start", json=body)
+    assert retry.json() == {**first.json(), "created": False}
+    row = (await workspace.db.scalars(select(core.PublicUnderwritingIntake))).one()
+    legal = row.intake_state["legal_acceptance"]
+    assert legal["application_email_consent"]["granted"] is True
+    assert legal["sms_choices"]["transactional"] is False
+    assert legal["sms_choices"]["marketing"] is False
+    assert await workspace.db.scalar(select(func.count()).select_from(DealerSmsConsent)) == 0
+    changed = await workspace.api.post(URL + "/start", json={**body, "sms_transactional_consent": True})
+    assert changed.status_code == 409
+    assert await workspace.db.scalar(select(func.count()).select_from(DealerSmsConsent)) == 0
+
+
 async def test_separate_files_require_confirmation_and_are_confined_to_the_login(workspace):
     api, db = workspace.api, workspace.db
     # An unbound CRM row with a matching email is never taken over.
@@ -274,7 +299,8 @@ async def test_invalid_requests_cannot_open_or_redirect_a_file(workspace):
         {"privacy_accepted": False},
         {"terms_version": "2025-01-01"},
         {"privacy_version": "invented"},
-        {"sms_transactional_consent": False},
+        {"sms_transactional_consent": "false"},
+        {"sms_marketing_consent": 1},
         {"application_email_consent": False},
         {"requested_amount": 0},
         {"notify_client": True},

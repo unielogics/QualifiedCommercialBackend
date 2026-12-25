@@ -79,6 +79,7 @@ from app.models.prospect_outreach import (
     ProspectOutreachProfile,
 )
 from app.models.user import User
+from app.qc_address import current_qc_footer, has_retired_qc_footer
 from app.schemas.prospect_outreach import (
     MarketingCollateralBundleCreate,
     MarketingCollateralBundlePatch,
@@ -562,6 +563,18 @@ def _outreach_profile_advisory_key(lead_type: str) -> int:
         byteorder="big",
         signed=True,
     )
+
+
+def _validate_qc_footer(row: DealerProspectEmailDraft) -> None:
+    # Both copies are delivered as stored. Never silently change reviewed content.
+    locked = row.locked_footer_text or ""
+    plain = row.body_text or ""
+    markup = html.unescape(re.sub(r"<[^>]+>", " ", row.body_html or ""))
+    if current_qc_footer(locked) != locked or has_retired_qc_footer(plain) or has_retired_qc_footer(markup):
+        raise OutreachBlocked(
+            "compliance_footer_retired",
+            "The locked email footer contains a retired company mailing address. Create a new draft.",
+        )
 
 
 def validate_draft_profile_snapshot(row: DealerProspectEmailDraft) -> None:
@@ -4545,6 +4558,7 @@ async def dispatch_draft(
             ),
         )
     try:
+        _validate_qc_footer(row)
         validate_draft_profile_snapshot(row)
         await validate_current_draft_copy(
             db,
@@ -4755,6 +4769,7 @@ async def dispatch_draft(
             detail="Dealer Prospect outreach was disabled before provider delivery.",
         )
     try:
+        _validate_qc_footer(current)
         validate_draft_profile_snapshot(current)
         await validate_current_draft_copy(
             db,

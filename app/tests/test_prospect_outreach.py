@@ -85,7 +85,7 @@ def _draft(*, status: str = "pending_review", version: int = 1) -> DealerProspec
             "Please reply directly to this email with any questions. Replies are monitored at "
             "support@qualifiedcommercial.com. You may also contact franco@qualifiedcommercial.com.\n\n"
             "Learn more: https://qualifiedcommercial.com/industries/auto\n\n"
-            "---\nQualified Commercial · 14 53rd St #408N, Brooklyn, NY 11232\n"
+            "---\nQualified Commercial · 275 Huyler St, Hackensack, NJ 07606\n"
             "Unsubscribe from Dealer Desk email: "
             "https://api.qualifiedcommercial.com/api/v1/dealer-os/prospect-email-unsubscribe/token"
         ),
@@ -495,7 +495,7 @@ async def test_manual_draft_is_validated_snapshotted_and_never_auto_scheduled(mo
             public_api_url="https://api.qualifiedcommercial.com",
             prospect_email_review_seconds=60,
             prospect_email_max_attachment_bytes=7_000_000,
-            prospect_mailing_address="14 53rd St #408N, Brooklyn, NY 11232",
+            prospect_mailing_address="275 Huyler St, Hackensack, NJ 07606",
             prospect_reply_to_email="support@qualifiedcommercial.com",
             prospect_alternate_contact_email="franco@qualifiedcommercial.com",
         ),
@@ -597,7 +597,7 @@ async def test_instruction_bearing_ai_draft_requires_explicit_approval(monkeypat
             public_api_url="https://api.qualifiedcommercial.com",
             prospect_email_review_seconds=60,
             prospect_email_max_attachment_bytes=7_000_000,
-            prospect_mailing_address="14 53rd St #408N, Brooklyn, NY 11232",
+            prospect_mailing_address="275 Huyler St, Hackensack, NJ 07606",
             prospect_reply_to_email="support@qualifiedcommercial.com",
             prospect_alternate_contact_email="franco@qualifiedcommercial.com",
         ),
@@ -1186,6 +1186,30 @@ async def test_sending_claim_is_never_retried(monkeypatch):
     assert result is row
     suppression_check.assert_not_awaited()
     db.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["locked_footer_text", "body_text", "body_html"])
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_retired_company_footer_blocks_dispatch_without_rewriting_copy(monkeypatch, field, wrapped):
+    from app.qc_address import LEGACY_QC_CITY, LEGACY_QC_STREET
+
+    row = _draft()
+    separator = "\n" if wrapped else ", "
+    stale = f"Qualified Commercial · {LEGACY_QC_STREET}{separator}{LEGACY_QC_CITY}"
+    if field == "body_html":
+        stale = "<p>" + stale.replace("·", "&middot;").replace("\n", "<br>") + "</p>"
+    setattr(row, field, stale)
+    original = getattr(row, field)
+    db = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(archived_at=None)), commit=AsyncMock())
+    monkeypatch.setattr(outreach, "load_draft", AsyncMock(return_value=row))
+    monkeypatch.setattr(outreach, "sync_draft_notifications", AsyncMock())
+    monkeypatch.setattr(outreach, "get_settings", lambda: SimpleNamespace(dealer_prospect_pipeline_enabled=True))
+    result = await outreach.dispatch_draft(db, row.id, automatic=True)
+    assert result.status == "blocked" and result.failure_code == "compliance_footer_retired"
+    assert result.auto_send_at is None
+    assert getattr(result, field) == original
+    db.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -2013,7 +2037,7 @@ async def test_test_email_is_self_only_marked_and_does_not_create_a_live_draft(
             prospect_email_max_attachment_bytes=7_000_000,
             prospect_reply_to_email="support@qualifiedcommercial.com",
             prospect_alternate_contact_email="franco@qualifiedcommercial.com",
-            prospect_mailing_address="14 53rd St #408N, Brooklyn, NY 11232",
+            prospect_mailing_address="275 Huyler St, Hackensack, NJ 07606",
             prospect_from_email="no-reply@qualifiedcommercial.com",
             prospect_from_name="Qualified Commercial Dealer Desk",
         ),
@@ -2981,7 +3005,7 @@ def test_seeded_outreach_profiles_are_versioned_and_render_type_specific_copy(mo
         outreach,
         "get_settings",
         lambda: SimpleNamespace(
-            prospect_mailing_address="14 53rd St #408N, Brooklyn, NY 11232",
+            prospect_mailing_address="275 Huyler St, Hackensack, NJ 07606",
             prospect_reply_to_email="support@qualifiedcommercial.com",
             prospect_alternate_contact_email="",
         ),

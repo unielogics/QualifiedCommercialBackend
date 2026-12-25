@@ -44,6 +44,7 @@ from app.models.production_package import ProductionPackage, ProductionTermSheet
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.referral_partner_company import ReferralPartnerCompany
 from app.models.user import User
+from app.qc_address import current_qc_footer
 from app.routers import application_profiles as profile_routes
 from app.schemas.application_profile import FileCreditInviteRequest, VerificationInvitationCreate
 from app.schemas.communication import CommunicationImage, UnifiedCommunicationCompose
@@ -1057,7 +1058,7 @@ async def _email_footer(db: AsyncSession, user: User) -> str:
     if not template:
         return ""
 
-    return _render_footer(template, user)
+    return _render_footer(current_qc_footer(template), user)
 
 
 def _render_footer(template: str, user: User) -> str:

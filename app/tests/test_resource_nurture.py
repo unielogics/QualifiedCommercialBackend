@@ -52,7 +52,7 @@ def test_unsubscribe_capability_cannot_be_used_as_report_capability():
 
 def test_templates_have_scoped_result_link_and_both_unsubscribe_headers():
     row = capture()
-    settings = SimpleNamespace(public_api_url="https://api.example.com", prospect_mailing_address="14 53rd St #408N, Brooklyn, NY 11232",
+    settings = SimpleNamespace(public_api_url="https://api.example.com", prospect_mailing_address="275 Huyler St, Hackensack, NJ 07606",
                                resource_marketing_url="https://qualifiedcommercial.com")
     with patch.object(nurture, "get_settings", return_value=settings), patch.object(nurture.resource_assessments, "_secret", return_value=b"secret"):
         draft = nurture.compose_email(row, 2)

@@ -21,10 +21,10 @@ from pathlib import Path
 DATA_FILE = Path(__file__).resolve().parent.parent / "app" / "services" / "contract_templates_data.py"
 
 QC_FIELD_DEFAULTS = {
-    "qc_principal_place_of_business": "14 53rd St #408N, Brooklyn, NY 11232",
+    "qc_principal_place_of_business": "275 Huyler St, Hackensack, NJ 07606",
     "qc_notice_attn": "Jonathan Franco, Executive Partner",
-    "qc_notice_address_line1": "14 53rd St #408N",
-    "qc_notice_address_line2": "Brooklyn, NY 11232",
+    "qc_notice_address_line1": "275 Huyler St",
+    "qc_notice_address_line2": "Hackensack, NJ 07606",
     "qc_notice_email": "support@qualifiedcommercial.com",
     "qc_notice_counsel_copy": "N/A",
 }
