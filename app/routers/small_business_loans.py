@@ -190,7 +190,7 @@ def _request_values(payload):
     values = payload.model_dump(
         mode="json",
         exclude={
-            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds", "campaign_attribution",
+            "idempotency_key", "program_keys", "quidity_application", "quidity_consent", "quidity_environment", "use_of_funds", "campaign_attribution", "source_path",
         },
     )
     # Older receipts were hashed before this optional selection field existed.
@@ -444,6 +444,8 @@ async def receive(
     snapshots = await _published_offers(db, keys, payload.requested_amount)
     snapshot = snapshots[0]
     purpose = ", ".join(item["name"] for item in snapshots)
+    from app.services.application_pages import form_attribution
+
     page = ("/es" if payload.locale == "es" else "") + "/small-business-loans"
     campaign = "small_business_loans"
     if payload.program_keys:
@@ -477,6 +479,7 @@ async def receive(
             "quidity_consent",
             "quidity_environment",
             "campaign_attribution",
+            "source_path",
         },
     )
     facts["sic_code"] = sic
@@ -527,7 +530,7 @@ async def receive(
                 "source": "small_business_loans",
                 "signup_attribution": {
                     "campaign": campaign,
-                    "page": page,
+                    **form_attribution("loan", payload.source_path, fallback=page),
                     "entry_url": safe_source_url(request.headers.get("referer")),
                     **(payload.campaign_attribution if QUIDITY_PROGRAM in keys else {}),
                 },

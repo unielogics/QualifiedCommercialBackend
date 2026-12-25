@@ -238,6 +238,15 @@ async def list_dealer_ai_leads(
         item.closing_milestone = core.ClosingMilestone.model_validate(display["closing_milestone"]) if display.get("closing_milestone") else None
         item.unseen_activity_count = counts.get(item.bucket_id, 0)
         item.channel_unread_count = channel_unread.get(item.id, 0)
+    from app.services.application_pages import page_fields
+    from app.services.pipeline_leads import STAFF, decorate_leads
+
+    if user.role in STAFF:
+        for item, intake in zip(items, page, strict=True):
+            fields = page_fields(intake)
+            item.public_page = fields["public_page"]
+            item.public_page_inferred = fields["public_page_inferred"]
+        await decorate_leads(db, user, items)
     return core.DealerAILeadListResponse(
         items=items,
         total=total,

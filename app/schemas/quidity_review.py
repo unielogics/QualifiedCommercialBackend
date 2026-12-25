@@ -32,6 +32,7 @@ class ReviewFacts(BaseModel):
 
 
 class ReviewRequest(ReviewFacts):
+    source_path: str | None = Field(default=None, max_length=256, exclude=True)
     idempotency_key: UUID4
     full_name: str = Field(min_length=2, max_length=160)
     business_name: str = Field(min_length=2, max_length=180)

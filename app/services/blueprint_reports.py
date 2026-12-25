@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import select
@@ -16,6 +17,7 @@ from app.config import get_settings
 from app.models.blueprint import BlueprintDelivery, BlueprintSnapshot
 from app.models.bucket import BucketFile, BucketFileAnalysis, BucketShare, BucketUploadLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.services import working_capital_alerts
 from app.services.blueprint_pdf import DEFAULT_BRANDING, PDF_TEMPLATE_VERSION, render_blueprint_pdf
 
 
@@ -290,7 +292,8 @@ def prospective_answers(answers: dict) -> dict | None:
     }
 
 
-async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
+async def snapshot_for(db: AsyncSession, intake, profile) -> tuple[BlueprintSnapshot, UUID | None]:
+    """Return the immutable report and any new staff receipt to dispatch after commit."""
     from app.services.blueprint_programs import build_blueprint_program_report
 
     # Serialize all new snapshots for this file, including retries from another tab.
@@ -394,6 +397,7 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
             )
         )
     ).scalar_one_or_none()
+    receipt = None
     if row is None:
         row = BlueprintSnapshot(
             intake_id=intake.id,
@@ -406,7 +410,24 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> BlueprintSnapshot:
         )
         db.add(row)
         await db.flush()
-    return row
+        if (
+            not awaiting_tax
+            and intake.source_kind == "public_form"
+            and intake.referral_source == "capital_blueprint"
+            and state.get("experience_mode") == "blueprint"
+        ):
+            # Under the intake lock, ignore edits and template revisions even
+            # for completed playbooks that predate the notification ledger.
+            prior = await db.scalar(
+                select(BlueprintSnapshot.id).where(
+                    BlueprintSnapshot.intake_id == intake.id,
+                    BlueprintSnapshot.id != row.id,
+                    BlueprintSnapshot.pdf_status != "waiting_evidence",
+                ).limit(1)
+            )
+            if prior is None:
+                receipt = await working_capital_alerts.queue_playbook(db, intake.id, completed=True)
+    return row, receipt
 
 
 def snapshot_read(row: BlueprintSnapshot) -> dict:

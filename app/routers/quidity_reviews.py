@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -42,7 +42,10 @@ from app.services import (
     quidity_published_screen,
 )
 from app.services import quidity_working_capital as policy
+from app.services.application_pages import page_fields
 from app.services.merchant_activities import find_activity
+from app.services.pipeline_intake import working_intake
+from app.services.working_capital_alerts import deliver_receipt, queue_receipt
 
 PROGRAM = "quidity_working_capital"
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -187,8 +190,8 @@ def received(row, fingerprint):
 
 
 @public.post("/reviews", status_code=201)
-async def receive(payload: ReviewRequest, request: Request, db: Db):
-    data = payload.model_dump(mode="json", exclude={"idempotency_key"})
+async def receive(payload: ReviewRequest, request: Request, db: Db, background_tasks: BackgroundTasks = None):
+    data = payload.model_dump(mode="json", exclude={"idempotency_key", "source_path"})
     fingerprint = hashlib.sha256(
         json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -241,7 +244,11 @@ async def receive(payload: ReviewRequest, request: Request, db: Db):
     )
     db.add_all([client, bucket])
     await db.flush()
+    intake = working_intake(applicant, client.id, bucket.id, path=payload.source_path)
+    db.add(intake)
+    await db.flush()
     profile = ApplicationProfile(
+        intake_id=intake.id,
         client_id=client.id,
         primary_bucket_id=bucket.id,
         vertical="main_street",
@@ -271,6 +278,7 @@ async def receive(payload: ReviewRequest, request: Request, db: Db):
     )
     db.add(row)
     audit(db, row, "received")
+    alert_id = queue_receipt(db, row)
     try:
         await db.commit()
     except IntegrityError:
@@ -279,6 +287,8 @@ async def receive(payload: ReviewRequest, request: Request, db: Db):
         if winner is None:
             raise
         return received(winner, fingerprint)
+    if background_tasks is not None:
+        background_tasks.add_task(deliver_receipt, alert_id)
     return received(row, fingerprint)
 
 
@@ -384,6 +394,12 @@ async def queue(
     }
 
 
+async def review_detail(db, row, published, profile):
+    intake_id = getattr(profile, "intake_id", None)
+    intake = await db.get(PublicUnderwritingIntake, intake_id) if isinstance(intake_id, UUID) else None
+    return {**queue_item(row, published), "intake_id": getattr(intake, "id", None), **page_fields(intake)}
+
+
 @admin.post("/reviews/from-profile")
 async def from_profile(payload: FromProfile, db: Db, user: Officer):
     profile = await application_profiles.load_profile(db, payload.profile_id, user)
@@ -397,7 +413,7 @@ async def from_profile(payload: FromProfile, db: Db, user: Officer):
     policies = await quidity_published_screen.policies_for_profiles(db, [profile.id])
     published = policies.get(profile.id)
     if existing:
-        return queue_item(existing, published)
+        return await review_detail(db, existing, published, profile)
     client = await db.get(Client, profile.client_id) if profile.client_id else None
     bucket = await db.get(Bucket, profile.primary_bucket_id) if profile.primary_bucket_id else None
     intake = (
@@ -442,7 +458,7 @@ async def from_profile(payload: FromProfile, db: Db, user: Officer):
     db.add(row)
     audit(db, row, "opened_from_file", user)
     await db.commit()
-    return queue_item(row, published)
+    return await review_detail(db, row, published, profile)
 
 
 @admin.get("/reviews/{review_id}")
@@ -450,9 +466,9 @@ async def get_review(review_id: UUID, db: Db, user: Officer):
     row = await db.get(WorkingCapitalReview, review_id)
     if row is None or row.profile_id is None:
         raise HTTPException(404, "Review request not found.")
-    await application_profiles.load_profile(db, row.profile_id, user)
+    profile = await application_profiles.load_profile(db, row.profile_id, user)
     policies = await quidity_published_screen.policies_for_profiles(db, [row.profile_id])
-    return queue_item(row, policies.get(row.profile_id))
+    return await review_detail(db, row, policies.get(row.profile_id), profile)
 
 
 @admin.patch("/reviews/{review_id}/verification")
@@ -462,7 +478,7 @@ async def verify(review_id: UUID, payload: Verification, db: Db, user: Officer):
     )
     if row is None or row.profile_id is None:
         raise HTTPException(404, "Review request not found.")
-    await application_profiles.load_profile(db, row.profile_id, user)
+    profile = await application_profiles.load_profile(db, row.profile_id, user)
     prior = row.verification or {}
     patch = payload.facts.model_dump(mode="json", exclude_unset=True)
     approved = {**prior.get("facts", {}), **patch}
@@ -526,7 +542,7 @@ async def verify(review_id: UUID, payload: Verification, db: Db, user: Officer):
         and row.status == payload.disposition
         and row.screening.get("criteria_version") == current["criteria_version"]
     ):
-        return queue_item(row, published)
+        return await review_detail(db, row, published, profile)
     if row.revision != payload.expected_revision:
         raise HTTPException(409, "Another reviewer changed this review. Refresh before saving.")
     previous_status = row.status
@@ -552,7 +568,7 @@ async def verify(review_id: UUID, payload: Verification, db: Db, user: Officer):
         review_note=payload.note,
     )
     await db.commit()
-    return queue_item(row, published)
+    return await review_detail(db, row, published, profile)
 
 
 @admin.get("/program-guide")

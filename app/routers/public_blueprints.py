@@ -251,8 +251,8 @@ async def confirm_recovery(payload: Recover, request: Request, db: AsyncSession 
 
 
 @router.post("/start", status_code=201)
-async def start(payload: Start, request: Request, db: AsyncSession = Depends(get_db)):
-    return await service.start(db, payload, request)
+async def start(payload: Start, request: Request, background: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+    return await service.start(db, payload, request, background=background)
 
 
 @router.post("/save")

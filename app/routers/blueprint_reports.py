@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,7 +15,7 @@ from app.dealer_os.services import client_room
 from app.models.blueprint import BlueprintDelivery
 from app.models.bucket import BucketFile, BucketRequestedDocument, BucketShare
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.services import blueprint_mobile, blueprint_verification
+from app.services import blueprint_mobile, blueprint_verification, working_capital_alerts
 from app.services import blueprint_reports as reports
 from app.services import blueprint_sessions as sessions
 
@@ -196,11 +196,18 @@ async def room_photo_complete(payload: RoomPhotoComplete, request: Request, db: 
     return {"id": str(file.id), "status": file.status}
 
 
-@router.post("/report")
-async def report(payload: Access, db: AsyncSession = Depends(get_db)):
-    intake, profile, _ = await _owner(db, payload.blueprint_token, True)
-    row = await reports.snapshot_for(db, intake, profile)
+async def _save_report(db, intake, profile, background: BackgroundTasks):
+    row, receipt = await reports.snapshot_for(db, intake, profile)
     await db.commit()
+    if receipt is not None:
+        background.add_task(working_capital_alerts.deliver_receipt, receipt)
+    return row
+
+
+@router.post("/report")
+async def report(payload: Access, background: BackgroundTasks, db: AsyncSession = Depends(get_db)):
+    intake, profile, _ = await _owner(db, payload.blueprint_token, True)
+    row = await _save_report(db, intake, profile, background)
     result = reports.snapshot_read(row)
     if blueprint_verification.mobile(intake):
         result["cover_url"] = reports.cover_url(intake, row)
@@ -384,10 +391,9 @@ async def referral(payload: ReferralAccess, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/room/report")
-async def room_report(payload: RoomAccess, request: Request, db: AsyncSession = Depends(get_db)):
+async def room_report(payload: RoomAccess, request: Request, background: BackgroundTasks, db: AsyncSession = Depends(get_db)):
     intake, profile, _ = await _room(db, payload, request)
-    row = await reports.snapshot_for(db, intake, profile)
-    await db.commit()
+    row = await _save_report(db, intake, profile, background)
     result = reports.snapshot_read(row)
     result["mobile"] = blueprint_verification.mobile(intake)
     progress = (intake.intake_state or {}).get("blueprint", {})

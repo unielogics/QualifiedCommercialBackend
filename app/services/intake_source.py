@@ -37,7 +37,7 @@ def source_for_intake(intake, *, include_paid_campaign=False) -> dict | None:
         attribution = {}
     entry = safe_source_url(attribution.get("entry_url"))
     marketing = safe_source_url(attribution.get("page"), relative=True)
-    recorded = bool(entry or marketing)
+    recorded = bool(entry or (marketing and not attribution.get("page_inferred")))
     if not recorded and str(getattr(intake, "variant", "")).startswith("mca"):
         marketing = "https://qualifiedcommercial.com/mca-refinance"
     if not entry and not marketing:

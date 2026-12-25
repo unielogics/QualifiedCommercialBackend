@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 
 from app.models.bucket import BucketFile
 from app.routers import blueprint_reports as routes
@@ -59,11 +59,34 @@ async def test_room_report_does_not_disclose_session_nonce_or_request_fingerprin
     intake = SimpleNamespace(intake_state={"blueprint": {"revision": 3, "answers": {}, "token_nonce": "internal",
         "resume_token_nonce": "also-internal", "start_stamp": "internal-fingerprint", "current_step": 4}})
     monkeypatch.setattr(routes, "_room", AsyncMock(return_value=(intake, Mock(), Mock())))
-    monkeypatch.setattr(reports, "snapshot_for", AsyncMock(return_value=Mock()))
+    receipt = uuid4()
+    monkeypatch.setattr(reports, "snapshot_for", AsyncMock(return_value=(Mock(), receipt)))
     monkeypatch.setattr(reports, "snapshot_read", lambda value: {"report": {}})
-    response = await routes.room_report(Mock(), Mock(), Mock(commit=AsyncMock()))
+    background = BackgroundTasks()
+    response = await routes.room_report(Mock(), Mock(), background, Mock(commit=AsyncMock()))
+    task, = background.tasks
+    assert task.func is reports.working_capital_alerts.deliver_receipt and task.args == (receipt,)
+    assert str(receipt) not in str(response)
     assert response["progress"]["revision"] == 3
     assert "nonce" not in str(response) and "start_stamp" not in str(response)
+
+
+async def test_public_report_dispatches_only_after_commit_and_only_for_new_receipts(monkeypatch):
+    intake = SimpleNamespace(intake_state={})
+    monkeypatch.setattr(routes, "_owner", AsyncMock(return_value=(intake, Mock(), Mock())))
+    receipt = uuid4()
+    snapshot = AsyncMock(side_effect=[(Mock(), receipt), (Mock(), None), (Mock(), uuid4())])
+    monkeypatch.setattr(reports, "snapshot_for", snapshot)
+    monkeypatch.setattr(reports, "snapshot_read", lambda value: {"report": {}})
+    db = Mock(commit=AsyncMock(side_effect=[None, None, RuntimeError("rollback")]))
+    background = BackgroundTasks()
+    assert await routes.report(Mock(), background, db) == {"report": {}}
+    task, = background.tasks
+    assert task.func is reports.working_capital_alerts.deliver_receipt and task.args == (receipt,)
+    await routes.report(Mock(), background, db)
+    with pytest.raises(RuntimeError, match="rollback"):
+        await routes.report(Mock(), background, db)
+    assert len(background.tasks) == 1
 
 
 async def test_room_report_cannot_skip_initial_pin_choice(monkeypatch):

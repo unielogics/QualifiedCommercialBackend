@@ -113,6 +113,7 @@ class DraftOwner(StrictModel):
 
 
 class StartDraft(StrictModel):
+    source_path: str | None = Field(default=None, max_length=256)
     contact: DraftContact
     locale: Literal["en", "es"] = "en"
     applicant_role: ApplicantRole | None = None

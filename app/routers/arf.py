@@ -61,6 +61,7 @@ class ChannelPatch(BaseModel):
 
 
 class ReferralCreate(BaseModel):
+    source_path: str | None = Field(default=None, max_length=256)
     model_config = ConfigDict(extra="forbid")
     idempotency_key: UUID
     full_name: str = Field(min_length=2, max_length=160)
@@ -129,7 +130,7 @@ async def save_contact_referral(
         activity_kind = "tax_funding_readiness.requested"
         activity_summary = purpose
         receipt = "Your readiness review request is with our team."
-        values = payload.model_dump(mode="json", exclude={"idempotency_key"}) | {"focus": readiness_focus}
+        values = payload.model_dump(mode="json", exclude={"idempotency_key", "source_path"}) | {"focus": readiness_focus}
         fingerprint = hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     elif merchant_context:
         category = "merchant_processing"
@@ -169,7 +170,10 @@ async def save_contact_referral(
     await db.flush()
     from app.services.fee_pricing_policy import seed_default_origination
     seed_default_origination(profile)
+    from app.services.application_pages import form_attribution
+
     attribution = {key: value for key, value in {
+        **form_attribution("business", payload.source_path),
         "source": payload.source, "campaign": payload.campaign, "partner": payload.partner,
         "processing_activity": merchant_context,
         "readiness_focus": readiness_focus, "readiness_request_hash": fingerprint,

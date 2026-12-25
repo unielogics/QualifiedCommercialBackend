@@ -64,6 +64,8 @@ from app.schemas.operator_file import (
     IntakePromotionResult,
     PipelineMoveRequest,
     PipelineMoveResult,
+    PlaybookLead,
+    PlaybookReview,
     UnifiedActionDefinition,
     UnifiedActivity,
     UnifiedAuditItem,
@@ -92,8 +94,10 @@ from app.services import (
     funding_requests,
     intake_lifecycle,
     intake_retention,
+    pipeline_leads,
 )
 from app.services.activity_log import log_activity, mark_loan_dirty
+from app.services.application_pages import page_fields
 from app.services.deal_economics import calculate_deal_earnings, optional_float
 from app.services.dealer_partner_access import (
     REFERRAL_PARTNER_ROLES,
@@ -105,6 +109,7 @@ from app.services.operator_file_links import (
     active_links_for_sources,
     queue_link_change_review,
 )
+from app.services.pipeline_intake import PROGRAM, PROGRAM_NAME
 from app.services.user_access import is_audit_client
 
 router = APIRouter(prefix="/operator-files", tags=["operator-files"])
@@ -819,7 +824,13 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 vertical_label=VERTICAL_LABELS[vertical],
                 origin=origin,  # type: ignore[arg-type]
                 origin_label=ORIGIN_LABELS[origin],
-                source_label=partner.name if partner else "UltraFlex application" if draft_progress else "Public AI intake",
+                **(page_fields(intake) if user.role in INTERNAL_ROLES else {}),
+                source_label=(
+                    partner.name if partner else
+                    PROGRAM_NAME if getattr(intake, "referral_source", None) == PROGRAM else
+                    "Funding Playbook" if (intake.intake_state or {}).get("experience_mode") == "blueprint" else
+                    "UltraFlex application" if draft_progress else "Public AI intake"
+                ),
                 amount=_money(funding_requests.intake_requested_amount(intake)),
                 amount_label=_money_label(funding_requests.intake_requested_amount(intake)),
                 working_stage=working,
@@ -860,6 +871,10 @@ async def _bucket_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
         return []
     buckets = list((await db.execute(_with_bucket_relationships(stmt))).scalars().all())
     intake_by_bucket = await _intake_by_bucket_map(db, {bucket.id for bucket in buckets})
+    referral_pages = await pipeline_leads.referral_pages(db, {
+        bucket.id for bucket in buckets if user.role in INTERNAL_ROLES
+        and bucket.id not in intake_by_bucket and bucket.bucket_type == "business_capital_referral"
+    })
     rows: list[UnifiedFileRow] = []
     for bucket in buckets:
         if bucket.id in intake_by_bucket:
@@ -884,6 +899,7 @@ async def _bucket_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 vertical_label=VERTICAL_LABELS[vertical],
                 origin="console",
                 origin_label=ORIGIN_LABELS["console"],
+                public_page=referral_pages.get(bucket.id),
                 source_label="Document room",
                 working_stage=working,
                 normalized_stage=_titleize(bucket.status),
@@ -972,6 +988,9 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
 def _merge_explicit_lineage(root: UnifiedFileRow, linked: UnifiedFileRow) -> None:
     """Fold an explicitly linked physical source into its logical root."""
 
+    if linked.public_page and not root.public_page:
+        root.public_page = linked.public_page
+        root.public_page_inferred = linked.public_page_inferred
     if linked.loan_id and not root.loan_id:
         root.loan_id = linked.loan_id
     if linked.funding_stage:
@@ -1435,7 +1454,8 @@ async def _all_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
     await _decorate_durable_links(rows, user, db)
     rows = _collapse_logical_rows(rows)
     await _decorate_pipeline_state(rows, user, db)
-    rows.sort(key=lambda row: row.updated_at, reverse=True)
+    await pipeline_leads.decorate_leads(db, user, rows)
+    rows.sort(key=lambda row: (row.updated_at, row.id), reverse=True)
     return rows
 
 
@@ -1469,6 +1489,9 @@ def _apply_filters(
                     row.rep_name or "",
                     row.dealer_name or "",
                     row.source_label,
+                    row.public_page or "",
+                    row.working_capital_review.status if row.working_capital_review else "",
+                    row.playbook_lead.stage if row.playbook_lead else "",
                     row.pipeline_status or "",
                     row.underwriting_status or "",
                     " ".join(row.program_tags),
@@ -1569,6 +1592,13 @@ def _rollup(
     )
 
 
+@router.post("/{intake_id}/playbook-review", response_model=PlaybookLead)
+async def acknowledge_playbook(
+    intake_id: UUID, payload: PlaybookReview, user: CurrentUser, db: AsyncSession = Depends(get_db),
+) -> PlaybookLead:
+    return await pipeline_leads.review_playbook(db, user, intake_id, payload.alert_id)
+
+
 @router.get("", response_model=UnifiedFilePage)
 async def list_operator_files(
     user: CurrentUser,
@@ -1577,11 +1607,12 @@ async def list_operator_files(
     origin: str = Query("all"),
     q: str | None = Query(None),
     limit: int = Query(250, ge=1, le=500),
+    offset: int = 0,
 ) -> UnifiedFilePage:
     rows = await _all_rows(user, db)
     rows = _apply_filters(rows, vertical=vertical, origin=origin, q=q)
     return UnifiedFilePage(
-        items=rows[:limit],
+        items=rows[max(offset, 0):max(offset, 0) + limit],
         rollup=_rollup(
             rows, include_pipeline_economics=user.role in INTERNAL_ROLES
         ),

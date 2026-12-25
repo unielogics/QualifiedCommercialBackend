@@ -171,8 +171,9 @@ async def test_pdf_template_release_creates_new_snapshot_without_rewriting_prior
     from app.services import blueprint_reports as reports
 
     intake, profile, _ = session()
+    intake.source_kind, intake.referral_source = "public_form", "capital_blueprint"
     intake.intake_state["blueprint"].update(mobile=True, answers={"public_flow_version": 3,
-        "business_age_band": "1_to_2", "tax_input_mode": "later", "bank_input_mode": "later"})
+        "business_age_band": "1_to_2", "tax_input_mode": "upload", "bank_input_mode": "later"})
     monkeypatch.setattr(reports, "suggested_evidence", AsyncMock(return_value={}))
     monkeypatch.setattr("app.services.blueprint_programs.build_blueprint_program_report", AsyncMock(return_value={
         "program_results": [], "missing_information": [], "status": "needs_information"}))
@@ -194,16 +195,33 @@ async def test_pdf_template_release_creates_new_snapshot_without_rewriting_prior
         row.id = uuid4()
         stored[row.input_fingerprint] = row
 
-    db = Mock(execute=AsyncMock(side_effect=execute), add=Mock(side_effect=add), flush=AsyncMock())
+    def prior_snapshot(query):
+        params = query.compile().params.values()
+        assert intake.id in params and "waiting_evidence" in params
+        return next((row.id for row in stored.values()
+                     if row.id not in params and row.pdf_status != "waiting_evidence"), None)
+
+    db = Mock(execute=AsyncMock(side_effect=execute), add=Mock(side_effect=add), flush=AsyncMock(),
+              scalar=AsyncMock(side_effect=prior_snapshot))
+    queue = AsyncMock(return_value=uuid4())
+    monkeypatch.setattr(reports.working_capital_alerts, "queue_playbook", queue)
     monkeypatch.setattr(reports, "PDF_TEMPLATE_VERSION", 2)
-    previous = await reports.snapshot_for(db, intake, profile)
+    waiting, receipt = await reports.snapshot_for(db, intake, profile)
+    assert waiting.pdf_status == "waiting_evidence" and receipt is None
+    queue.assert_not_awaited()
+    intake.intake_state["blueprint"]["answers"]["tax_input_mode"] = "later"
+    previous, receipt = await reports.snapshot_for(db, intake, profile)
+    assert previous.pdf_status == "queued" and receipt == queue.return_value
+    queue.assert_awaited_once_with(db, intake.id, completed=True)
     previous.pdf_status, previous.pdf_file_id = "ready", uuid4()
     previous_payload = deepcopy(previous.report)
     old_file = previous.pdf_file_id
-    assert await reports.snapshot_for(db, intake, profile) is previous
+    assert await reports.snapshot_for(db, intake, profile) == (previous, None)
     monkeypatch.setattr(reports, "PDF_TEMPLATE_VERSION", 3)
-    updated = await reports.snapshot_for(db, intake, profile)
+    updated, receipt = await reports.snapshot_for(db, intake, profile)
+    assert receipt is None
+    queue.assert_awaited_once()
     assert updated.id != previous.id and updated.input_fingerprint != previous.input_fingerprint
     assert updated.report["pdf_template_version"] == 3 and updated.pdf_status == "queued"
     assert previous.report == previous_payload and previous.pdf_file_id == old_file and previous.pdf_status == "ready"
-    assert len(stored) == 2
+    assert len(stored) == 3

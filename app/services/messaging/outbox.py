@@ -34,6 +34,7 @@ from app.services.messaging.redact import mask_all
 log = logging.getLogger(__name__)
 PERMISSION_REQUEST_CONTEXT = "marketing_permission"
 CONNECTION_ALERT_CONTEXT = "plaid_connection_alert"
+WORKING_CAPITAL_ALERT_CONTEXT = "working_capital_alert"
 
 
 @dataclass
@@ -470,6 +471,24 @@ async def mark_delivery(
         return False
 
     now = datetime.now(UTC)
+    context = getattr(row, "context", "")
+    admin_alert = context in {CONNECTION_ALERT_CONTEXT, WORKING_CAPITAL_ALERT_CONTEXT}
+    if context == WORKING_CAPITAL_ALERT_CONTEXT and row.request_id and status != "opened":
+        # A late delivery must never reopen a bounced or complained receipt.
+        from app.models.working_capital_alert import WorkingCapitalAlert
+
+        try:
+            identifier = UUID(row.request_id)
+        except ValueError:
+            identifier = None
+        if identifier is not None:
+            alert = await db.get(WorkingCapitalAlert, identifier, with_for_update=True)
+            if alert and alert.email_state in {"sent", "delivered"}:
+                if status == "delivered" and row.status not in {"bounced", "complained"}:
+                    alert.email_state = "delivered"
+                elif status in {"bounced", "complained"}:
+                    alert.email_state = "failed"
+                    alert.email_error = status
     if status == "opened":
         # Image-blocking makes an unopened message indistinguishable from an
         # unloaded pixel, so this never becomes the row's status.
@@ -481,10 +500,9 @@ async def mark_delivery(
     else:
         row.status = status
         row.failed_at = now
-        admin_alert = getattr(row, "context", "") == CONNECTION_ALERT_CONTEXT
         if detail:
             row.detail = status if admin_alert else detail[:500]
-        if admin_alert and row.request_id:
+        if context == CONNECTION_ALERT_CONTEXT and row.request_id:
             # The worker binds the event UUID as its ledger request ID.
             # Keep emailed_at as the time SES accepted this now-failed send.
             from app.models.connection_event import ConnectionEvent

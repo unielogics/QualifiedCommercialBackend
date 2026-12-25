@@ -68,6 +68,7 @@ ExitStrategy = Literal["market_and_sell", "conventional_refinance", "partner_buy
 
 
 class ForeclosureRescueIntakeCreate(business_profile.RequiredBusinessProfileFields):
+    source_path: str | None = Field(default=None, max_length=256)
     submitter_type: SubmitterType
     contact_name: str = Field(min_length=1, max_length=180)
     firm_name: str | None = Field(default=None, max_length=180)
@@ -486,7 +487,9 @@ async def _create_foreclosure_rescue(
     db.add(link)
     await db.flush()
     token = _new_public_token()
-    rescue_details = payload.model_dump(mode="json")
+    from app.services.application_pages import form_attribution
+
+    rescue_details = payload.model_dump(mode="json", exclude={"source_path"})
     rescue_details["client_email"] = str(payload.client_email) if payload.client_email else None
     rescue_details["request_classification"] = request_classification
     rescue_details["above_published_program_max"] = above_published_program_max
@@ -521,6 +524,7 @@ async def _create_foreclosure_rescue(
         intake_state={
             "messages": [],
             "source": "foreclosure_rescue",
+            **({"signup_attribution": form_attribution("rescue", payload.source_path)} if actor is None else {}),
             **business_profile.state_entry(payload),
             "foreclosure_rescue": rescue_details,
             "program_terms": program_terms(),

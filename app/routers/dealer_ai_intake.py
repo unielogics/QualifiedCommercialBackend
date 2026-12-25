@@ -137,6 +137,7 @@ from app.schemas.bucket import (
 from app.schemas.capital_readiness import CapitalReadinessRead
 from app.schemas.common import ORMModel
 from app.schemas.fee_economics import ClosingMilestone, ProjectedFeeEconomics
+from app.schemas.operator_file import PipelineLeadFields
 from app.schemas.phone import OptionalPhone, RequiredPhone
 from app.schemas.retention import (  # noqa: F401  (handlers reach this through core)
     LegalHoldChange,
@@ -2058,7 +2059,7 @@ class DealerIntakeResponse(BaseModel):
     credit_check: dict[str, Any] | None = None
 
 
-class DealerAILeadRow(BaseModel):
+class DealerAILeadRow(PipelineLeadFields):
     profile_id: UUID | None = None
     ultraflex_progress_stage: str | None = None
     projected_fee_economics: ProjectedFeeEconomics | None = None
