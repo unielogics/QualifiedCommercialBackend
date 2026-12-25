@@ -8,8 +8,10 @@ from collections import deque
 from datetime import date
 from typing import Annotated
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -61,8 +63,7 @@ def _unique_fields(pairs):
     return result
 
 
-@router.post("/public/ultraflex/offer-visits", status_code=204, response_class=Response)
-async def offer_visit(request: Request, db: Database) -> Response:
+async def _validated_visit(request: Request) -> tuple[UUID, str, dict[str, str]]:
     if not _allowed_origin(request.headers.get("origin")):
         raise HTTPException(403, "Invalid origin.", headers=_NO_STORE)
     _throttle(request)
@@ -73,11 +74,7 @@ async def offer_visit(request: Request, db: Database) -> Response:
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
         raise HTTPException(415, "Use JSON.", headers=_NO_STORE)
 
-    body = bytearray()
-    async for part in request.stream():
-        if len(body) + len(part) > 1024:
-            raise HTTPException(413, "Visit too large.", headers=_NO_STORE)
-        body.extend(part)
+    body = await request.body()
     try:
         value = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
         if not isinstance(value, dict) or set(value) != {
@@ -99,8 +96,46 @@ async def offer_visit(request: Request, db: Database) -> Response:
     except (ValueError, RecursionError):
         raise HTTPException(422, "Invalid visit.", headers=_NO_STORE) from None
 
-    await record_visit(db, key, locale, tags)
+    return key, locale, tags
+
+
+class _VisitRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def bounded(request: Request) -> Response:
+            # Shared financial-route dependencies can inspect JSON on any
+            # "offer" path. Limit and validate this receipt before they run.
+            size = 0
+
+            async def receive():
+                nonlocal size
+                message = await request.receive()
+                size += len(message.get("body", b""))
+                if size > 1024:
+                    raise HTTPException(413, "Visit too large.", headers=_NO_STORE)
+                return message
+
+            limited = Request(request.scope, receive=receive)
+            limited.state.offer_visit = await _validated_visit(limited)
+            return await handler(limited)
+
+        return bounded
+
+
+async def offer_visit(request: Request, db: Database) -> Response:
+    await record_visit(db, *request.state.offer_visit)
     return Response(status_code=204, headers=_NO_STORE)
+
+
+router.add_api_route(
+    "/public/ultraflex/offer-visits",
+    offer_visit,
+    methods=["POST"],
+    status_code=204,
+    response_class=Response,
+    route_class_override=_VisitRoute,
+)
 
 
 @router.get("/admin/ai-underwriter-leads/ultraflex-offer", response_model=OfferReport)

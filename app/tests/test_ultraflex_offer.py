@@ -161,6 +161,38 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         assert result["cost_per_lead_usd"] is result["spend_usd"] is None
 
 
+async def test_receipts_are_bounded_before_shared_financial_dependencies(setup_offer):
+    from fastapi import Depends, FastAPI, Request
+
+    from app.db import get_db
+    from app.services.blueprint_capabilities import guard
+
+    original, _, _, _, _ = setup_offer
+    app = FastAPI()
+    app.dependency_overrides[get_db] = original.dependency_overrides[get_db]
+    inspected = []
+
+    async def observe(request: Request):
+        inspected.append(await request.json())
+
+    app.include_router(api.router, prefix="/api/v1", dependencies=[Depends(observe), Depends(guard)])
+
+    async def oversized():
+        yield b"x" * 1024
+        yield b"x"
+        raise AssertionError("The handler must stop reading when it crosses the cap")
+
+    async with browser(app) as client:
+        headers = {"content-type": "application/json"}
+        result = await client.post(VISITS, content=oversized(), headers=headers)
+        assert result.status_code == 413
+        assert (await client.post(VISITS, json={"intake_id": str(uuid4())})).status_code == 422
+        assert not inspected
+        valid = entry()
+        assert (await client.post(VISITS, json=valid)).status_code == 204
+        assert inspected == [valid]
+
+
 async def test_invalid_visits_are_discarded_without_echo_or_application_side_effects(setup_offer):
     app, db, _, settings, _ = setup_offer
     canary = "sensitive@example.com"
