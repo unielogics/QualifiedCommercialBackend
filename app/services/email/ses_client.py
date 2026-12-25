@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from email import policy
 from email.message import EmailMessage
 from email.utils import formataddr
 
@@ -163,6 +164,7 @@ def send_raw_email(
     reply_to: str | None = None,
     headers: dict[str, str] | None = None,
     include_social_footer: bool = True,
+    single_attempt: bool = False,
 ) -> SesSendResult:
     """Send a MIME email through SES.
 
@@ -221,22 +223,38 @@ def send_raw_email(
                 filename=filename,
             )
 
-        client = _ses_client(settings.ses_region or "us-east-1")
+        client = (_ses_client(settings.ses_region or "us-east-1", single_attempt=True)
+                  if single_attempt else _ses_client(settings.ses_region or "us-east-1"))
+        # Keep the one-click header an ASCII URL, not an encoded-word, and
+        # serialize SMTP line endings while preserving MIME transfer encoding.
+        wire = msg.as_bytes(policy=policy.SMTP.clone(max_line_length=900)) if single_attempt else msg.as_bytes()
         kwargs: dict = {
             "Source": formataddr(((source_name or "Qualified Commercial").strip(), from_addr)),
             # Envelope recipients include BCC; the MIME message has no Bcc header,
             # so blind recipients get the mail but stay hidden from To/Cc.
             "Destinations": recipients + cc + bcc,
-            "RawMessage": {"Data": msg.as_bytes()},
+            "RawMessage": {"Data": wire},
         }
         cfg_set = settings.ses_configuration_set.strip()
         if cfg_set:
             kwargs["ConfigurationSetName"] = cfg_set
         resp = client.send_raw_email(**kwargs)
         msg_id = resp.get("MessageId")
-        log.info("ses_client: raw sent to=%s cc=%s bcc=%d message_id=%s", recipients, cc, len(bcc), msg_id)
+        if not single_attempt:
+            log.info("ses_client: raw sent to=%s cc=%s bcc=%d message_id=%s", recipients, cc, len(bcc), msg_id)
         return SesSendResult(True, msg_id, "sent")
     except Exception as exc:  # noqa: BLE001
+        if single_attempt:
+            from botocore.exceptions import ClientError
+
+            _emit_provider_failure("send_raw_email", exc)
+            if isinstance(exc, ClientError):
+                code = exc.response.get("Error", {}).get("Code")
+                if code in {"Throttling", "ThrottlingException", "TooManyRequestsException", "LimitExceededException"}:
+                    return SesSendResult(False, None, "throttled")
+                if code == "MessageRejected":
+                    return SesSendResult(False, None, "ses_rejected")
+            return SesSendResult(False, None, "delivery_unconfirmed")
         log.warning("ses_client: raw send failed to=%s cc=%s: %s", recipients, cc, exc)
         _emit_provider_failure("send_raw_email", exc)
         return SesSendResult(False, None, f"send_failed: {exc}")

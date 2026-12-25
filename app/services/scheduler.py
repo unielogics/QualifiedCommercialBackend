@@ -515,6 +515,10 @@ def start_scheduler() -> None:
         max_instances=1,
     )
     scheduler.add_job(
+        _wrap(job_pipeline_follow_up), "interval", minutes=1, id="pipeline_follow_up",
+        replace_existing=True, coalesce=True, max_instances=1,
+    )
+    scheduler.add_job(
         _wrap(job_working_capital_alerts),
         "interval",
         minutes=1,
@@ -1531,6 +1535,12 @@ async def job_application_plaid_refresh() -> None:
     result = await refresh_due()
     if result["items"]:
         log.info("application_plaid_refresh: synced %s item(s)", result["items"])
+
+
+async def job_pipeline_follow_up() -> None:
+    from app.services.pipeline_follow_up import drain
+
+    await drain()
 
 
 async def job_working_capital_alerts() -> None:

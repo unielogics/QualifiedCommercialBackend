@@ -532,7 +532,7 @@ async def mark_delivery(
         # is explicitly educational outreach too. Other client transactional
         # mail remains outside this outreach suppression rule.
         outreach = row.prospect_id is not None or getattr(row, "context", "") in {
-            "resource_nurture", "email_marketing", PERMISSION_REQUEST_CONTEXT,
+            "resource_nurture", "email_marketing", "pipeline_follow_up", PERMISSION_REQUEST_CONTEXT,
         }
         if (outreach or admin_alert) and row.to_email and _is_permanent(event, detail):
             from app.services.prospect_outreach import set_suppression

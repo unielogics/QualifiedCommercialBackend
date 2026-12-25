@@ -119,6 +119,12 @@ async def enroll(db, *, email: str, consent: bool, source: str, program: str | N
         id=enrollment_key, subscriber_id=subscriber_id, source=source[:120], program=(program or "")[:120] or None,
         outcome=(outcome or "")[:120] or None, client_id=client_id, intake_id=intake_id, consent_version=CONSENT_VERSION,
     ).on_conflict_do_nothing(index_elements=["id"]))
+    if source == "capital_blueprint" and intake_id:
+        from app.services.pipeline_follow_up import enroll as enroll_follow_up
+
+        # One file-specific sequence replaces the generic social welcome.
+        if await enroll_follow_up(db, intake_id, address):
+            return
     await queue_step(db, subscriber_id, 0, datetime.now(UTC))
 
 
