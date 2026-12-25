@@ -23,10 +23,13 @@ from app import request_context
 from app.config import get_settings
 from app.db import SessionLocal
 from app.dealer_os.models import DealerBusiness
+from app.enums import LoanStage
 from app.models.application_profile import ApplicationProfile
 from app.models.bucket import Bucket
+from app.models.loan import Loan
 from app.models.message_send import MessageSend
 from app.models.notification import Notification
+from app.models.payments import ActualFundingConfirmation
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.working_capital_alert import WorkingCapitalAlert as Alert
 from app.models.working_capital_review import WorkingCapitalReview as Review
@@ -40,7 +43,7 @@ log = logging.getLogger(__name__)
 _EASTERN = ZoneInfo("America/New_York")
 _RETRY_MINUTES = (1, 5, 15, 60, 180)
 _CLOSED = (
-    "archived", "closed", "closed_won", "closed_lost", "completed", "funded",
+    "archived", "closed", "closed_won", "closed_lost", "disqualified", "funded",
     "declined", "denied", "withdrawn", "suspended", "canceled", "cancelled",
 )
 
@@ -96,7 +99,18 @@ async def queue_playbook(db: AsyncSession, intake_id: UUID, *, completed: bool =
 
 def _open_file():
     p, i = ApplicationProfile, PublicUnderwritingIntake
+    # Funding may be confirmed independently of the intake status. An intake
+    # marked completed can still be open for staff review.
+    funded = select(Loan.id).where(
+        Loan.stage == LoanStage.FUNDED,
+        or_(Loan.source_intake_id == i.id, Loan.id == i.promoted_loan_id, Loan.id == p.loan_id),
+    ).correlate(i, p).exists()
+    confirmed = select(ActualFundingConfirmation.id).where(
+        ActualFundingConfirmation.application_profile_id == p.id,
+        ActualFundingConfirmation.superseded_at.is_(None),
+    ).correlate(p).exists()
     return (
+        ~funded, ~confirmed,
         p.underwriting_status.not_in(_CLOSED),
         i.archived_at.is_(None), i.delete_requested_at.is_(None),
         i.status.not_in(_CLOSED), i.outcome_status.not_in(_CLOSED),

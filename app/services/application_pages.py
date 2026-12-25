@@ -121,8 +121,19 @@ def page_fields(intake) -> dict:
     if not page and isinstance(state, dict):
         prefix = "/es" if getattr(intake, "preferred_language", None) == "es" else ""
         if getattr(intake, "referral_source", None) == "capital_blueprint":
-            page = prefix + "/funding-playbook"
+            blueprint = state.get("blueprint")
+            answers = blueprint.get("answers") if isinstance(blueprint, dict) else None
+            page = prefix + (
+                "/funding-playbook"
+                if isinstance(answers, dict) and answers.get("public_flow_version") == 2
+                else "/business-funding-check"
+            )
         elif state.get("experience_mode") == "ultraflex_staged":
             page = prefix + "/ultraflex"
+        elif getattr(intake, "source_kind", None) == "public_form":
+            if getattr(intake, "variant", None) == "commercial_foreclosure_bailout_v1":
+                page = prefix + "/foreclosure-bailout"
+            elif getattr(intake, "variant", None) == "mca_refi_v1":
+                page = prefix + "/mca-refinance"
         inferred = bool(page)
     return {"public_page": page, "public_page_inferred": inferred}

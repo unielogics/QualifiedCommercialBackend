@@ -9,6 +9,7 @@ from app.models.activity import Activity
 from app.models.application_profile import ApplicationProfile as Profile
 from app.models.blueprint import BlueprintSnapshot
 from app.models.bucket import Bucket
+from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.models.working_capital_alert import WorkingCapitalAlert as Alert
 from app.models.working_capital_review import WorkingCapitalReview as Review
@@ -70,8 +71,9 @@ async def reconcile_pipeline_leads(db):
     """Idempotent release catch-up. The caller controls the transaction."""
     counts = dict(linked=0, working_capital=0, playbook_signup=0, playbook_completed=0, conflicts=0)
     stmt = (
-        select(Review, Profile)
+        select(Review, Profile, Client.email)
         .join(Profile, Profile.id == Review.profile_id)
+        .join(Client, Client.id == Profile.client_id)
         .join(Bucket, Bucket.id == Profile.primary_bucket_id)
         .where(
             Review.consent["disclosure"].as_string() == "working-capital-contact-v1",
@@ -82,12 +84,18 @@ async def reconcile_pipeline_leads(db):
             Bucket.archived_at.is_(None),
             Bucket.status.not_in(alerts._CLOSED),
         )
-        .with_for_update(of=[Review, Profile])
+        .with_for_update(of=[Review, Profile, Client])
     )
-    for review, profile in (await db.execute(stmt)).all():
+    for review, profile, email in (await db.execute(stmt)).all():
         if not profile.intake_id:
-            if await db.scalar(
-                select(Intake.id).where(Intake.bucket_id == profile.primary_bucket_id)
+            # Never repopulate a staff-corrected address from a stale submission.
+            submitted = str(review.applicant_data.get("email") or "").strip().casefold()
+            if (
+                not submitted
+                or submitted != (email or "").strip().casefold()
+                or await db.scalar(
+                    select(Intake.id).where(Intake.bucket_id == profile.primary_bucket_id)
+                )
             ):
                 counts["conflicts"] += 1
                 continue

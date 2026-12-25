@@ -15,7 +15,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake as In
 from app.models.working_capital_alert import WorkingCapitalAlert as Alert
 from app.models.working_capital_review import WorkingCapitalReview as Review
 from app.schemas.operator_file import PlaybookLead, WorkingCapitalSummary
-from app.services import quidity_published_screen
+from app.services import quidity_published_screen, working_capital_alerts
 from app.services.application_pages import public_path
 from app.services.pipeline_intake import public_playbooks
 
@@ -93,6 +93,19 @@ async def decorate_leads(db, user, rows):
                 .order_by(Review.created_at.desc(), Review.id)
             )
         ).all()
+        # Don't count a closed website submission as outstanding in the UI
+        # after it has left the email reminder population.
+        waiting = {
+            r.id
+            for r, _ in reviews
+            if r.status == "received"
+            and (r.consent or {}).get("disclosure") == "working-capital-contact-v1"
+        }
+        if waiting:
+            active = set(
+                await db.scalars(working_capital_alerts._pending().where(Review.id.in_(waiting)))
+            )
+            reviews = [(r, a) for r, a in reviews if r.id not in waiting or r.id in active]
         policies = await quidity_published_screen.policies_for_profiles(
             db,
             list({review.profile_id for review, _ in reviews}),

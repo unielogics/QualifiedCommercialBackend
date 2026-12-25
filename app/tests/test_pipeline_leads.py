@@ -125,6 +125,10 @@ async def test_historical_link_is_idempotent_and_preserves_existing_file(desk):
         applicant_data=sample().model_dump(mode="json"),
     )
     db.add(review)
+    await db.flush()
+    assert (await pipeline_intake.reconcile_pipeline_leads(db))["conflicts"] == 1
+    assert profile.intake_id is None
+    client.email = review.applicant_data["email"]
     await db.commit()
     lead, _, p = await _file(
         db,

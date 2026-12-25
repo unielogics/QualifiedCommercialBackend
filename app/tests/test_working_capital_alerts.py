@@ -174,6 +174,7 @@ async def test_no_nonproduction_send_or_forbidden_recipients(desk):
 async def test_exclude_staff_opened_closed_suspended_and_archived_files(desk):
     await _application(desk, web=False)
     (await _application(desk)).intake.outcome_status = "denied"
+    (await _application(desk)).intake.outcome_status = "disqualified"
     (await _application(desk)).bucket.archived_at = desk.now
     (await _application(desk)).profile.underwriting_status = "withdrawn"
     (await _application(desk)).profile.underwriting_status = "closed_lost"
@@ -186,6 +187,13 @@ async def test_exclude_staff_opened_closed_suspended_and_archived_files(desk):
     assert {a.email_state for a in await _rows(Alert)} == {"skipped"}
     assert not await _rows(Notification) and not await _rows(MessageSend)
     desk.provider.send_email.assert_not_called()
+
+
+async def test_completed_intake_waiting_for_staff_is_still_actionable(desk):
+    (await _application(desk)).intake.status = "completed"
+    await desk.db.commit()
+    await scheduler.job_working_capital_alerts()
+    desk.provider.send_email.assert_called_once()
 
 
 async def test_rejected_email_retried_without_another_bell_and_reminders_can_be_disabled(desk):
