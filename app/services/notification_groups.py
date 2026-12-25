@@ -12,6 +12,7 @@ from app.models.user import User
 
 NotificationGroup = Literal["sms", "email", "general"]
 CONNECTION_ALERT_TARGET = "plaid_connection"
+LEAD_ALERT_TARGET = "lead_activity"
 
 
 def recipient_scope(user: User):
@@ -26,7 +27,11 @@ def recipient_scope(user: User):
     ):
         return own
     # Many older notifications have a NULL target_type.
-    return own & Notification.target_type.is_distinct_from(CONNECTION_ALERT_TARGET)
+    return (
+        own
+        & Notification.target_type.is_distinct_from(CONNECTION_ALERT_TARGET)
+        & Notification.target_type.is_distinct_from(LEAD_ALERT_TARGET)
+    )
 
 
 def group_for(event_type: str, category: str, meta: dict | None) -> NotificationGroup:
