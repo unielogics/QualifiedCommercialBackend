@@ -40,23 +40,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta, timezone
-
-# Don't re-summarize a single loan more than once per this window —
-# a chatty loan was triggering ~20 redundant Living-Profile rebuilds a
-# day. The dirty flag stays set so it still refreshes once the window
-# passes (or sooner if forced elsewhere).
-MIN_RESUMMARIZE_MINUTES = 60
+from collections.abc import Iterable, Mapping
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import SessionLocal
 from app.models.activity import Activity
 from app.models.loan import Loan
 from app.services.ai import engagement, summarizer
+
+# Don't re-summarize a single loan more than once per this window —
+# a chatty loan was triggering ~20 redundant Living-Profile rebuilds a
+# day. The dirty flag stays set so it still refreshes once the window
+# passes (or sooner if forced elsewhere).
+MIN_RESUMMARIZE_MINUTES = 60
 
 log = logging.getLogger(__name__)
 
@@ -127,17 +128,17 @@ async def drain_summary_dirty(*, limit: int = 20) -> int:
     async with SessionLocal() as db:
         rows = (
             await db.execute(
-                select(Loan).where(Loan.summary_dirty == True).limit(limit)
+                select(Loan).where(Loan.summary_dirty == true()).limit(limit)
             )
         ).scalars().all()
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         for loan in rows:
             # Engagement gate — don't burn LLM tokens on paused loans.
             # `is_paused` is sync; takes the loan instance directly.
             if engagement.is_paused(loan):
                 loan.summary_dirty = False
-                loan.summary_refreshed_at = datetime.now(timezone.utc)
+                loan.summary_refreshed_at = datetime.now(UTC)
                 continue
 
             # Throttle: skip if summarized within the window. Leave the
@@ -151,7 +152,7 @@ async def drain_summary_dirty(*, limit: int = 20) -> int:
             try:
                 await summarizer.refresh_summary(db, loan.id)
                 loan.summary_dirty = False
-                loan.summary_refreshed_at = datetime.now(timezone.utc)
+                loan.summary_refreshed_at = datetime.now(UTC)
                 refreshed += 1
             except Exception:
                 # Leave dirty=True so the next tick retries. The
@@ -188,6 +189,7 @@ INTERNAL_ONLY = "internal_only"
 # without explicit opt-in. When a new kind lands it should be tagged
 # here in the same commit.
 _KIND_VISIBILITY: dict[str, str] = {
+    "ultraflex.offer_visit": INTERNAL_ONLY,
     # Loan lifecycle
     "loan.created": CLIENT_VISIBLE,
     "loan.stage_change": CLIENT_VISIBLE,
@@ -258,7 +260,6 @@ _KIND_VISIBILITY: dict[str, str] = {
     "settings.updated": INTERNAL_ONLY,
     "summary.refreshed": INTERNAL_ONLY,
     "ai_task.broker_suggestion_filed": OPERATOR_VISIBLE,
-    "loan.property_intake_completed": CLIENT_VISIBLE,
 }
 
 
@@ -283,8 +284,6 @@ def is_visible_to(kind: str, audience: str) -> bool:
 
 # ── Diff-aware writers ─────────────────────────────────────────────
 
-
-from typing import Iterable, Mapping  # noqa: E402
 
 # Re-export for callers; lets them write `from activity_log import User`
 # rather than knowing where the model lives.

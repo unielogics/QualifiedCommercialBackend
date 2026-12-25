@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     capital_app_url: str = "https://capital.qualifiedcommercial.com"
     public_api_url: str = "https://api.qualifiedcommercial.com"
     resource_marketing_url: str = "https://qualifiedcommercial.com"
+    # Private, operator-reviewed daily offer-only aggregate CSV. Empty disables costs.
+    ultraflex_offer_spend_csv: str = ""
     blueprint_mobile_enabled: bool = False
     blueprint_plaid_redirect_uri: str = ""
     blueprint_waf_proxy_secret: SecretStr = SecretStr("")

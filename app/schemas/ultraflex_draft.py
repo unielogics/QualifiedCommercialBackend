@@ -23,7 +23,7 @@ from app.schemas.quidity_submission import (
     us_phone,
 )
 from app.services.business_profile import normalize_website
-from app.services.pilot_campaign_attribution import ultraflex_attribution
+from app.services.ultraflex_offer_labels import initial_campaign
 
 Channel = Literal["email", "sms"]
 ApplicantRole = Literal["owner", "representative"]
@@ -125,7 +125,7 @@ class StartDraft(StrictModel):
     @field_validator("campaign_attribution", mode="before")
     @classmethod
     def known_campaign_tags(cls, value):
-        return ultraflex_attribution(value)
+        return initial_campaign(value)
 
     @model_validator(mode="after")
     def identifiable_contact(self):

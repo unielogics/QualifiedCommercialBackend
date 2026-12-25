@@ -1,0 +1,199 @@
+"""QC-only landing cohorts, independent of the existing file-creation reports."""
+
+from collections import Counter, defaultdict
+from datetime import UTC, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from pydantic import BaseModel
+from sqlalchemy import String, and_, cast, func, or_, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.activity import Activity
+from app.models.application_profile import ApplicationProfile
+from app.models.payments import ActualFundingConfirmation
+from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
+from app.schemas.file_overview import FileOverviewPeriod
+from app.services.ultraflex_offer_labels import FIELDS, PLACEMENTS, offer_labels
+from app.services.ultraflex_offer_spend import Cohort, DailySpend, complete_totals
+
+VISIT = "ultraflex.offer_visit"
+WINDOW = timedelta(minutes=30)
+RACE = timedelta(minutes=5)
+DIRECT = ("unattributed", "", "", "")
+
+
+class OfferRow(BaseModel):
+    source: Literal["meta", "facebook", "instagram", "google", "unattributed"]
+    medium: str
+    campaign: str
+    content: str
+    landing_visits: int
+    application_starts: int
+    application_submissions: int
+    funding_confirmations: int
+    spend_usd: float | None
+    cost_per_lead_usd: float | None
+    cost_per_submission_usd: float | None
+    cost_per_funded_usd: float | None
+
+
+class OfferReport(BaseModel):
+    period: FileOverviewPeriod
+    rows: list[OfferRow]
+
+
+async def record_visit(db: AsyncSession, key: UUID, locale: str, tags: dict[str, str]) -> None:
+    # The existing activity primary key makes concurrent POSTs idempotent. Never
+    # update the first labels, language or receipt time on retries or refresh.
+    await db.execute(
+        insert(Activity.__table__)
+        .values(
+            id=key,
+            kind=VISIT,
+            actor_label="ultraflex_public",
+            summary="Viewed the public UltraFlex offer",
+            request_id=None,
+            payload={"locale": locale, "labels": tags},
+        )
+        .on_conflict_do_nothing(index_elements=[Activity.id])
+    )
+
+
+def _cohort(tags: object) -> Cohort | None:
+    if tags == {}:
+        return DIRECT
+    if not isinstance(tags, dict) or offer_labels(tags) != tags:
+        return None
+    return tags["utm_source"], tags["utm_medium"], tags["utm_campaign"], tags["utm_content"]
+
+
+def _matches(key: Cohort, stored: dict) -> bool:
+    # The private placement is preserved in addition to the aggregate label
+    # used by existing staff views. Never infer a platform from a referrer.
+    tags = {name: stored[name] for name in FIELDS if name in stored}
+    if "offer_source" in stored:
+        if tags.get("utm_source") != "meta" or stored["offer_source"] not in PLACEMENTS:
+            return False
+        tags["utm_source"] = stored["offer_source"]
+    return _cohort(tags) == key
+
+
+def _query(period: FileOverviewPeriod):
+    # Read only receipts, initial attribution and server-owned stage markers.
+    # Only a profile explicitly owned by this original file can fund it.
+    state = Intake.intake_state
+    signup = state["signup_attribution"]
+    staged = state["experience_mode"].as_string() == "ultraflex_staged"
+    # The legacy route creates no file before receipt. Its one canonical
+    # receipt is the first provable start and also the submission.
+    legacy = and_(
+        state["experience_mode"].as_string().is_(None),
+        state["source"].as_string() == "small_business_loans",
+        state["small_business_request_hash"].as_string() != "",
+    )
+    funded = (
+        select(ActualFundingConfirmation.id)
+        .select_from(ApplicationProfile)
+        .join(
+            ActualFundingConfirmation,
+            ActualFundingConfirmation.application_profile_id == ApplicationProfile.id,
+        )
+        .where(
+            ApplicationProfile.intake_id == Intake.id,
+            ActualFundingConfirmation.superseded_at.is_(None),
+            ActualFundingConfirmation.actual_funded_amount > 0,
+        )
+        .correlate(Intake)
+        .exists()
+    )
+    return (
+        select(
+            Activity.id.label("visit"),
+            Activity.occurred_at.label("landed"),
+            Activity.payload.label("receipt"),
+            Intake.id.label("file"),
+            Intake.created_at.label("started"),
+            signup.label("attribution"),
+            legacy.label("legacy_receipt"),
+            state["ultraflex_application"]["submitted_at"].as_string().label("submitted"),
+            funded.label("funded"),
+        )
+        .select_from(Activity)
+        .outerjoin(
+            Intake,
+            and_(
+                signup["offer_visit_ref"].as_string()
+                == func.replace(cast(Activity.id, String), "-", ""),
+                Intake.created_at >= period.starts_at - RACE,
+                Intake.created_at < period.ends_before + WINDOW,
+                or_(staged, legacy),
+                state["blueprint"].as_string().is_(None),
+            ),
+        )
+        .where(
+            Activity.kind == VISIT,
+            Activity.occurred_at >= period.starts_at,
+            Activity.occurred_at < period.ends_before,
+        )
+    )
+
+
+def _cost(total: Decimal | None, count: int) -> float | None:
+    if total is None or count == 0:
+        return None
+    return float((total / count).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+async def read_report(
+    db: AsyncSession, period: FileOverviewPeriod, spend: DailySpend
+) -> OfferReport:
+    zone = ZoneInfo(period.timezone)
+    counts = defaultdict(Counter)
+    visits, files, observed = set(), set(), set()
+    data = await db.stream(_query(period).execution_options(yield_per=500))
+    async for row in data:
+        key = _cohort(row.receipt.get("labels")) if isinstance(row.receipt, dict) else None
+        if key is None:
+            continue
+        landed = row.landed.replace(tzinfo=row.landed.tzinfo or UTC)
+        if row.visit not in visits:
+            visits.add(row.visit)
+            observed.add((landed.astimezone(zone).date(), key))
+            counts[key]["landing_visits"] += 1
+        if not row.file or row.file in files or not isinstance(row.attribution, dict):
+            continue
+        elapsed = row.started.replace(tzinfo=row.started.tzinfo or UTC) - landed
+        if not (-RACE <= elapsed < WINDOW) or not _matches(key, row.attribution):
+            continue
+        files.add(row.file)
+        counts[key]["application_starts"] += 1
+        counts[key]["application_submissions"] += int(bool(row.legacy_receipt or row.submitted))
+        counts[key]["funding_confirmations"] += int(row.funded)
+
+    costs = complete_totals(spend, period, observed)
+    rows = []
+    for key in sorted(counts.keys() | costs.keys()):
+        source, medium, campaign, content = key
+        metric = counts[key]
+        total = costs.get(key)
+        rows.append(
+            OfferRow(
+                source=source,
+                medium=medium,
+                campaign=campaign,
+                content=content,
+                landing_visits=metric["landing_visits"],
+                application_starts=metric["application_starts"],
+                application_submissions=metric["application_submissions"],
+                funding_confirmations=metric["funding_confirmations"],
+                spend_usd=float(total) if total is not None else None,
+                cost_per_lead_usd=_cost(total, metric["application_starts"]),
+                cost_per_submission_usd=_cost(total, metric["application_submissions"]),
+                cost_per_funded_usd=_cost(total, metric["funding_confirmations"]),
+            )
+        )
+    return OfferReport(period=period, rows=rows)

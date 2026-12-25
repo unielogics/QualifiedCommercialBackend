@@ -1,0 +1,5 @@
+day,timezone,currency,destination,source,medium,campaign,content,spend_usd
+2026-12-03,America/New_York,USD,ultraflex_offer,facebook,paid_social,ultraflex_retarget,video_a,20.15
+2026-12-03,America/New_York,USD,ultraflex_offer,instagram,paid_social,ultraflex_retarget,video_a,12.00
+2026-12-03,America/New_York,USD,ultraflex_offer,meta,paid_social,ultraflex_retarget,image_b,0.00
+2026-12-03,America/New_York,USD,ultraflex_offer,google,cpc,ultraflex_pmax,asset_en,33.25
