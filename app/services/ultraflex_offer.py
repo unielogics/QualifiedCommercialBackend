@@ -3,8 +3,9 @@
 from collections import Counter, defaultdict
 from datetime import UTC, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import batched
 from typing import Literal
-from uuid import UUID
+from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
@@ -21,6 +22,7 @@ from app.services.ultraflex_offer_labels import FIELDS, PLACEMENTS, offer_labels
 from app.services.ultraflex_offer_spend import Cohort, DailySpend, complete_totals
 
 VISIT = "ultraflex.offer_visit"
+APPLY_CLICK = "ultraflex.offer_apply_click"
 WINDOW = timedelta(minutes=30)
 RACE = timedelta(minutes=5)
 DIRECT = ("unattributed", "", "", "")
@@ -32,6 +34,7 @@ class OfferRow(BaseModel):
     campaign: str
     content: str
     landing_visits: int
+    apply_clicks: int
     application_starts: int
     application_submissions: int
     funding_confirmations: int
@@ -58,6 +61,28 @@ async def record_visit(db: AsyncSession, key: UUID, locale: str, tags: dict[str,
             summary="Viewed the public UltraFlex offer",
             request_id=None,
             payload={"locale": locale, "labels": tags},
+        )
+        .on_conflict_do_nothing(index_elements=[Activity.id])
+    )
+
+
+def _click_key(visit: UUID) -> UUID:
+    # One distinct primary key per visit, even if both CTAs are used. This
+    # also lets us find clicks without storing the nonce or a payload.
+    return uuid5(visit, APPLY_CLICK)
+
+
+async def record_apply_click(db: AsyncSession, visit: UUID) -> None:
+    # A navigation can deliver the click before the visit POST finishes.
+    # Never create/update a visit, file or attribution from this request.
+    await db.execute(
+        insert(Activity.__table__)
+        .values(
+            id=_click_key(visit),
+            kind=APPLY_CLICK,
+            actor_label="ultraflex_public",
+            summary="Clicked Apply now on the public UltraFlex offer",
+            request_id=None,
         )
         .on_conflict_do_nothing(index_elements=[Activity.id])
     )
@@ -153,15 +178,17 @@ async def read_report(
 ) -> OfferReport:
     zone = ZoneInfo(period.timezone)
     counts = defaultdict(Counter)
-    visits, files, observed = set(), set(), set()
+    landings = {}
+    files, observed = set(), set()
     data = await db.stream(_query(period).execution_options(yield_per=500))
     async for row in data:
         key = _cohort(row.receipt.get("labels")) if isinstance(row.receipt, dict) else None
         if key is None:
             continue
         landed = row.landed.replace(tzinfo=row.landed.tzinfo or UTC)
-        if row.visit not in visits:
-            visits.add(row.visit)
+        click_key = _click_key(row.visit)
+        if click_key not in landings:
+            landings[click_key] = key, landed
             observed.add((landed.astimezone(zone).date(), key))
             counts[key]["landing_visits"] += 1
         if not row.file or row.file in files or not isinstance(row.attribution, dict):
@@ -173,6 +200,20 @@ async def read_report(
         counts[key]["application_starts"] += 1
         counts[key]["application_submissions"] += int(bool(row.legacy_receipt or row.submitted))
         counts[key]["funding_confirmations"] += int(row.funded)
+
+    # Look up only the selected visits' click keys. No join to an application
+    # is required and multiple files from the same visit cannot multiply clicks.
+    for batch in batched(landings, 500):
+        clicks = await db.execute(
+            select(Activity.id, Activity.occurred_at).where(
+                Activity.kind == APPLY_CLICK, Activity.id.in_(batch)
+            )
+        )
+        for click_key, clicked in clicks:
+            key, landed = landings[click_key]
+            elapsed = clicked.replace(tzinfo=clicked.tzinfo or UTC) - landed
+            if -RACE <= elapsed < WINDOW:
+                counts[key]["apply_clicks"] += 1
 
     costs = complete_totals(spend, period, observed)
     rows = []
@@ -187,6 +228,7 @@ async def read_report(
                 campaign=campaign,
                 content=content,
                 landing_visits=metric["landing_visits"],
+                apply_clicks=metric["apply_clicks"],
                 application_starts=metric["application_starts"],
                 application_submissions=metric["application_submissions"],
                 funding_confirmations=metric["funding_confirmations"],

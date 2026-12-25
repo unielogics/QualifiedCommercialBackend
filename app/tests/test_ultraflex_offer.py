@@ -19,7 +19,13 @@ from app.routers import ultraflex_offer as api
 from app.services.activity_log import INTERNAL_ONLY, kind_visibility
 from app.services.file_overview import reporting_period
 from app.services.pilot_campaign_attribution import intake_pilot_tags
-from app.services.ultraflex_offer import VISIT, read_report, record_visit
+from app.services.ultraflex_offer import (
+    APPLY_CLICK,
+    VISIT,
+    read_report,
+    record_apply_click,
+    record_visit,
+)
 from app.services.ultraflex_offer_labels import initial_campaign, visit_key
 from app.services.ultraflex_offer_spend import HEADER, complete_totals, parse_spend, read_spend
 from app.tests.test_file_overview import add_file
@@ -39,6 +45,7 @@ from app.tests.test_ultraflex_sessions import (
 )
 
 VISITS = "/api/v1/public/ultraflex/offer-visits"
+CLICKS = "/api/v1/public/ultraflex/offer-apply-clicks"
 REPORT = "/api/v1/admin/ai-underwriter-leads/ultraflex-offer"
 NY = "America/New_York"
 DAY = date(2026, 12, 3)
@@ -122,6 +129,17 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         }
         before = (await client.get(REPORT, params=period)).json()["rows"][0]
         assert before["landing_visits"] == 1 and before["application_starts"] == 0
+        assert before["apply_clicks"] == 0
+        click = {"visit_id": visit["visit_id"]}
+        for _ in range(2):
+            result = await client.post(CLICKS, json=click)
+            assert result.status_code == 204 and not result.content
+            assert (
+                "no-store" in result.headers["cache-control"] and "set-cookie" not in result.headers
+            )
+        after = (await client.get(REPORT, params=period)).json()["rows"][0]
+        assert after == before | {"apply_clicks": 1}
+        assert await db.scalar(select(func.count()).select_from(Intake)) == 0
 
         started = await client.post(f"{URL}/start", json=start_body(visit))
         assert started.status_code == 200, started.text
@@ -157,7 +175,9 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         assert len(report.json()["rows"]) == 1
         result = report.json()["rows"][0]
         assert result["source"] == tags.get("utm_source", "unattributed")
-        assert result["application_starts"] == result["landing_visits"] == 1
+        assert (
+            result["application_starts"] == result["landing_visits"] == result["apply_clicks"] == 1
+        )
         assert result["application_submissions"] == result["funding_confirmations"] == 0
         assert result["cost_per_lead_usd"] is result["spend_usd"] is None
 
@@ -191,7 +211,9 @@ async def test_receipts_are_bounded_before_shared_financial_dependencies(setup_o
     async def observe(request: Request):
         inspected.append(await request.json())
 
-    app.include_router(api.router, prefix="/api/v1", dependencies=[Depends(observe), Depends(guard)])
+    app.include_router(
+        api.router, prefix="/api/v1", dependencies=[Depends(observe), Depends(guard)]
+    )
 
     async def oversized():
         yield b"x" * 1024
@@ -200,13 +222,76 @@ async def test_receipts_are_bounded_before_shared_financial_dependencies(setup_o
 
     async with browser(app) as client:
         headers = {"content-type": "application/json"}
-        result = await client.post(VISITS, content=oversized(), headers=headers)
-        assert result.status_code == 413
-        assert (await client.post(VISITS, json={"intake_id": str(uuid4())})).status_code == 422
+        for endpoint in (VISITS, CLICKS):
+            result = await client.post(endpoint, content=oversized(), headers=headers)
+            assert result.status_code == 413
+            assert (
+                await client.post(endpoint, json={"intake_id": str(uuid4())})
+            ).status_code == 422
         assert not inspected
         valid = entry()
         assert (await client.post(VISITS, json=valid)).status_code == 204
-        assert inspected == [valid]
+        assert (await client.post(CLICKS, json=valid)).status_code == 422
+        click = {"visit_id": valid["visit_id"]}
+        assert (await client.post(CLICKS, json=click)).status_code == 204
+        assert inspected == [valid, click]
+
+
+async def test_apply_click_is_private_and_cannot_create_or_relabel_a_visit(setup_offer):
+    app, db, deliveries, *_ = setup_offer
+    visit = entry(IG, "es")
+    click = {"visit_id": visit["visit_id"]}
+    canary = "sensitive@example.com"
+    async with browser(app) as client:
+        for extra in (
+            {"email": canary},
+            {"visit_id": canary},
+            {"locale": "es"},
+            {"file": "X"},
+            {"campaign_attribution": FB},
+            {"gclid": canary},
+            {"fbclid": canary},
+            {"visit_id": None},
+            {"visit_id": "00000000-0000-0000-0000-000000000000"},
+            {"visit_id": str(uuid4()).upper()},
+        ):
+            invalid = await client.post(CLICKS, json=click | extra)
+            assert invalid.status_code == 422 and canary not in invalid.text
+        duplicate = (
+            '{"visit_id":"' + visit["visit_id"] + '","visit_id":"' + visit["visit_id"] + '"}'
+        )
+        headers = {"content-type": "application/json"}
+        assert (await client.post(CLICKS, content=duplicate, headers=headers)).status_code == 422
+        assert (await client.post(CLICKS, content=duplicate)).status_code == 415
+        assert (await client.post(CLICKS + "?a=1", json=click)).status_code == 400
+        for extra in ({"cookie": "private=1"}, {"authorization": "example"}, {"referer": ORIGIN}):
+            assert (await client.post(CLICKS, json=click, headers=extra)).status_code == 400
+        assert (
+            await client.post(CLICKS, json=click, headers={"origin": "https://invalid.example"})
+        ).status_code == 403
+        assert await db.scalar(select(func.count()).select_from(Activity)) == 0
+
+        # A fast click may beat the visit. Count it only after a matching visit arrives.
+        assert (await client.post(CLICKS, json=click)).status_code == 204
+        stored = (await db.scalars(select(Activity))).one()
+        assert stored.kind == APPLY_CLICK and kind_visibility(APPLY_CLICK) == INTERNAL_ONLY
+        assert stored.payload is stored.actor_id is stored.request_id is None
+        assert stored.loan_id is stored.client_id is None
+        assert str(stored.id) != visit["visit_id"] and stored.id != visit_key(visit["visit_id"])
+        day = stored.occurred_at.date()
+        period = reporting_period(day - timedelta(days=1), day + timedelta(days=1), "UTC")
+        assert (await read_report(db, period, {})).rows == []
+        assert (await client.post(VISITS, json=visit)).status_code == 204
+        assert (
+            await client.post(VISITS, json=visit | {"campaign_attribution": FB})
+        ).status_code == 204
+        (row,) = (await read_report(db, period, {})).rows
+        assert row.source == "instagram" and row.landing_visits == row.apply_clicks == 1
+        assert (
+            row.application_starts == row.application_submissions == row.funding_confirmations == 0
+        )
+        assert await db.scalar(select(func.count()).select_from(Intake)) == 0
+        deliveries.assert_not_awaited()
 
 
 async def test_invalid_visits_are_discarded_without_echo_or_application_side_effects(setup_offer):
@@ -278,6 +363,7 @@ async def test_access_is_staff_only_and_spend_is_never_a_public_input(setup_offe
             assert response.status_code == 200
             (result,) = response.json()["rows"]
             assert result["source"] == "google" and result["spend_usd"] == 20.15
+            assert result["apply_clicks"] == 0
             assert result["cost_per_lead_usd"] is None and result["application_starts"] == 0
         assert (
             await client.get(REPORT, params=params | {"timezone": "nowhere"})
@@ -299,10 +385,17 @@ async def test_concurrent_posts_record_one_statement_per_receipt(tmp_path, datab
     async def send():
         async with sessions.begin() as db:
             await record_visit(db, key, "en", FB)
+            await record_apply_click(db, key)
 
     try:
         await asyncio.gather(*(send() for _ in range(6)))
         async with sessions() as db:
+            assert (
+                await db.scalar(
+                    select(func.count()).select_from(Activity).where(Activity.kind == APPLY_CLICK)
+                )
+                == 1
+            )
             assert (
                 await db.scalar(
                     select(func.count()).select_from(Activity).where(Activity.kind == VISIT)
@@ -330,6 +423,29 @@ async def staged_file(db, nonce, tags=FB, stamp=STAMP, submitted=False, **state)
     row, _, profile = await add_file(db, intake_state=state, profile_status="approved")
     row.created_at = stamp
     return profile
+
+
+@pytest.mark.parametrize("offset,expected", [(-301, 0), (-300, 1), (60, 1), (1799, 1), (1800, 0)])
+async def test_apply_click_uses_landing_day_window_and_never_counts_files(
+    setup_offer, offset, expected
+):
+    _, db, *_ = setup_offer
+    late = PERIOD.ends_before - timedelta(seconds=30)
+    nonce = await landing(db, stamp=late)
+    key = visit_key(nonce)
+    await record_apply_click(db, key)
+    clicked = (await db.scalars(select(Activity).where(Activity.kind == APPLY_CLICK))).one()
+    clicked.occurred_at = late + timedelta(seconds=offset)
+    await staged_file(db, nonce, stamp=late, submitted=True)
+    await staged_file(db, nonce, stamp=late)
+    await db.commit()
+    await record_apply_click(db, key)
+    (row,) = (await read_report(db, PERIOD, parse_spend(CSV + line(), PERIOD))).rows
+    assert row.apply_clicks == expected
+    assert (row.landing_visits, row.application_starts, row.application_submissions) == (1, 2, 1)
+    assert row.cost_per_lead_usd == 10.08 and row.cost_per_submission_usd == 20.15
+    tomorrow = DAY + timedelta(days=1)
+    assert (await read_report(db, reporting_period(tomorrow, tomorrow, NY), {})).rows == []
 
 
 def fund(db, profile, *, version=1, superseded=False):

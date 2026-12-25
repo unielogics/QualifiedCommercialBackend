@@ -1,4 +1,4 @@
-"""One write-only public receipt endpoint and a separate staff aggregate."""
+"""Write-only public visit and click receipts, and a separate staff aggregate."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from app.deps import CurrentUser
 from app.enums import Role
 from app.request_context import client_ip
 from app.services.file_overview import reporting_period
-from app.services.ultraflex_offer import OfferReport, read_report, record_visit
+from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
 from app.services.ultraflex_offer_labels import offer_labels, visit_key
 from app.services.ultraflex_offer_spend import read_spend
 
@@ -63,7 +63,9 @@ def _unique_fields(pairs):
     return result
 
 
-async def _validated_visit(request: Request) -> tuple[UUID, str, dict[str, str]]:
+async def _validated_receipt(
+    request: Request, *, apply_click: bool
+) -> tuple[UUID] | tuple[UUID, str, dict[str, str]]:
     if not _allowed_origin(request.headers.get("origin")):
         raise HTTPException(403, "Invalid origin.", headers=_NO_STORE)
     _throttle(request)
@@ -77,21 +79,20 @@ async def _validated_visit(request: Request) -> tuple[UUID, str, dict[str, str]]
     body = await request.body()
     try:
         value = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
-        if not isinstance(value, dict) or set(value) != {
-            "visit_id",
-            "locale",
-            "campaign_attribution",
-        }:
+        if not isinstance(value, dict):
             raise ValueError
-        key = visit_key(value["visit_id"])
+        key = visit_key(value.get("visit_id"))
+        if not key:
+            raise ValueError
+        if apply_click:
+            if set(value) != {"visit_id"}:
+                raise ValueError
+            return (key,)
+        if set(value) != {"visit_id", "locale", "campaign_attribution"}:
+            raise ValueError
         locale = value["locale"]
         tags = value["campaign_attribution"]
-        if (
-            not key
-            or locale not in ("en", "es")
-            or not isinstance(tags, dict)
-            or tags != offer_labels(tags)
-        ):
+        if locale not in ("en", "es") or not isinstance(tags, dict) or tags != offer_labels(tags):
             raise ValueError
     except (ValueError, RecursionError):
         raise HTTPException(422, "Invalid visit.", headers=_NO_STORE) from None
@@ -100,6 +101,8 @@ async def _validated_visit(request: Request) -> tuple[UUID, str, dict[str, str]]
 
 
 class _VisitRoute(APIRoute):
+    apply_click = False
+
     def get_route_handler(self):
         handler = super().get_route_handler()
 
@@ -117,14 +120,25 @@ class _VisitRoute(APIRoute):
                 return message
 
             limited = Request(request.scope, receive=receive)
-            limited.state.offer_visit = await _validated_visit(limited)
+            limited.state.offer_receipt = await _validated_receipt(
+                limited, apply_click=self.apply_click
+            )
             return await handler(limited)
 
         return bounded
 
 
+class _ApplyClickRoute(_VisitRoute):
+    apply_click = True
+
+
 async def offer_visit(request: Request, db: Database) -> Response:
-    await record_visit(db, *request.state.offer_visit)
+    await record_visit(db, *request.state.offer_receipt)
+    return Response(status_code=204, headers=_NO_STORE)
+
+
+async def offer_apply_click(request: Request, db: Database) -> Response:
+    await record_apply_click(db, *request.state.offer_receipt)
     return Response(status_code=204, headers=_NO_STORE)
 
 
@@ -135,6 +149,14 @@ router.add_api_route(
     status_code=204,
     response_class=Response,
     route_class_override=_VisitRoute,
+)
+router.add_api_route(
+    "/public/ultraflex/offer-apply-clicks",
+    offer_apply_click,
+    methods=["POST"],
+    status_code=204,
+    response_class=Response,
+    route_class_override=_ApplyClickRoute,
 )
 
 
