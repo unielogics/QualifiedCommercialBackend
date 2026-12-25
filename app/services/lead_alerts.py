@@ -336,6 +336,7 @@ async def _daily(db: AsyncSession, pref: Preference, now: datetime) -> None:
         f"New files {totals['new_files']} · Contact requests without files {totals['contact_requests']}\n"
         f"Of the new files, {totals['playbook_signups']} Playbook signups and {totals['ultraflex_starts']} UltraFlex starts\n"
         f"New UltraFlex files tagged Google Performance Max · {totals['google_pmax_files']}\n"
+        f"New UltraFlex files tagged Google Search · {totals['google_search_files']}\n"
         f"Applications received {totals['submissions']} · Confirmed funding {totals['funding_confirmations']}\n"
         f"Uploads {totals['uploads']} · Client chats {totals['messages']} · Bookings {totals['bookings']}"
     )

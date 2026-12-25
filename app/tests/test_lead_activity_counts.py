@@ -85,6 +85,7 @@ async def test_all_sources_creation_window_and_converted_playbook(db):
     assert await report(db) == {
         "new_files": 5,
         "google_pmax_files": 0,
+        "google_search_files": 0,
         "playbook_signups": 1,
         "ultraflex_starts": 1,
         "contact_requests": 0,

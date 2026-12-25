@@ -705,13 +705,15 @@ def test_lender_identity_rejects_substitution_and_clears_unsupported_old_fields(
     assert long_name.value.detail["code"] == "ultraflex_prefill_review_required"
 
 
-@pytest.mark.parametrize("google", [False, True])
-async def test_campaign_is_recorded_once_at_new_draft_start_and_never_in_public_receipt(staged_app, google):
+@pytest.mark.parametrize("campaign", ["meta", "pmax", "search"])
+async def test_campaign_is_recorded_once_at_new_draft_start_and_never_in_public_receipt(staged_app, campaign):
     from app.services.intake_source import source_for_intake
     app, db, _, deliveries = staged_app
     meta_tags = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"}
     google_tags = {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"}
-    labels = google_tags if google else meta_tags
+    search_tags = {**google_tags, "utm_campaign": "ultraflex_search", "utm_content": "core_en"}
+    labels = {"meta": meta_tags, "pmax": google_tags, "search": search_tags}[campaign]
+    other = {"meta": google_tags, "pmax": search_tags, "search": google_tags}[campaign]
     payload = {"contact": CONTACT, "privacy_acknowledged": True, "campaign_attribution": {
         **labels, "email": "unwanted@example.com", "fbclid": "do-not-save", "gclid": "drop", "wbraid": "drop", "gbraid": "drop",
     }}
@@ -724,7 +726,7 @@ async def test_campaign_is_recorded_once_at_new_draft_start_and_never_in_public_
         assert source_for_intake(intake, include_paid_campaign=True)["paid_campaign"] == labels
         assert "paid_campaign" not in source_for_intake(intake)
         # A repeated request carrying a different creative is an existing draft.
-        repeated = await client.post(f"{URL}/start", json={**payload, "campaign_attribution": meta_tags if google else google_tags})
+        repeated = await client.post(f"{URL}/start", json={**payload, "campaign_attribution": other})
         assert repeated.status_code == 200
         await db.refresh(intake)
         assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **labels}

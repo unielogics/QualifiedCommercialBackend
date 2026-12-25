@@ -11,6 +11,7 @@ _UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_content")
 # Only labels assigned by QC to this pilot enter these reports. Add a new label
 # deliberately when setting up a different creative, not from arbitrary URL text.
 GOOGLE_PMAX = ("google", "cpc", "ultraflex_pmax", "asset_en")
+GOOGLE_SEARCH = ("google", "cpc", "ultraflex_search", "core_en")
 _CAMPAIGNS = {
     "underwriting_secrets": (
         ("meta", "paid_social", "underwriting_secrets", "earnings_gap"),
@@ -21,6 +22,7 @@ _CAMPAIGNS = {
         ("meta", "paid_social", "ultraflex_retarget", "image_b"),
     ),
     "ultraflex_pmax": (GOOGLE_PMAX,),
+    "ultraflex_search": (GOOGLE_SEARCH,),
 }
 
 
@@ -35,13 +37,29 @@ def safe_pilot_tags(value: object, *, campaign: str) -> dict[str, str]:
 
 
 def ultraflex_attribution(value: object) -> dict[str, str]:
-    return safe_pilot_tags(value, campaign="ultraflex_retarget") or safe_pilot_tags(
-        value, campaign="ultraflex_pmax"
-    )
+    if not isinstance(value, Mapping):
+        return {}
+    campaign = value.get("utm_campaign")
+    if campaign not in ("ultraflex_retarget", "ultraflex_pmax", "ultraflex_search"):
+        return {}
+    if campaign == "ultraflex_search" and any(
+        isinstance(key, str) and key not in _UTM_KEYS and key.strip().lower() in _UTM_KEYS
+        for key in value
+    ):
+        return {}
+    return safe_pilot_tags(value, campaign=campaign)
 
 
 def google_pmax_file(state):
-    """SQL equivalent of the Google branch of intake_pilot_tags for the daily count."""
+    return _google_file(state, GOOGLE_PMAX)
+
+
+def google_search_file(state):
+    return _google_file(state, GOOGLE_SEARCH)
+
+
+def _google_file(state, expected):
+    """Match the stored four labels within exactly one UltraFlex cohort."""
     from sqlalchemy import and_, func, or_
 
     tags = state["signup_attribution"]
@@ -56,7 +74,7 @@ def google_pmax_file(state):
         ),
         *(
             tags[key].as_string() == label
-            for key, label in zip(_UTM_KEYS, GOOGLE_PMAX, strict=True)
+            for key, label in zip(_UTM_KEYS, expected, strict=True)
         ),
     )
 

@@ -27,6 +27,8 @@ def offer_labels(value: object) -> dict[str, str]:
     """Allow the same two creative families, including explicit Meta placements."""
     if not isinstance(value, Mapping):
         return {}
+    if value.get("utm_campaign") not in ("ultraflex_retarget", "ultraflex_pmax"):
+        return {}
     source = value.get("utm_source")
     if source not in PLACEMENTS:
         return ultraflex_attribution(value)
@@ -42,6 +44,9 @@ def initial_campaign(value: object) -> dict[str, str]:
     """
     if not isinstance(value, Mapping):
         return {}
+    # Direct Search starts retain the approved labels but never an offer receipt.
+    if value.get("utm_campaign") == "ultraflex_search":
+        return ultraflex_attribution(value)
     tags = offer_labels(value)
     if tags.get("utm_source") in PLACEMENTS:
         tags["offer_source"] = tags["utm_source"]
