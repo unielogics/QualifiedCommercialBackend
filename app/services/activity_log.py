@@ -190,6 +190,7 @@ INTERNAL_ONLY = "internal_only"
 # here in the same commit.
 _KIND_VISIBILITY: dict[str, str] = {
     "ultraflex.offer_visit": INTERNAL_ONLY,
+    "ultraflex.offer_apply_click": INTERNAL_ONLY,
     # Loan lifecycle
     "loan.created": CLIENT_VISIBLE,
     "loan.stage_change": CLIENT_VISIBLE,

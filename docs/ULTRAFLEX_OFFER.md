@@ -32,6 +32,18 @@ Generate a random UUIDv4 for each offer visit. Reuse it across retries, refreshe
 
 Only on first creation, pass the same approved labels and `offer_visit_id` inside the existing `campaign_attribution` object on a staged start or eligible legacy review. For a direct arrival, that object contains just `offer_visit_id`. Never pass it on a PATCH, resume or downstream provider call. The original file retains only validated reporting metadata, including the internal receipt reference. Facebook and Instagram map to `meta` for the existing reports and keep the explicit placement for this separate report. A bad or absent receipt leaves valid approved campaign labels intact. The application proceeds independently. Existing session recovery and legacy idempotency keep the first attribution. There is no migration.
 
+## Apply Now clicks
+
+On an explicit Apply now or Solicitar ahora link activation on either offer, send a credentialless, no-referrer JSON POST to `/api/v1/public/ultraflex/offer-apply-clicks`. Use the same random visit nonce as the public receipt. Send exactly this one field.
+
+```json
+{"visit_id": "264ddf30-2a61-49cc-8634-d9b954e7f468"}
+```
+
+Both receipts have a 1 KB limit and the same origin, rate and privacy checks. A valid click returns 204 regardless of whether its visit has arrived. Keep the nonce out of URLs and advertising tools. Never send contact, financial, file, campaign or locale fields with a click. Navigate immediately even if recording fails.
+
+The click record uses a distinct deterministic primary key derived from the internal visit reference. Its first server timestamp is immutable and it has no payload. A click can arrive before its visit. It contributes only after a valid matching landing receipt exists, from five minutes before the landing receipt up to, but excluding, 30 minutes after it. A click alone never creates a visit, draft or file. Older visits have no inferred click history.
+
 ## Staff report
 
 `GET /api/v1/admin/ai-underwriter-leads/ultraflex-offer?date_from=2026-12-01&date_to=2026-12-05&timezone=America/New_York` is available to super admins and loan executives. The date range is inclusive in the selected IANA timezone. Later milestones remain with the original landing day. A visit and file link requires the same internal reference and exact source, campaign and creative. The first file timestamp must be less than 30 minutes after receipt. A five-minute grace permits the public visit POST to finish just after a fast start. This is a fixed initial window. A later resume never moves the file.
@@ -39,6 +51,7 @@ Only on first creation, pass the same approved labels and `offer_visit_id` insid
 | Field | Counting rule |
 | --- | --- |
 | landing_visits | One per received visit key. Standalone visits can exist without a file. |
+| apply_clicks | One per landing visit with a qualifying click, on the original visit day and cohort. Repeated clicks, both button locations, language switches within a visit, retries and multiple files cannot multiply it. This metric never supplies the CPL denominator. |
 | application_starts | One per linked original file. A staged start requires a real draft and file. A legacy review first proves a start on receipt. A button click never creates a start. |
 | application_submissions | One per linked file with the server submission marker or a completed legacy review receipt. |
 | funding_confirmations | One per linked file with a current, positive, unsuperseded actual funding confirmation on its own profile. Approvals alone never count. |
