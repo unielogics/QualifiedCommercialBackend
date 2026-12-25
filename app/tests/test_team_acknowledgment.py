@@ -43,6 +43,24 @@ def test_the_current_versions_are_effective_dates():
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", value), value
 
 
+def test_notice_address_revision_requires_a_fresh_team_acknowledgment():
+    previous = _row(terms="2026-08-25", privacy="2026-09-02", disclosure="2026-08-25")
+    assert ack.current_versions() == {
+        "terms_version": "2026-12-25",
+        "privacy_version": "2026-12-25",
+        "disclosure_version": "2026-12-25",
+    }
+    assert [doc["version"] for doc in ack.documents("https://app.example")] == ["2026-12-25"] * 3
+
+    staff = {Role.SUPER_ADMIN, Role.LOAN_EXEC, Role.REGIONAL_MANAGER, Role.BROKER, Role.FIELD_REP}
+    for role in Role:
+        user = _user(role)
+        expected = "out_of_date" if role in staff else "not_asked"
+        assert ack.acknowledgment_status(user, previous) == expected
+        assert ack.needs_acknowledgment(user, previous) == (role in staff)
+        assert not ack.needs_acknowledgment(user, _row())
+
+
 def test_is_current_requires_all_three_versions():
     assert ack.is_current(_row()) is True
     assert ack.is_current(_row(disclosure=None)) is False
