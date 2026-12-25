@@ -34,6 +34,7 @@ from app.services.messaging.redact import mask_all
 log = logging.getLogger(__name__)
 PERMISSION_REQUEST_CONTEXT = "marketing_permission"
 CONNECTION_ALERT_CONTEXT = "plaid_connection_alert"
+LEAD_ALERT_CONTEXT = "lead_activity_alert"
 
 
 @dataclass
@@ -180,6 +181,9 @@ async def record(
         await db.flush()
         return row
     except Exception:  # noqa: BLE001
+        if context == LEAD_ALERT_CONTEXT:
+            log.warning("Lead activity email ledger unavailable")
+            return None
         log.exception(
             "message ledger write failed channel=%s status=%s context=%s — send outcome unaffected",
             channel, status, context,
@@ -481,7 +485,8 @@ async def mark_delivery(
     else:
         row.status = status
         row.failed_at = now
-        admin_alert = getattr(row, "context", "") == CONNECTION_ALERT_CONTEXT
+        lead_alert = getattr(row, "context", "") == LEAD_ALERT_CONTEXT
+        admin_alert = lead_alert or getattr(row, "context", "") == CONNECTION_ALERT_CONTEXT
         if detail:
             row.detail = status if admin_alert else detail[:500]
         if admin_alert and row.request_id:
@@ -493,10 +498,14 @@ async def mark_delivery(
                 event_id = UUID(row.request_id)
             except ValueError:
                 event_id = None
-            receipt = await db.get(ConnectionEvent, event_id) if event_id else None
+            from app.models.lead_alerts import LeadAlertDelivery
+
+            model = LeadAlertDelivery if lead_alert else ConnectionEvent
+            receipt = await db.get(model, event_id) if event_id else None
             if receipt and receipt.email_state == "sent":
                 receipt.email_state = "failed"
-                receipt.email_error = status
+                if not lead_alert:
+                    receipt.email_error = status
         # Delivery feedback is a global safety signal, not merely a status
         # badge on one send. Future prospect drafts must be blocked.
         #
