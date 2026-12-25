@@ -59,8 +59,12 @@ async def _set_uploads(db, intake, owner_id, statements=3):
 
 
 @pytest.mark.parametrize("source_locked", [False, True])
+@pytest.mark.parametrize("labels", [
+    {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"},
+    {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
+])
 async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(
-    staged_app, monkeypatch, source_locked,  # noqa: F811
+    staged_app, monkeypatch, source_locked, labels,  # noqa: F811
 ):
     app, db, _, deliveries = staged_app
     app.include_router(routes.router, prefix="/api/v1/public/small-business-loans")
@@ -81,7 +85,6 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
 
     async with browser(app) as client:
         assert (await client.get(f"{URL}/status")).status_code == 401
-        labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"}
         first = await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True,
             "verification_flow": "sms_first", "campaign_attribution": labels})
         assert first.status_code == 200, first.text

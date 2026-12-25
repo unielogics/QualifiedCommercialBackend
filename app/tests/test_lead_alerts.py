@@ -144,7 +144,12 @@ async def test_repeat_poll_closed_day_files_contact_and_bell_link(db, admin):
     await subscribe(db, admin)
     first = await new_file(db, intake_state={"blueprint": {}, "secret": "do not send"})
     second = await new_file(
-        db, DUE - timedelta(seconds=1), intake_state={"experience_mode": "ultraflex_staged"}
+        db, DUE - timedelta(seconds=1), intake_state={
+            "experience_mode": "ultraflex_staged",
+            "signup_attribution": {
+                "utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en",
+            },
+        }
     )
     db.add(
         Activity(
@@ -167,6 +172,7 @@ async def test_repeat_poll_closed_day_files_contact_and_bell_link(db, admin):
     (daily,) = [row for row in queued if row.kind == "daily"]
     assert "New files 3" in daily.body and "Contact requests without files 1" in daily.body
     assert "1 Playbook" in daily.body and "1 UltraFlex" in daily.body
+    assert "New UltraFlex files tagged Google Performance Max · 1" in daily.body
     assert "Dec 2, 6 PM" in daily.body and "Dec 3, 6 PM ET" in daily.body
     async with api(db, admin) as client:
         response = await client.get("/notifications?group=general")

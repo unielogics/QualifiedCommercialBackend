@@ -426,8 +426,11 @@ async def test_pre_compare_single_file_and_explicit_single_selection_have_one_re
         ]
 
 
-async def test_legacy_campaign_tags_are_frozen_without_changing_existing_receipts(database, tmp_path):
-    labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"}
+@pytest.mark.parametrize("labels", [
+    {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"},
+    {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
+])
+async def test_legacy_campaign_tags_are_frozen_without_changing_existing_receipts(database, tmp_path, labels):
     async with sqlite_session(database, tmp_path) as db:
         await db.run_sync(migrate)
         loans._STARTS.clear()
@@ -436,7 +439,9 @@ async def test_legacy_campaign_tags_are_frozen_without_changing_existing_receipt
         intake = await db.get(PublicUnderwritingIntake, receipt.reference)
         assert intake_source.source_for_intake(intake, include_paid_campaign=True)["paid_campaign"] == labels
         assert "campaign_attribution" not in intake.intake_state["small_business_loan_facts"]
-        unchanged = payload.model_copy(update={"campaign_attribution": {**labels, "utm_content": "video_a"}})
+        unchanged = form(**(payload.model_dump() | {"campaign_attribution": {
+            "utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a",
+        }}))
         assert await loans.receive(unchanged, request(), Response(), db) == receipt
         await db.refresh(intake)
         assert intake_source.source_for_intake(intake, include_paid_campaign=True)["paid_campaign"] == labels
