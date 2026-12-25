@@ -129,7 +129,36 @@ class PlaidMonitoring(BaseModel):
     latest_report_status: str | None
 
 
-class UnifiedFileRow(BaseModel):
+class LeadReceipt(BaseModel):
+    received_at: datetime
+    email_status: str | None = None
+    emailed_at: datetime | None = None
+
+
+class WorkingCapitalSummary(LeadReceipt):
+    id: UUID
+    status: str
+    screening: str
+
+
+class PlaybookLead(LeadReceipt):
+    stage: Literal["signup", "completed"]
+    alert_id: UUID
+    acknowledged_at: datetime | None = None
+
+
+class PlaybookReview(BaseModel):
+    alert_id: UUID
+
+
+class PipelineLeadFields(BaseModel):
+    public_page: str | None = None
+    public_page_inferred: bool = False
+    working_capital_review: WorkingCapitalSummary | None = None
+    playbook_lead: PlaybookLead | None = None
+
+
+class UnifiedFileRow(PipelineLeadFields):
     experience_mode: Literal["application", "blueprint"] = "application"
     blueprint_revision: int | None = None
     id: str

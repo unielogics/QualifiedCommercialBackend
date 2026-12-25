@@ -179,6 +179,7 @@ class Settings(BaseSettings):
     private_funding_payments_enabled: bool = False
     primary_super_admin_email: str = "franco@qualifiedcommercial.com"
     primary_super_admin_emails: str = ""
+    working_capital_daily_reminders_enabled: bool = True
 
     # RentCast
     rentcast_api_key: str = ""

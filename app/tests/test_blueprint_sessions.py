@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
@@ -70,6 +70,7 @@ def test_delivery_requires_valid_contact_and_explicit_choices(changes):
 @pytest.mark.parametrize("version, expected_step, email_choice", [(3, 4, False)])
 async def test_start_creates_normal_screening_file_once_without_application_event(monkeypatch, version, expected_step, email_choice):
     from app.routers import dealer_ai_intake as core
+    from app.routers import public_blueprints
     monkeypatch.setattr(service.blueprint_verification, "configuration", lambda: {"enabled": True})
     monkeypatch.setattr(service.blueprint_verification, "require_waf_origin", lambda request: None)
     profile = SimpleNamespace(id=uuid4(), underwriting_status="collecting_docs")
@@ -87,8 +88,23 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     data = payload(attribution=labels)
     if version == 3:
         data = payload(answers={**data.answers, "public_flow_version": version, "business_age_band": "2_to_4"}, email_delivery_requested=email_choice, attribution=labels)
-    response = await service.start(db, data, request())
+    background = BackgroundTasks()
+    receipt = uuid4()
+    queue = AsyncMock(return_value=receipt)
+    monkeypatch.setattr(service.working_capital_alerts, "queue_playbook", queue)
+
+    def commit():
+        queue.assert_awaited_once()
+        assert not background.tasks
+
+    db.commit.side_effect = commit
+    response = await public_blueprints.start(data, request(), background, db)
     intake = next(c.args[0] for c in db.add.call_args_list if isinstance(c.args[0], PublicUnderwritingIntake))
+    db.commit.assert_awaited_once()
+    queue.assert_awaited_once_with(db, intake.id)
+    task, = background.tasks
+    assert task.func is service.working_capital_alerts.deliver_receipt and task.args == (receipt,)
+    assert str(receipt) not in str(response)
     assert intake.variant == "main_street_v1" and intake.status == "collecting"
     assert intake.outcome_status == profile.underwriting_status == "screening"
     assert intake.intake_state["experience_mode"] == "blueprint"
@@ -108,7 +124,7 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     db.get = AsyncMock(return_value=intake)
     db.execute = AsyncMock(return_value=result())
     before = db.add.call_count
-    repeated = await service.start(db, data, request())
+    repeated = await public_blueprints.start(data, request(), background, db)
     assert repeated["intake_id"] == response["intake_id"]
     assert db.add.call_count == before
     assert intake.intake_state["signup_attribution"] == labels
@@ -116,6 +132,8 @@ async def test_start_creates_normal_screening_file_once_without_application_even
         await service.start(db, data.model_copy(update={"attribution": {**labels, "utm_content": "tax_filing"}}), request())
     assert changed.value.status_code == 409
     assert db.add.call_count == before
+    queue.assert_awaited_once()
+    assert len(background.tasks) == 1
 
 
 @pytest.mark.parametrize("key", ["utm_source", "utm_medium", "utm_campaign", "utm_content"])

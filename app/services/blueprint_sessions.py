@@ -8,7 +8,7 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from uuid import NAMESPACE_URL, UUID, uuid5
 
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import func, select, text
 
 from app.enums import Role
@@ -17,7 +17,7 @@ from app.models.application_profile import ApplicationProfile, ApplicationProgra
 from app.models.bucket import Bucket, BucketRequestedDocument, BucketUploadLink
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
-from app.services import blueprint_verification, resource_assessments
+from app.services import blueprint_verification, resource_assessments, working_capital_alerts
 from app.services.pilot_campaign_attribution import safe_pilot_tags
 
 _STARTS: dict[str, float] = {}
@@ -123,7 +123,7 @@ async def authorize(db, token: str, *, lock: bool = False):
     return intake, profile, link
 
 
-async def start(db, payload, request):
+async def start(db, payload, request, *, background: BackgroundTasks | None = None):
     from app import request_context
     from app.dealer_os.services import client_room
     from app.routers import dealer_ai_intake as core
@@ -249,7 +249,10 @@ async def start(db, payload, request):
         await email_marketing.enroll(db, email=email, consent=payload.email_marketing_consent,
             source="capital_blueprint", program="term_loan", outcome="resource_requested", client_id=client.id,
             intake_id=intake.id, locale=payload.locale)
+    receipt = await working_capital_alerts.queue_playbook(db, intake.id)
     await db.commit()
+    if receipt is not None and background is not None:
+        background.add_task(working_capital_alerts.deliver_receipt, receipt)
     if payload.sms_transactional_consent and not mobile_flow:
         # Claim before provider handoff. A repeated start never texts twice.
         claim = Activity(id=uuid5(identifier, "confirmation_sms"), client_id=client.id,

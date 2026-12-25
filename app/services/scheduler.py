@@ -515,6 +515,15 @@ def start_scheduler() -> None:
         max_instances=1,
     )
     scheduler.add_job(
+        _wrap(job_working_capital_alerts),
+        "interval",
+        minutes=1,
+        id="working_capital_alerts",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+    scheduler.add_job(
         _wrap(job_connection_alerts),
         "interval",
         minutes=1,
@@ -1522,6 +1531,12 @@ async def job_application_plaid_refresh() -> None:
     result = await refresh_due()
     if result["items"]:
         log.info("application_plaid_refresh: synced %s item(s)", result["items"])
+
+
+async def job_working_capital_alerts() -> None:
+    from app.services.working_capital_alerts import drain_working_capital_alerts
+
+    await drain_working_capital_alerts()
 
 
 async def job_connection_alerts() -> None:

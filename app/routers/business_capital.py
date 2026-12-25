@@ -72,6 +72,7 @@ class ContactRequest(BaseModel):
     merchant_naics_code: str | None = Field(default=None, pattern=r"^[0-9]{6}$")
     readiness_focus: ReadinessFocus | None = None
     source: str | None = Field(default=None, max_length=160)
+    source_path: str | None = Field(default=None, max_length=256)
     campaign: str | None = Field(default=None, max_length=160)
     partner: str | None = Field(default=None, max_length=160)
     consent: Literal[True]

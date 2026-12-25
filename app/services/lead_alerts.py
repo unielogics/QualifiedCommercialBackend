@@ -210,8 +210,25 @@ def _unseen(pref: Preference, column):
 
 
 async def _leads(db: AsyncSession, pref: Preference, user: User, now: datetime) -> None:
+    from app.models.application_profile import ApplicationProfile
+    from app.models.working_capital_alert import WorkingCapitalAlert
+    from app.models.working_capital_review import WorkingCapitalReview
+    from app.services.connection_activity import alert_recipients
     from app.services.lead_activity_counts import contact_request_filter
 
+    # The primary reviewer already has a dedicated alert in the intake's
+    # transaction. Claim both channels even when its SES handoff is pending.
+    # An unrelated intake or a different subscriber keeps the normal dispatch.
+    _, primary = await alert_recipients(db)
+    dedicated = or_(
+        exists(select(WorkingCapitalAlert.id).where(WorkingCapitalAlert.intake_id == Intake.id)),
+        exists(
+            select(WorkingCapitalAlert.id)
+            .join(WorkingCapitalReview, WorkingCapitalReview.id == WorkingCapitalAlert.review_id)
+            .join(ApplicationProfile, ApplicationProfile.id == WorkingCapitalReview.profile_id)
+            .where(ApplicationProfile.intake_id == Intake.id)
+        ),
+    )
     state = Intake.intake_state
     # Request only system markers, never contact details, application payloads or notes.
     files = await db.execute(
@@ -219,6 +236,7 @@ async def _leads(db: AsyncSession, pref: Preference, user: User, now: datetime) 
             Intake.id,
             Intake.created_at,
             Intake.source_detail,
+            dedicated.label("pipeline_alert"),
             state["notification_delivery_audit"].label("audit"),
             state["super_admin_intake_started_email"].label("legacy"),
             state["blueprint"].as_string().like("{%").label("blueprint"),
@@ -231,7 +249,10 @@ async def _leads(db: AsyncSession, pref: Preference, user: User, now: datetime) 
         .limit(_BATCH)
     )
     for row in files:
-        prior = _existing_delivery(row, user)
+        prior = (
+            (True, True) if row.pipeline_alert and primary and primary.id == user.id
+            else _existing_delivery(row, user)
+        )
         # These two flows commit an intake before claiming their dedicated start
         # alert. Allow that claim to settle before checking per-recipient channels.
         if prior is None:
