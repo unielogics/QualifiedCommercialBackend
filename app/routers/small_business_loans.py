@@ -59,7 +59,7 @@ from app.services import (
 from app.services.business_ein import normalize_ein
 from app.services.intake_source import safe_source_url
 from app.services.merchant_activities import PUBLIC_ACTIVITIES
-from app.services.pilot_campaign_attribution import ultraflex_attribution
+from app.services.ultraflex_offer_labels import initial_campaign
 
 LoanProgram = Literal[
     "small_business_ez_term",
@@ -89,7 +89,7 @@ class LoanReviewRequest(ReviewRequest):
     @field_validator("campaign_attribution", mode="before")
     @classmethod
     def known_campaign_tags(cls, value):
-        return ultraflex_attribution(value)
+        return initial_campaign(value)
 
     @model_validator(mode="after")
     def validate_selection(self):

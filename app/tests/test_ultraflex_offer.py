@@ -1,0 +1,487 @@
+"""Exercise real routes and isolated ORM records without any tracking providers."""
+
+import asyncio
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.deps import get_current_user
+from app.enums import Role
+from app.models.activity import Activity
+from app.models.payments import ActualFundingConfirmation
+from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
+from app.routers import ultraflex_offer as api
+from app.services.activity_log import INTERNAL_ONLY, kind_visibility
+from app.services.file_overview import reporting_period
+from app.services.pilot_campaign_attribution import intake_pilot_tags
+from app.services.ultraflex_offer import VISIT, read_report, record_visit
+from app.services.ultraflex_offer_labels import initial_campaign, visit_key
+from app.services.ultraflex_offer_spend import HEADER, complete_totals, parse_spend, read_spend
+from app.tests.test_file_overview import add_file
+from app.tests.test_ultraflex_sessions import (
+    CONTACT,
+    ORIGIN,
+    PIN,
+    URL,
+    browser,
+    verify,
+)
+from app.tests.test_ultraflex_sessions import (
+    database as database,
+)
+from app.tests.test_ultraflex_sessions import (
+    staged_app as staged_app,
+)
+
+VISITS = "/api/v1/public/ultraflex/offer-visits"
+REPORT = "/api/v1/admin/ai-underwriter-leads/ultraflex-offer"
+NY = "America/New_York"
+DAY = date(2026, 12, 3)
+PERIOD = reporting_period(DAY, DAY, NY)
+STAMP = datetime(2026, 12, 3, 12, tzinfo=UTC)
+META = dict(
+    utm_source="meta",
+    utm_medium="paid_social",
+    utm_campaign="ultraflex_retarget",
+    utm_content="video_a",
+)
+FB = META | {"utm_source": "facebook"}
+IG = META | {"utm_source": "instagram"}
+GOOGLE = dict(
+    utm_source="google", utm_medium="cpc", utm_campaign="ultraflex_pmax", utm_content="asset_en"
+)
+CSV = ",".join(HEADER) + "\n"
+
+
+def line(tags=FB, *, amount="20.15", day=DAY, zone=NY):
+    return f"{day},{zone},USD,ultraflex_offer,{','.join(tags.values())},{amount}\n"
+
+
+@pytest.fixture
+async def setup_offer(staged_app, monkeypatch):
+    app, db, _, deliveries = staged_app
+    settings = SimpleNamespace(
+        app_env="test", resource_marketing_url=ORIGIN, ultraflex_offer_spend_csv=""
+    )
+    monkeypatch.setattr(api, "get_settings", lambda: settings)
+    api._recent.clear()
+    user = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.include_router(api.router, prefix="/api/v1")
+    return app, db, deliveries, settings, user
+
+
+def entry(tags=FB, locale="en"):
+    return {"visit_id": str(uuid4()), "locale": locale, "campaign_attribution": tags}
+
+
+def start_body(visit):
+    return {
+        "privacy_acknowledged": True,
+        "contact": CONTACT,
+        "locale": visit["locale"],
+        "campaign_attribution": {
+            **visit["campaign_attribution"],
+            "offer_visit_id": visit["visit_id"],
+        },
+        "verification_flow": "sms_first",
+    }
+
+
+@pytest.mark.parametrize("tags", [FB, IG, META, GOOGLE, {}])
+async def test_visit_replay_protected_resume_and_private_report(setup_offer, tags):
+    app, db, deliveries, _, _ = setup_offer
+    visit = entry(tags, "es")
+    async with browser(app) as client, browser(app) as second:
+        sent = await client.post(VISITS, json=visit)
+        assert sent.status_code == 204 and not sent.content
+        assert "no-store" in sent.headers["cache-control"] and "set-cookie" not in sent.headers
+        for update in ({}, {"locale": "en"}, {"campaign_attribution": IG}):
+            assert (await client.post(VISITS, json=visit | update)).status_code == 204
+        recorded = (await db.scalars(select(Activity).where(Activity.kind == VISIT))).one()
+        assert recorded.id == visit_key(visit["visit_id"])
+        assert recorded.payload == {"locale": "es", "labels": tags}
+        assert (
+            recorded.request_id
+            is recorded.actor_id
+            is recorded.client_id
+            is recorded.loan_id
+            is None
+        )
+        assert kind_visibility(VISIT) == INTERNAL_ONLY
+        period = {
+            "date_from": recorded.occurred_at.date().isoformat(),
+            "date_to": recorded.occurred_at.date().isoformat(),
+            "timezone": "UTC",
+        }
+        before = (await client.get(REPORT, params=period)).json()["rows"][0]
+        assert before["landing_visits"] == 1 and before["application_starts"] == 0
+
+        started = await client.post(f"{URL}/start", json=start_body(visit))
+        assert started.status_code == 200, started.text
+        assert visit["visit_id"] not in started.text and recorded.id.hex not in started.text
+        await verify(client, deliveries, "sms", code_length=4)
+        assert (await client.post(f"{URL}/pin", json={"pin": PIN})).status_code == 200
+        challenge = await second.post(f"{URL}/resume", json={"email": CONTACT["email"]})
+        assert challenge.status_code == 200
+        recovered = await second.post(
+            f"{URL}/resume/confirm",
+            json={
+                "challenge": challenge.json()["challenge"],
+                "code": deliveries.call_args.args[-1],
+                "pin": PIN,
+            },
+        )
+        assert recovered.status_code == 200, recovered.text
+        assert (
+            await second.post(
+                f"{URL}/start", json=start_body(entry(GOOGLE if tags != GOOGLE else FB))
+            )
+        ).status_code == 200
+        row = (await db.scalars(select(Intake))).one()
+        assert row.intake_state["signup_attribution"]["offer_visit_ref"] == recorded.id.hex
+        assert intake_pilot_tags(row.intake_state) == (META if tags in (FB, IG) else tags)
+
+        report = await second.get(REPORT, params=period)
+        assert report.status_code == 200 and "no-store" in report.headers["cache-control"]
+        assert all(
+            secret not in report.text
+            for secret in (visit["visit_id"], recorded.id.hex, CONTACT["email"], str(row.id))
+        )
+        assert len(report.json()["rows"]) == 1
+        result = report.json()["rows"][0]
+        assert result["source"] == tags.get("utm_source", "unattributed")
+        assert result["application_starts"] == result["landing_visits"] == 1
+        assert result["application_submissions"] == result["funding_confirmations"] == 0
+        assert result["cost_per_lead_usd"] is result["spend_usd"] is None
+
+
+async def test_invalid_visits_are_discarded_without_echo_or_application_side_effects(setup_offer):
+    app, db, _, settings, _ = setup_offer
+    canary = "sensitive@example.com"
+    payload = entry()
+    async with browser(app) as client:
+        for bad in (
+            {"email": canary},
+            {"visit_id": canary},
+            {"locale": "pt"},
+            {"visit_id": str(uuid4()).upper()},
+            {"campaign_attribution": FB | {"gclid": canary}},
+            {"campaign_attribution": {"utm_source": "facebook"}},
+            {"campaign_attribution": IG | {"utm_content": "asset_en"}},
+            {"campaign_attribution": GOOGLE | {"utm_source": "instagram"}},
+            {"campaign_attribution": GOOGLE | {"utm_content": "asset_es"}},
+            {"campaign_attribution": None},
+        ):
+            answer = await client.post(VISITS, json=payload | bad)
+            assert answer.status_code == 422 and canary not in answer.text
+        headers = {"content-type": "application/json"}
+        assert (
+            await client.post(VISITS, content=b'{"visit_id":"x","visit_id":"y"}', headers=headers)
+        ).status_code == 422
+        assert (await client.post(VISITS, content="x" * 1025, headers=headers)).status_code == 413
+        assert (await client.post(VISITS, content="wrong")).status_code == 415
+        for extra in ({"cookie": "private=1"}, {"authorization": "example"}, {"referer": ORIGIN}):
+            assert (await client.post(VISITS, json=payload, headers=extra)).status_code == 400
+        assert (await client.post(VISITS + "?q=1", json=payload)).status_code == 400
+        for origin in (
+            "",
+            "https://www.qualifiedcommercial.com.invalid",
+            "http://localhost:1234",
+            "null",
+        ):
+            assert (
+                await client.post(VISITS, headers={"origin": origin}, json=payload)
+            ).status_code == 403
+        assert await db.scalar(select(func.count()).select_from(Activity)) == 0
+        assert await db.scalar(select(func.count()).select_from(Intake)) == 0
+        assert (
+            await client.post(
+                VISITS, headers={"origin": "https://www.qualifiedcommercial.com"}, json=payload
+            )
+        ).status_code == 204
+        settings.resource_marketing_url = "http://localhost:1234"
+        settings.app_env = "production"
+        assert not api._allowed_origin(settings.resource_marketing_url)
+        settings.app_env = "test"
+        assert api._allowed_origin(settings.resource_marketing_url)
+
+
+async def test_access_is_staff_only_and_spend_is_never_a_public_input(setup_offer, tmp_path):
+    app, _, _, settings, user = setup_offer
+    snapshot = tmp_path / "offer.csv"
+    snapshot.write_text(CSV + line(GOOGLE), encoding="utf-8")
+    settings.ultraflex_offer_spend_csv = str(snapshot)
+    async with browser(app) as client:
+        params = {"date_from": str(DAY), "date_to": str(DAY), "timezone": NY}
+        for role in (Role.CLIENT, Role.BROKER, Role.DEALER_PARTNER, Role.LENDER):
+            user.role = role
+            denied = await client.get(REPORT, params=params)
+            assert denied.status_code == 403 and "asset_en" not in denied.text
+        for role in (Role.LOAN_EXEC, Role.SUPER_ADMIN):
+            user.role = role
+            response = await client.get(REPORT, params=params | {"spend_usd": "888"})
+            assert response.status_code == 200
+            (result,) = response.json()["rows"]
+            assert result["source"] == "google" and result["spend_usd"] == 20.15
+            assert result["cost_per_lead_usd"] is None and result["application_starts"] == 0
+        assert (
+            await client.get(REPORT, params=params | {"timezone": "nowhere"})
+        ).status_code == 422
+        assert (
+            await client.get(REPORT, params=params | {"date_to": "2026-11-01"})
+        ).status_code == 422
+
+
+async def test_concurrent_posts_record_one_statement_per_receipt(tmp_path, database):
+    import shutil
+
+    path = tmp_path / "concurrent.db"
+    shutil.copy(database, path)
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    sessions = async_sessionmaker(engine)
+    key = visit_key(str(uuid4()))
+
+    async def send():
+        async with sessions.begin() as db:
+            await record_visit(db, key, "en", FB)
+
+    try:
+        await asyncio.gather(*(send() for _ in range(6)))
+        async with sessions() as db:
+            assert (
+                await db.scalar(
+                    select(func.count()).select_from(Activity).where(Activity.kind == VISIT)
+                )
+                == 1
+            )
+    finally:
+        await engine.dispose()
+
+
+async def landing(db, tags=FB, stamp=STAMP):
+    nonce = str(uuid4())
+    key = visit_key(nonce)
+    await record_visit(db, key, "en", tags)
+    record = await db.get(Activity, key)
+    record.occurred_at = stamp
+    return nonce
+
+
+async def staged_file(db, nonce, tags=FB, stamp=STAMP, submitted=False, **state):
+    initial = initial_campaign({**tags, "offer_visit_id": nonce})
+    state = {"experience_mode": "ultraflex_staged", "signup_attribution": initial, **state}
+    if submitted:
+        state["ultraflex_application"] = {"submitted_at": "2026-12-09T12:00:00+00:00"}
+    row, _, profile = await add_file(db, intake_state=state, profile_status="approved")
+    row.created_at = stamp
+    return profile
+
+
+def fund(db, profile, *, version=1, superseded=False):
+    db.add(
+        ActualFundingConfirmation(
+            application_profile_id=profile.id,
+            version=version,
+            actual_funding_date=date(2026, 12, 12),
+            actual_funded_amount=25000,
+            funding_party_name="Synthetic",
+            confirmed_at=STAMP + timedelta(days=9),
+            superseded_at=STAMP + timedelta(days=10) if superseded else None,
+        )
+    )
+
+
+async def test_cohorts_keyed_to_landing_day_and_current_confirmation_only(setup_offer):
+    _, db, *_ = setup_offer
+    late = PERIOD.ends_before - timedelta(minutes=1)
+    nonce = await landing(db, stamp=late)
+    confirmed = await staged_file(db, nonce, stamp=late + timedelta(minutes=2), submitted=True)
+    fund(db, confirmed, superseded=True)
+    fund(db, confirmed, version=2)
+    older = await staged_file(db, await landing(db), submitted=True)
+    fund(db, older, superseded=True)
+    await staged_file(db, await landing(db))  # Approval alone is not funding.
+    await landing(db)
+    await staged_file(db, await landing(db, IG), IG)
+    await staged_file(db, await landing(db, GOOGLE), GOOGLE, submitted=True)
+    for stamp in (PERIOD.starts_at - timedelta(seconds=1), PERIOD.ends_before):
+        await staged_file(db, await landing(db, stamp=stamp), stamp=stamp, submitted=True)
+    await db.commit()
+    spend = parse_spend(
+        CSV + line() + line(IG, amount="0.00") + line(GOOGLE, amount="1.25"), PERIOD
+    )
+    report = await read_report(db, PERIOD, spend)
+    result = {row.source: row for row in report.rows}
+    assert set(result) == {"facebook", "instagram", "google"}
+    row = result["facebook"]
+    assert (
+        row.landing_visits,
+        row.application_starts,
+        row.application_submissions,
+        row.funding_confirmations,
+    ) == (4, 3, 2, 1)
+    assert (
+        row.spend_usd,
+        row.cost_per_lead_usd,
+        row.cost_per_submission_usd,
+        row.cost_per_funded_usd,
+    ) == (20.15, 6.72, 10.08, 20.15)
+    assert result["instagram"].cost_per_lead_usd == 0
+    assert result["instagram"].cost_per_submission_usd is None
+    assert result["google"].cost_per_submission_usd == 1.25
+    assert result["google"].cost_per_funded_usd is None
+    other_day = DAY + timedelta(days=1)
+    (next_day,) = (await read_report(db, reporting_period(other_day, other_day, NY), {})).rows
+    assert next_day.application_starts == 1
+    assert next_day.funding_confirmations == 0
+    assert await read_report(db, PERIOD, spend) == report
+
+
+async def test_no_reattribution_across_creative_placement_window_or_missing_visit(setup_offer):
+    _, db, *_ = setup_offer
+    nonce = await landing(db)
+    for tags in (IG, META, GOOGLE, {}, FB | {"utm_content": "image_b"}):
+        await staged_file(db, nonce, tags, submitted=True)
+    await staged_file(db, nonce, blueprint={})
+    await staged_file(db, nonce, experience_mode="unrelated")
+    await staged_file(db, str(uuid4()))
+    await staged_file(db, nonce, stamp=STAMP + timedelta(minutes=30))
+    await staged_file(db, nonce, stamp=STAMP - timedelta(minutes=5, seconds=1))
+    await staged_file(db, nonce, stamp=STAMP - timedelta(minutes=5))
+    await staged_file(db, nonce, stamp=STAMP + timedelta(minutes=29, seconds=59))
+    await db.commit()
+    (row,) = (await read_report(db, PERIOD, {})).rows
+    assert (row.landing_visits, row.application_starts, row.application_submissions) == (1, 2, 0)
+
+
+@pytest.mark.parametrize("malformed", [None, "anything", str(uuid4())])
+async def test_optional_missing_or_unmatched_receipt_never_blocks_normal_start(
+    setup_offer, malformed
+):
+    app, db, *_ = setup_offer
+    visit = entry()
+    visit["visit_id"] = malformed
+    async with browser(app) as client:
+        assert (await client.post(f"{URL}/start", json=start_body(visit))).status_code == 200
+    intake = (await db.scalars(select(Intake))).one()
+    assert intake_pilot_tags(intake.intake_state) == META
+    assert intake.intake_state["signup_attribution"]["offer_source"] == "facebook"
+    assert (await read_report(db, PERIOD, {})).rows == []
+
+
+async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metadata(
+    setup_offer, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from fastapi import Response
+
+    from app.routers import small_business_loans as loans
+    from app.tests.test_small_business_loan_requests import (
+        fast_capital_capture,
+        form,
+        migrate,
+        request,
+    )
+
+    app, db, *_ = setup_offer
+    await db.run_sync(migrate)
+    loans._STARTS.clear()
+    monkeypatch.setattr(loans, "get_settings", lambda: SimpleNamespace(quidity_public_enabled=True))
+    encrypt = AsyncMock(return_value=b"synthetic-cipher-test")
+    dispatch = AsyncMock()
+    monkeypatch.setattr(loans.quidity_submissions, "encrypt", encrypt)
+    monkeypatch.setattr(loans.quidity_submissions, "dispatch", dispatch)
+    monkeypatch.setattr(loans.quidity_submissions.quidity_client, "environment", lambda: "sandbox")
+
+    visit = entry(IG, "es")
+    async with browser(app) as client:
+        assert (await client.post(VISITS, json=visit)).status_code == 204
+    payload = form(
+        campaign_attribution=start_body(visit)["campaign_attribution"],
+        quidity_application=fast_capital_capture(),
+        quidity_consent=True,
+    )
+    receipt = await loans.receive(payload, request(), Response(), db)
+    stale = form(
+        **(
+            payload.model_dump()
+            | {"campaign_attribution": start_body(entry(GOOGLE))["campaign_attribution"]}
+        )
+    )
+    assert await loans.receive(stale, request(), Response(), db) == receipt
+    intake = (await db.scalars(select(Intake))).one()
+    assert intake.intake_state["signup_attribution"]["offer_source"] == "instagram"
+    assert intake_pilot_tags(intake.intake_state) == META
+    dispatch.assert_awaited_once()
+    assert encrypt.await_count
+    for private in (
+        visit["visit_id"],
+        visit_key(visit["visit_id"]).hex,
+        "utm_campaign",
+        "offer_source",
+        "offer_visit_ref",
+    ):
+        assert private not in str(encrypt.await_args_list)
+        assert private not in str(dispatch.await_args_list)
+        assert private not in str(intake.intake_state["small_business_loan_facts"])
+        assert private not in str(receipt)
+    stamp = (await db.get(Activity, visit_key(visit["visit_id"]))).occurred_at.date()
+    report = await read_report(db, reporting_period(stamp, stamp, "UTC"), {})
+    (row,) = report.rows
+    assert row.source == "instagram"
+    assert (
+        row.landing_visits,
+        row.application_starts,
+        row.application_submissions,
+        row.funding_confirmations,
+    ) == (1, 1, 1, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        line() + line(),
+        line() + line(META),
+        line() + line(IG, zone="UTC"),
+        line().replace("USD", "EUR"),
+        line().replace("ultraflex_offer", "ultraflex"),
+        line(day="2026-12-33"),
+        line(amount="1.001"),
+        line(amount="-1.00"),
+        line(amount="=123"),
+        line(amount="NaN"),
+        line(GOOGLE | {"utm_content": "asset_es"}),
+        line(FB | {"utm_source": "ig"}),
+        line(IG | {"utm_medium": "cpc"}),
+        "sensitive\n",
+    ],
+)
+def test_ambiguous_or_invalid_daily_spend_withholds_all_costs(bad, tmp_path):
+    file = tmp_path / "daily.csv"
+    file.write_text(CSV + bad, encoding="utf-8")
+    with pytest.raises(ValueError):
+        parse_spend(CSV + bad, PERIOD)
+    assert read_spend(str(file), PERIOD) == {}
+
+
+def test_daily_completeness_destination_source_clock_and_conflicting_precision():
+    tomorrow = DAY + timedelta(days=1)
+    two_days = reporting_period(DAY, tomorrow, NY)
+    key = tuple(FB.values())
+    clean = CSV + line() + line(day=tomorrow, amount="0.00")
+    assert complete_totals(parse_spend(clean, two_days), two_days, set()) == {key: Decimal("20.15")}
+    assert complete_totals(parse_spend(CSV + line(), two_days), two_days, set()) == {}
+    assert parse_spend(CSV + line(zone="UTC"), PERIOD) == {}
+    assert (
+        complete_totals(parse_spend(clean, two_days), two_days, {(DAY, tuple(META.values()))}) == {}
+    )
+    assert complete_totals(parse_spend(CSV + line(META), PERIOD), PERIOD, {(DAY, key)}) == {}
+    assert read_spend("", PERIOD) == {}
+    assert read_spend("relative.csv", PERIOD) == {}

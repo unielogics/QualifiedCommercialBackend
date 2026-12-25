@@ -188,6 +188,7 @@ INTERNAL_ONLY = "internal_only"
 # without explicit opt-in. When a new kind lands it should be tagged
 # here in the same commit.
 _KIND_VISIBILITY: dict[str, str] = {
+    "ultraflex.offer_visit": INTERNAL_ONLY,
     # Loan lifecycle
     "loan.created": CLIENT_VISIBLE,
     "loan.stage_change": CLIENT_VISIBLE,

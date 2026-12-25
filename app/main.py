@@ -138,6 +138,7 @@ from app.routers import (
     submission_batches,
     tax_partner_applications,
     tax_partner_network,
+    ultraflex_offer,
     users,
     worksheets,
 )
@@ -317,6 +318,7 @@ for r in [
     merchant_applications.router,
     mca_leads.router,
     public_resources.router,
+    ultraflex_offer.router,
     public_blueprints.router,
     blueprint_reports.router,
     public_blueprints.staff_router,

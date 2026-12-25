@@ -9,12 +9,16 @@ from zoneinfo import ZoneInfo
 import pytest
 from sqlalchemy import func, select
 
+from app.models.activity import Activity
 from app.models.bucket import BucketFile, BucketRequestedDocument
 from app.models.middesk_prefill_cache import MiddeskPrefillSnapshot
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.routers import ultraflex_application as routes
+from app.services.file_overview import reporting_period
 from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
+from app.services.ultraflex_offer import read_report, record_visit
+from app.services.ultraflex_offer_labels import visit_key
 from app.tests.test_quidity_submissions import application
 from app.tests.test_ultraflex_sessions import (
     CONTACT,
@@ -62,6 +66,7 @@ async def _set_uploads(db, intake, owner_id, statements=3):
 @pytest.mark.parametrize("labels", [
     {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"},
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
+    {"utm_source": "facebook", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"},
 ])
 async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(
     staged_app, monkeypatch, source_locked, labels,  # noqa: F811
@@ -85,8 +90,16 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
 
     async with browser(app) as client:
         assert (await client.get(f"{URL}/status")).status_code == 401
+        offer = labels["utm_source"] == "facebook"
+        sent = dict(labels)
+        if offer:
+            nonce = str(uuid4())
+            key = visit_key(nonce)
+            await record_visit(db, key, "en", labels)
+            await db.commit()
+            sent["offer_visit_id"] = nonce
         first = await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True,
-            "verification_flow": "sms_first", "campaign_attribution": labels})
+            "verification_flow": "sms_first", "campaign_attribution": sent})
         assert first.status_code == 200, first.text
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         assert (await client.get(f"{URL}/status")).status_code == 403
@@ -152,7 +165,17 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         enqueue.assert_awaited_once()
         await db.refresh(intake)
-        assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **labels}
+        expected = {"page": "/ultraflex", **labels}
+        if offer:
+            expected.update(utm_source="meta", offer_source="facebook", offer_visit_ref=key.hex)
+            day = (await db.get(Activity, key)).occurred_at.date()
+            row, = (await read_report(db, reporting_period(day, day, "UTC"), {})).rows
+            assert row.source == "facebook" and row.content == "image_b"
+            assert (row.landing_visits, row.application_starts, row.application_submissions, row.funding_confirmations) == (1, 1, 1, 0)
+            capture = enqueue.call_args.args[2].model_dump()
+            for private in (nonce, key.hex, "offer_source", "offer_visit_ref", "utm_campaign"):
+                assert private not in str(capture) + str(enqueue.call_args.kwargs) + submitted.text
+        assert intake.intake_state["signup_attribution"] == expected
         assert "utm_campaign" not in submitted.text
         assert "utm_campaign" not in str(enqueue.call_args.kwargs)
         assert enqueue.call_args.kwargs["initial_file_ids"] == ["verified-source"]

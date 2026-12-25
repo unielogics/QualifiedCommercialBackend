@@ -1,0 +1,120 @@
+"""One write-only public receipt endpoint and a separate staff aggregate."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import deque
+from datetime import date
+from typing import Annotated
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.concurrency import run_in_threadpool
+
+from app.config import get_settings
+from app.db import get_db
+from app.deps import CurrentUser
+from app.enums import Role
+from app.request_context import client_ip
+from app.services.file_overview import reporting_period
+from app.services.ultraflex_offer import OfferReport, read_report, record_visit
+from app.services.ultraflex_offer_labels import offer_labels, visit_key
+from app.services.ultraflex_offer_spend import read_spend
+
+router = APIRouter(tags=["ultraflex-offer"])
+Database = Annotated[AsyncSession, Depends(get_db)]
+_NO_STORE = {"Cache-Control": "private, no-store"}
+# Bounded, per-process, ephemeral. Never persist a network address or device ID.
+_recent: deque[tuple[float, int]] = deque()
+
+
+def _throttle(request: Request) -> None:
+    now = time.monotonic()
+    while _recent and _recent[0][0] <= now - 60:
+        _recent.popleft()
+    source = hash(client_ip(request))
+    if len(_recent) >= 1200 or sum(item == source for _, item in _recent) >= 60:
+        raise HTTPException(429, "Try again later.", headers={**_NO_STORE, "Retry-After": "60"})
+    _recent.append((now, source))
+
+
+def _allowed_origin(origin: str | None) -> bool:
+    settings = get_settings()
+    public = urlsplit(settings.resource_marketing_url)
+    production = {"https://qualifiedcommercial.com", "https://www.qualifiedcommercial.com"}
+    configured = f"{public.scheme}://{public.netloc}"
+    if configured in production:
+        return origin in production
+    return (
+        settings.app_env in {"development", "test"}
+        and public.hostname in {"localhost", "127.0.0.1"}
+        and origin == configured
+    )
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Repeated field")
+    return result
+
+
+@router.post("/public/ultraflex/offer-visits", status_code=204, response_class=Response)
+async def offer_visit(request: Request, db: Database) -> Response:
+    if not _allowed_origin(request.headers.get("origin")):
+        raise HTTPException(403, "Invalid origin.", headers=_NO_STORE)
+    _throttle(request)
+    if request.url.query or any(
+        key in request.headers for key in ("cookie", "authorization", "referer")
+    ):
+        raise HTTPException(400, "Send a clean visit only.", headers=_NO_STORE)
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Use JSON.", headers=_NO_STORE)
+
+    body = bytearray()
+    async for part in request.stream():
+        if len(body) + len(part) > 1024:
+            raise HTTPException(413, "Visit too large.", headers=_NO_STORE)
+        body.extend(part)
+    try:
+        value = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+        if not isinstance(value, dict) or set(value) != {
+            "visit_id",
+            "locale",
+            "campaign_attribution",
+        }:
+            raise ValueError
+        key = visit_key(value["visit_id"])
+        locale = value["locale"]
+        tags = value["campaign_attribution"]
+        if (
+            not key
+            or locale not in ("en", "es")
+            or not isinstance(tags, dict)
+            or tags != offer_labels(tags)
+        ):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "Invalid visit.", headers=_NO_STORE) from None
+
+    await record_visit(db, key, locale, tags)
+    return Response(status_code=204, headers=_NO_STORE)
+
+
+@router.get("/admin/ai-underwriter-leads/ultraflex-offer", response_model=OfferReport)
+async def offer_overview(
+    user: CurrentUser,
+    db: Database,
+    response: Response,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    timezone: str = "America/New_York",
+) -> OfferReport:
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Underwriter access required", headers=_NO_STORE)
+    response.headers.update(_NO_STORE)
+    period = reporting_period(date_from, date_to, timezone)
+    spend = await run_in_threadpool(read_spend, get_settings().ultraflex_offer_spend_csv, period)
+    return await read_report(db, period, spend)
