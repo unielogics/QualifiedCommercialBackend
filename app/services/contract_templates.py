@@ -23,12 +23,13 @@ import hashlib
 import html
 import re
 import string
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from app.enums import ContractType
+from app.qc_address import LEGACY_QC_ADDRESS, LEGACY_QC_CITY, LEGACY_QC_STREET
 from app.services.contract_templates_data import CONTRACT_RAW_DATA
 from app.services.mutual_nda_template_data import MUTUAL_NDA_TEMPLATE_DATA
 from app.services.payment_authorization import (  # noqa: F401 re-exported for callers
@@ -75,7 +76,7 @@ _DATA_KEY_BY_CONTRACT_TYPE: dict[ContractType, str] = {
 # equivalent constants if/when a client-facing preview needs the same value.
 CONTRACT_DOCUMENT_VERSIONS: dict[ContractType, str] = {
     ContractType.PLATFORM_ACCESS: "2026-08-05-1",
-    ContractType.REFERRAL_PROTECTION: "2026-08-05-1",
+    ContractType.REFERRAL_PROTECTION: "2026-12-25-1",
     ContractType.SBA_ENGAGEMENT: "2026-08-05-1",
     ContractType.CLIENT_ENGAGEMENT: "2026-08-05-1",
     ContractType.CONSULTING_ADDENDUM: "2026-08-05-1",
@@ -192,7 +193,26 @@ def _section_from_raw(s: dict) -> ContractSection:
     )
 
 
-def get_template_spec(contract_type: ContractType) -> ContractTemplateSpec:
+# Signed referrals often omit the firm's read-only fields. Replay the defaults
+# that were in force when the signer reviewed the agreement, including its hash.
+_PRIOR_REFERRAL_VERSION = "2026-08-05-1"
+_PRIOR_REFERRAL_ADDRESS = {
+    "qc_principal_place_of_business": LEGACY_QC_ADDRESS,
+    "qc_notice_address_line1": LEGACY_QC_STREET,
+    "qc_notice_address_line2": LEGACY_QC_CITY,
+}
+
+
+def has_retired_referral_address(field_values: dict[str, Any]) -> bool:
+    return any(
+        " ".join(str(field_values.get(key) or "").split()).casefold() == old.casefold()
+        for key, old in _PRIOR_REFERRAL_ADDRESS.items()
+    )
+
+
+def get_template_spec(
+    contract_type: ContractType, *, document_version: str | None = None,
+) -> ContractTemplateSpec:
     key = _DATA_KEY_BY_CONTRACT_TYPE[contract_type]
     raw = (
         MUTUAL_NDA_TEMPLATE_DATA
@@ -200,10 +220,15 @@ def get_template_spec(contract_type: ContractType) -> ContractTemplateSpec:
         else CONTRACT_RAW_DATA[key]
     )
     fields = {name: _field_from_raw(name, info) for name, info in raw["field_schema"].items()}
+    version = CONTRACT_DOCUMENT_VERSIONS[contract_type]
+    if contract_type == ContractType.REFERRAL_PROTECTION and document_version == _PRIOR_REFERRAL_VERSION:
+        version = document_version
+        for name, default in _PRIOR_REFERRAL_ADDRESS.items():
+            fields[name] = replace(fields[name], default=default)
     return ContractTemplateSpec(
         contract_type=contract_type,
         title=CONTRACT_TITLES[contract_type],
-        document_version=CONTRACT_DOCUMENT_VERSIONS[contract_type],
+        document_version=version,
         party_facing_notice=raw.get("notice"),
         internal_notice=raw.get("internal_notice"),
         preamble=list(raw.get("preamble") or []),
@@ -255,7 +280,9 @@ def _coerce_disclosure_rows(raw: Any, columns: list[TableColumn] | None) -> list
     return rows or None
 
 
-def render_contract_document(contract_type: ContractType, field_values: dict[str, Any]) -> RenderedContract:
+def render_contract_document(
+    contract_type: ContractType, field_values: dict[str, Any], *, document_version: str | None = None,
+) -> RenderedContract:
     """Substitute every $placeholder in the template with the caller-supplied
     field_values (falling back to each field's own default for anything not
     supplied), returning the fully-filled document ready to show a signer
@@ -267,7 +294,7 @@ def render_contract_document(contract_type: ContractType, field_values: dict[str
     signer-submitted capital-relationship disclosures) is a list[dict], not a
     scalar -- it never participates in $placeholder substitution and is
     handled separately, replacing its owning section's `rows`."""
-    spec = get_template_spec(contract_type)
+    spec = get_template_spec(contract_type, document_version=document_version)
     disclosure_field_names = {f.name for f in spec.fields.values() if f.field_type == "disclosure_rows"}
 
     scalar_values = {name: field.default for name, field in spec.fields.items() if name not in disclosure_field_names}

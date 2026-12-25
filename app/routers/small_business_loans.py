@@ -487,8 +487,8 @@ async def receive(
     if payload.use_of_funds is not None and payload.quidity_application is not None:
         facts["primary_use_of_funds"] = payload.quidity_application.loan.purpose
     consent = {
-        "email": True,
-        "sms": True,
+        "email": payload.email_consent,
+        "sms": payload.sms_consent,
         "disclosure": "small-business-loan-contact-v1",
         "consent_at": datetime.now(UTC).isoformat(),
     }

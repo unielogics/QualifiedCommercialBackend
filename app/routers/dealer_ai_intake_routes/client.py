@@ -66,7 +66,7 @@ class ClientApplicationStart(core.ClientRoomPinChoice):
     terms_version: str = Field(min_length=1, max_length=32)
     privacy_version: str = Field(min_length=1, max_length=32)
     application_email_consent: StrictBool
-    sms_transactional_consent: StrictBool
+    sms_transactional_consent: StrictBool = False
     sms_marketing_consent: StrictBool = False
     email_marketing_consent: StrictBool = False
 
@@ -316,6 +316,12 @@ async def claim_capital_readiness_diagnostic(
         mode="json", exclude={"secure_room_pin"} if payload.email_marketing_consent
         else {"secure_room_pin", "email_marketing_consent"},
     )
+    # Existing requests with no explicit versions used May defaults in the
+    # retry key. Keep that representation only in the key. The newly recorded
+    # consent below uses the published version, or the version actually sent.
+    for field in ("terms_version", "privacy_version"):
+        if field not in payload.model_fields_set:
+            claim_values[field] = "2026-05-19"
     # Older version-1 diagnostics had no legal-structure answer. Preserve their
     # exact retry hash without dropping any other existing/defaulted fields.
     if not diagnostic.answers.legal_structure:

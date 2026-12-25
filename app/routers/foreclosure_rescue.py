@@ -103,8 +103,8 @@ class ForeclosureRescueIntakeCreate(business_profile.RequiredBusinessProfileFiel
     # Only an owner submitting for themselves can agree to texts; an attorney or
     # broker cannot consent for the client, whose phone number they typed.
     application_email_consent: bool = False
-    sms_transactional_consent: bool = False
-    sms_marketing_consent: bool = False
+    sms_transactional_consent: bool = Field(default=False, strict=True)
+    sms_marketing_consent: bool = Field(default=False, strict=True)
     email_marketing_consent: bool = Field(default=False, strict=True)
     locale: Literal["en", "es"] = "en"
 

@@ -77,13 +77,14 @@ def request():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sms", [False, True])
 async def test_application_creates_one_reviewable_file_and_never_assigns_an_approval(
-    database, tmp_path, monkeypatch
+    database, tmp_path, monkeypatch, sms
 ):
     async with sqlite_session(database, tmp_path) as db:
         await db.run_sync(migrate)
         loans._STARTS.clear()
-        minimal = form().model_dump(
+        minimal = form(sms_consent=sms).model_dump(
             exclude={
                 "annual_revenue",
                 "monthly_revenue",
@@ -126,7 +127,7 @@ async def test_application_creates_one_reviewable_file_and_never_assigns_an_appr
         assert intake_source.source_for_intake(intake)["campaign"] == "small_business_loans"
         assert (
             intake.intake_state["legal_acceptance"]["email"]
-            and intake.intake_state["legal_acceptance"]["sms"]
+            and intake.intake_state["legal_acceptance"]["sms"] is sms
         )
         user = SimpleNamespace(role=Role.SUPER_ADMIN, id=uuid4())
         access = AsyncMock(return_value=profile)
@@ -152,6 +153,8 @@ async def test_application_creates_one_reviewable_file_and_never_assigns_an_appr
         )
         await db.commit()
         assert await loans.receive(payload, request(), Response(), db) == receipt
+        with pytest.raises(HTTPException, match="changed"):
+            await loans.receive(payload.model_copy(update={"sms_consent": not sms}), request(), Response(), db)
         with pytest.raises(HTTPException, match="changed"):
             await loans.receive(
                 payload.model_copy(update={"requested_amount": Decimal("99999")}),
@@ -224,7 +227,8 @@ def test_intake_contract_rejects_unknown_programs_and_invalid_classifications():
         {"program_keys": ["small_business_fast_working_capital", "unknown"]},
         {"requested_amount": "50000.001"},
         {"requested_amount": 0},
-        {"sms_consent": False},
+        {"sms_consent": "false"},
+        {"email_consent": False},
     ):
         with pytest.raises(ValidationError):
             form(**values)

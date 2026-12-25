@@ -36,9 +36,11 @@ from app.models.contract_agreement import ContractAgreement
 from app.models.legal_acceptance import LegalAcceptance
 from app.models.referral_partner_company import KIND_HOUSE, ReferralPartnerCompany
 
-TERMS_VERSION = "2026-12-25"
-PRIVACY_VERSION = "2026-12-25"
-DISCLOSURE_VERSION = "2026-12-25"
+# Use the UTC revision timestamp for a second edition on the same day.
+# The first ten characters remain the effective calendar date.
+TERMS_VERSION = "2026-12-25T22:18:28Z"
+PRIVACY_VERSION = "2026-12-25T22:18:28Z"
+DISCLOSURE_VERSION = "2026-12-25T22:18:28Z"
 
 # Everyone on the Team table except dealer partners, who e-sign the Platform
 # Access Agreement at first login instead.

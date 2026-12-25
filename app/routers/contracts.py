@@ -190,8 +190,10 @@ async def _latest_agreement(
     ).scalar_one_or_none()
 
 
-def _document_read(contract_type: ContractType, field_values: dict[str, Any] | None = None) -> ContractDocumentRead:
-    rendered = tpl.render_contract_document(contract_type, field_values or {})
+def _document_read(
+    contract_type: ContractType, field_values: dict[str, Any] | None = None, *, document_version: str | None = None,
+) -> ContractDocumentRead:
+    rendered = tpl.render_contract_document(contract_type, field_values or {}, document_version=document_version)
     return ContractDocumentRead(
         title=rendered.title,
         party_facing_notice=rendered.party_facing_notice,
@@ -209,8 +211,8 @@ def _document_read(contract_type: ContractType, field_values: dict[str, Any] | N
     )
 
 
-def _fields_read(contract_type: ContractType) -> list[ContractFieldRead]:
-    spec = tpl.get_template_spec(contract_type)
+def _fields_read(contract_type: ContractType, *, document_version: str | None = None) -> list[ContractFieldRead]:
+    spec = tpl.get_template_spec(contract_type, document_version=document_version)
     return [
         ContractFieldRead(
             name=f.name,
@@ -310,6 +312,8 @@ async def contract_render(contract_type: ContractType, payload: ContractRenderRe
     actual filled agreement (review step) before they sign it."""
     if contract_type not in _PUBLIC_PREVIEWABLE:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "This contract type has no public preview")
+    if contract_type == ContractType.REFERRAL_PROTECTION and tpl.has_retired_referral_address(payload.field_values):
+        raise HTTPException(status.HTTP_409_CONFLICT, "The firm address has changed. Reload the agreement for review.")
     return ContractPreview(
         document_version=tpl.CONTRACT_DOCUMENT_VERSIONS[contract_type],
         document=_document_read(contract_type, payload.field_values),
@@ -459,12 +463,15 @@ async def contract_status(
     signed_at = agreement.signed_at if agreement else None
     cert_url = tpl.presign_private_s3_object(agreement.certificate_s3_key) if agreement and show_signed_document else None
     field_values = agreement.field_values if agreement and show_signed_document else None
+    version = tpl.CONTRACT_DOCUMENT_VERSIONS[contract_type]
+    if signed_at and show_signed_document and contract_type == ContractType.REFERRAL_PROTECTION:
+        version = agreement.document_version
     return ContractStatus(
         required=required and signed_at is None,
         signed_at=signed_at,
-        document_version=tpl.CONTRACT_DOCUMENT_VERSIONS[contract_type],
-        document=_document_read(contract_type, field_values),
-        fields=_fields_read(contract_type),
+        document_version=version,
+        document=_document_read(contract_type, field_values, document_version=version),
+        fields=_fields_read(contract_type, document_version=version),
         certificate_download_url=cert_url,
         owner_signing_required=owner_signing_required,
         can_sign_as_owner=can_sign_as_owner,
@@ -526,6 +533,8 @@ async def sign_referral_protection(
 ) -> ContractAgreement:
     """Public, token-free endpoint (the agreement.qualifiedcommercial.com
     portal) — no authenticated user. Resolves/creates the company by name."""
+    if tpl.has_retired_referral_address(payload.field_values):
+        raise HTTPException(status.HTTP_409_CONFLICT, "The firm address has changed. Reload the agreement for review.")
     company = await _find_or_create_company(db, payload)
     if await approved_firm_owner_application(db, company.id) is not None:
         raise HTTPException(403, "The approved firm owner must sign in to complete this agreement")
@@ -577,7 +586,9 @@ async def firm_owner_context(response: Response, user: CurrentUser, db: AsyncSes
         signed_at=agreement.signed_at if agreement else None,
         contract_number=agreement.contract_number if agreement else None,
         certificate_download_url=tpl.presign_private_s3_object(agreement.certificate_s3_key) if agreement else None,
-        document_version=tpl.CONTRACT_DOCUMENT_VERSIONS[ContractType.REFERRAL_PROTECTION],
+        document_version=(
+            agreement.document_version if agreement else tpl.CONTRACT_DOCUMENT_VERSIONS[ContractType.REFERRAL_PROTECTION]
+        ),
     )
 
 
@@ -693,7 +704,8 @@ async def firm_owner_sign(
     existing = await signed_company_agreement(db, company.id, application)
     if existing:
         if existing.professional_partner_application_id == application.id and existing.document_version == payload.document_version and _owner_review_hash(
-            application.id, existing.document_version, _document_read(contract_type, existing.field_values),
+            application.id, existing.document_version,
+            _document_read(contract_type, existing.field_values, document_version=existing.document_version),
         ) == payload.document_hash:
             return _agreement_read(existing)
         raise HTTPException(409, "This firm's agreement is already signed. Refresh to open the signed copy.")

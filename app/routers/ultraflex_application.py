@@ -160,7 +160,7 @@ class FinalApplication(BaseModel):
     quidity_consent: Literal[True]
     quidity_environment: Literal["sandbox", "live"]
     notify_email: bool = False
-    notify_sms: bool = False
+    notify_sms: bool = Field(default=False, strict=True)
 
 
 class EnhancedRequest(BaseModel):

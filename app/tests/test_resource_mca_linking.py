@@ -30,8 +30,9 @@ def profile():
         "terms_accepted": True, "privacy_accepted": True, "resource_handoff_token": "a" * 97}
 
 
-async def test_new_mca_adopts_only_resource_capability_client_and_keeps_token_out_of_state(monkeypatch):
-    payload = mca_leads.McaIntakeStart.model_validate({**request_body(), **profile(), "consent_version": "mca-ai-intake-v3",
+@pytest.mark.parametrize("sms", [False, True])
+async def test_new_mca_adopts_only_resource_capability_client_and_keeps_token_out_of_state(monkeypatch, sms):
+    payload = mca_leads.McaIntakeStart.model_validate({**request_body(), **profile(), "sms_transactional_consent": sms, "consent_version": "mca-ai-intake-v3",
         "attribution": {"page": "/business-funding-check", "campaign": "resource"}})
     client = Client(id=uuid4(), name="Saved relationship", email=payload.email, lead_intake={"private_saved_context": "preserved"})
     capture = SimpleNamespace(client_id=client.id)
@@ -48,6 +49,7 @@ async def test_new_mca_adopts_only_resource_capability_client_and_keeps_token_ou
     result = await mca_public_intake.start(db, payload, request())
     intake = next(call.args[0] for call in db.add.call_args_list if isinstance(call.args[0], PublicUnderwritingIntake))
     assert intake.client_id == client.id
+    assert intake.intake_state["legal_acceptance"]["sms_choices"]["transactional"] is sms
     assert not any(isinstance(call.args[0], Client) for call in db.add.call_args_list)
     assert "resource_handoff_token" not in str(intake.intake_state)
     assert client.lead_intake == {"private_saved_context": "preserved"}

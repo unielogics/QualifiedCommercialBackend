@@ -6,7 +6,9 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+
+from app.qc_address import QC_CITY, QC_STREET, is_retired_qc_address
 
 # --- Section: doc checklists ---------------------------------------------
 
@@ -238,14 +240,22 @@ class LetterheadSettings(BaseModel):
 
     # Three address lines on the letterhead header (top-right block).
     # Empty string = blank that line.
-    office_address_line_1: str = "123 Financial Way, Suite 400"
-    office_address_line_2: str = "Garfield, NJ 07026"
+    office_address_line_1: str = QC_STREET
+    office_address_line_2: str = QC_CITY
     office_address_line_3: str = "www.qualifiedcommercial.com"
 
     # S3 key of the uploaded signature image (transparent PNG ideal).
     # None until the super admin uploads one — templates fall back to a
     # plain underline + typed name in that case.
     signature_s3_key: str | None = None
+
+    @model_validator(mode="after")
+    def current_office_address(self):
+        lines = self.office_address_line_1.strip(), self.office_address_line_2.strip()
+        placeholder = ("123 Financial Way, Suite 400", "Garfield, NJ 07026")
+        if lines == placeholder or is_retired_qc_address(", ".join(lines)):
+            self.office_address_line_1, self.office_address_line_2 = QC_STREET, QC_CITY
+        return self
 
 
 # --- Section: email footer ----------------------------------------------
@@ -427,8 +437,8 @@ class BlueprintBrandingSettings(BaseModel):
     """Public firm contact details snapshotted into each personalized blueprint."""
 
     company_name: str = Field(default="Qualified Commercial LLC", min_length=2, max_length=160)
-    address_line1: str = Field(default="275 Huyler St", min_length=2, max_length=180)
-    address_line2: str = Field(default="Hackensack, NJ 07606", min_length=2, max_length=180)
+    address_line1: str = Field(default=QC_STREET, min_length=2, max_length=180)
+    address_line2: str = Field(default=QC_CITY, min_length=2, max_length=180)
     support_email: EmailStr = "support@qualifiedcommercial.com"
     support_phone: str = Field(default="+18623841951", max_length=50)
 
@@ -436,6 +446,12 @@ class BlueprintBrandingSettings(BaseModel):
     @classmethod
     def trim_branding_text(cls, value):
         return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def current_office_address(self):
+        if is_retired_qc_address(f"{self.address_line1}, {self.address_line2}"):
+            self.address_line1, self.address_line2 = QC_STREET, QC_CITY
+        return self
 
 
 class AppSettingsData(BaseModel):

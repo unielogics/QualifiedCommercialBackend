@@ -9,7 +9,6 @@ Agreement, one query per table.
 
 from __future__ import annotations
 
-import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -40,22 +39,27 @@ def test_the_current_versions_are_effective_dates():
     current = ack.current_versions()
     assert set(current) == {"terms_version", "privacy_version", "disclosure_version"}
     for value in current.values():
-        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", value), value
+        revision = datetime.fromisoformat(value)
+        assert revision.tzinfo == UTC
+        assert revision.date().isoformat() == "2026-12-25"
+        assert len(value) <= 32
 
 
 def test_notice_address_revision_requires_a_fresh_team_acknowledgment():
     previous = _row(terms="2026-08-25", privacy="2026-09-02", disclosure="2026-08-25")
     assert ack.current_versions() == {
-        "terms_version": "2026-12-25",
-        "privacy_version": "2026-12-25",
-        "disclosure_version": "2026-12-25",
+        "terms_version": "2026-12-25T22:18:28Z",
+        "privacy_version": "2026-12-25T22:18:28Z",
+        "disclosure_version": "2026-12-25T22:18:28Z",
     }
-    assert [doc["version"] for doc in ack.documents("https://app.example")] == ["2026-12-25"] * 3
+    assert [doc["version"] for doc in ack.documents("https://app.example")] == ["2026-12-25T22:18:28Z"] * 3
 
     staff = {Role.SUPER_ADMIN, Role.LOAN_EXEC, Role.REGIONAL_MANAGER, Role.BROKER, Role.FIELD_REP}
     for role in Role:
         user = _user(role)
         expected = "out_of_date" if role in staff else "not_asked"
+        first_edition = _row(terms="2026-12-25", privacy="2026-12-25", disclosure="2026-12-25")
+        assert ack.acknowledgment_status(user, first_edition) == expected
         assert ack.acknowledgment_status(user, previous) == expected
         assert ack.needs_acknowledgment(user, previous) == (role in staff)
         assert not ack.needs_acknowledgment(user, _row())

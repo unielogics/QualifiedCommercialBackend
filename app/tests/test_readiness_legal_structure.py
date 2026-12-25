@@ -227,6 +227,9 @@ async def test_new_claim_keeps_legal_form_in_intake_and_profile_json_and_hashes_
     first = await routes.claim_capital_readiness_diagnostic(payload, request(), user, db)
     assert first.created is True
     intake = await db.get(PublicUnderwritingIntake, first.intake_id)
+    evidence = intake.intake_state["capital_readiness_claim"]
+    assert evidence["terms_version"] == routes.user_acknowledgment.TERMS_VERSION
+    assert evidence["privacy_version"] == routes.user_acknowledgment.PRIVACY_VERSION
     profile = await db.get(ApplicationProfile, first.profile_id)
     assert intake.intake_state["capital_readiness_diagnostic"]["answers"]["legalStructure"] == "llc"
     assert profile.self_reported_readiness_diagnostic["answers"]["legalStructure"] == "llc"
@@ -263,6 +266,7 @@ async def test_legacy_same_key_replays_with_original_hash_and_no_historical_rewr
         if email_marketing
         else {"secure_room_pin", "email_marketing_consent"},
     )
+    old_values["terms_version"] = old_values["privacy_version"] = "2026-05-19"
     old_values["capital_readiness_diagnostic"]["answers"].pop("legal_structure")
     old_hash = hashlib.sha256(
         json.dumps(old_values, sort_keys=True, separators=(",", ":")).encode()
