@@ -20,6 +20,9 @@ def _preserve_provider_key_blanks(source):
         "middesk_production_key",
         "middesk_verify_api_key",
         "middesk_production_webhook_secret",
+        "meta_ads_access_token",
+        "meta_ads_account_id",
+        "meta_ads_mappings",
     ):
         name = source.env_prefix + field
         if not source.case_sensitive:
@@ -96,6 +99,12 @@ class Settings(BaseSettings):
     resource_token_secret: str = ""
     resource_nurture_enabled: bool = False
     email_marketing_enabled: bool = True
+    # Read-only Marketing API. Parse mapping JSON only inside this optional feature.
+    meta_ads_enabled: bool = False
+    meta_ads_account_id: str = ""
+    meta_ads_access_token: SecretStr = SecretStr("")
+    meta_ads_api_version: str = "v27.0"
+    meta_ads_mappings: str = "[]"
     # When true, a Clerk session that still owes its two-step-verification
     # setup is rejected. Ships OFF so every account can enrol without being
     # locked out; flip it in Secrets Manager once `two_factor_enabled` is true

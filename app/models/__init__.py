@@ -262,6 +262,7 @@ from app.models.production_package import (  # noqa: F401
 )
 from app.models.property_intelligence import PropertyIntelligenceSnapshot  # noqa: F401
 from app.models.provider_secret import ProviderSecret  # noqa: F401
+from app.models.meta_ads import MetaAdDelivery, MetaAdsSync  # noqa: F401
 from app.models.provider_usage_event import ProviderUsageEvent  # noqa: F401
 from app.models.public_contract_sign_session import PublicContractSignSession  # noqa: F401
 from app.models.public_underwriting_intake import (  # noqa: F401
