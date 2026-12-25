@@ -181,9 +181,15 @@ def _existing_delivery(row, user: User) -> tuple[bool, bool] | None:
     audit = row.audit if isinstance(row.audit, dict) else {}
     record = audit.get("intake_started") or row.legacy
     if not isinstance(record, dict):
+        if row.source_detail in {"Equipment Financing intake form", "Dealer intake form"}:
+            return None
         return False, False
     if record.get("status") == "dispatching":
-        return None
+        # An older nested claim can still say dispatching even after the
+        # dedicated start handler has saved the final recipient list separately.
+        if not isinstance(row.legacy, dict) or not row.legacy.get("deliveries"):
+            return None
+        record = row.legacy
     bell = mail = False
     for item in record.get("deliveries") or []:
         if not isinstance(item, dict):
@@ -228,8 +234,7 @@ async def _leads(db: AsyncSession, pref: Preference, user: User, now: datetime) 
         prior = _existing_delivery(row, user)
         # These two flows commit an intake before claiming their dedicated start
         # alert. Allow that claim to settle before checking per-recipient channels.
-        dedicated = row.source_detail in {"Equipment Financing intake form", "Dealer intake form"}
-        if prior is None or (dedicated and not row.audit and not row.legacy):
+        if prior is None:
             if now - _utc(row.created_at) < timedelta(minutes=10):
                 continue
             # Never replay a possibly accepted email after an interrupted handoff.

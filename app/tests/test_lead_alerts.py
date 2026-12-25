@@ -194,6 +194,39 @@ async def test_repeat_poll_closed_day_files_contact_and_bell_link(db, admin):
     assert len(totals) == 5 and "New files 0" in totals[-1].body
 
 
+async def test_stale_start_claim_uses_separate_receipt_and_waits_for_absent_start(db, admin):
+    await subscribe(db, admin)
+    for recipient in (admin.id, uuid4()):
+        await new_file(
+            db,
+            source_detail="Dealer intake form",
+            intake_state={
+                "notification_delivery_audit": {"intake_started": {"status": "dispatching"}},
+                "super_admin_intake_started_email": {
+                    "deliveries": [
+                        {
+                            "user_id": str(recipient),
+                            "email_enabled": True,
+                            "in_app_notification_id": str(uuid4()),
+                        }
+                    ]
+                },
+            },
+        )
+    await new_file(
+        db,
+        source_detail="Equipment Financing intake form",
+        intake_state={"notification_delivery_audit": {"file_uploaded": {"status": "completed"}}},
+    )
+    await alerts.queue_lead_alerts(now=START + timedelta(minutes=1))
+    rows = await all_rows(Delivery)
+    assert sorted((d.email_state, bool(d.notification_id)) for d in rows) == [
+        ("off", False),
+        ("pending", True),
+    ]
+    assert len(await all_rows(Notification)) == 1
+
+
 async def test_respects_legacy_channel_ownership(db, admin):
     await subscribe(db, admin)
     record = {
