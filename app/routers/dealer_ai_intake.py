@@ -169,6 +169,7 @@ from app.services import (
     retention_holds,  # noqa: F401  (handlers reach this through core)
     subject_property,
     upload_validation,  # noqa: F401  (handlers reach this through core)
+    user_acknowledgment,
 )
 from app.services import (
     capital_readiness as capital_readiness_service,  # noqa: F401  (handlers reach this through core)
@@ -222,7 +223,6 @@ from app.services.public_underwriting_packet_pdf import (
     render_executive_summary_pdf,
     render_underwriting_packet_pdf,
 )
-from app.services import user_acknowledgment
 from app.services.sms import send_sms_checked  # noqa: F401  (handlers reach this through core)
 from app.services.team_calendar import lock_calendar_owner, team_booking_settings
 

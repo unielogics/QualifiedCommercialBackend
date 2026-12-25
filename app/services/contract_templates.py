@@ -24,7 +24,7 @@ import html
 import re
 import string
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -386,7 +386,7 @@ def render_contract_certificate_pdf(
     pages rather than one short disclosure paragraph."""
     from weasyprint import HTML
 
-    ts = signed_at or datetime.now(timezone.utc)
+    ts = signed_at or datetime.now(UTC)
     evidentiary_rows = [
         ("Contract number", contract_number),
         ("Signer", typed_name),
