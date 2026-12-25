@@ -26,6 +26,7 @@ from sqlalchemy.orm import selectinload, with_loader_criteria
 
 import app.routers.dealer_ai_intake as core
 from app.schemas.file_overview import FileOverviewRead
+from app.schemas.meta_ads import CampaignCostReport
 
 __all__ = [
     "list_dealer_ai_leads",
@@ -263,6 +264,21 @@ async def get_dealer_ai_overview(
     period = reporting_period(date_from, date_to, timezone)
     return await read(db, period=period, q=q, variant_filter=variant_filter,
         partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
+
+
+@core.admin_router.get("/campaign-costs", response_model=CampaignCostReport)
+async def campaign_costs(
+    user: core.CurrentUser,
+    response: Response,
+    date_from: date,
+    date_to: date,
+    db: AsyncSession = Depends(core.get_db),
+) -> CampaignCostReport:
+    core._require_super_admin(user)
+    response.headers["Cache-Control"] = "private, no-store"
+    from app.services.meta_ads_reporting import report
+
+    return await report(db, date_from=date_from, date_to=date_to)
 
 
 @core.admin_router.get("/{intake_id}/intelligence.pdf")

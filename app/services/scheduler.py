@@ -164,6 +164,15 @@ def start_scheduler() -> None:
 
     gmail_push_configured = bool(get_settings().gmail_pubsub_topic)
 
+    if get_settings().meta_ads_enabled:
+        from app.services.meta_ads_reporting import refresh_meta_ads
+
+        scheduler.add_job(
+            _wrap(refresh_meta_ads), "interval", hours=1,
+            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
+            id="meta_ads_reporting", replace_existing=True, coalesce=True, max_instances=1,
+        )
+
     from app.services.quidity_submissions import drain_pending as drain_quidity_submissions
 
     scheduler.add_job(
