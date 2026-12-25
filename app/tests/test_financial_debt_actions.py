@@ -8,6 +8,7 @@ from fastapi import HTTPException
 
 from app.services.financial_debt_actions import (
     active_debt,
+    already_paid,
     apply_debt_action,
     preserve_closing_history,
 )
@@ -30,6 +31,8 @@ def test_paid_debt_and_alias_are_immutable_but_forms_can_omit_them():
     preserve_closing_history(incoming, body)
     assert incoming == {"debts": [fresh, first, second]}
     for row in (first, second):
+        with pytest.raises(HTTPException, match="read-only"):
+            apply_debt_action(body, {"op": "mark_paid_off", "row_id": row["id"]})
         with pytest.raises(HTTPException, match="read-only"):
             apply_debt_action(body, {"op": "restore", "row_id": row["id"]})
         with pytest.raises(HTTPException, match="read-only"):
@@ -58,6 +61,27 @@ async def test_paid_servicing_row_can_be_dismissed_and_restored_after_a_return(m
     await workspace._check_serviced_exclusions(db, profile, [row], {str(row.id): {**retired, "status": "active"}})
 
 
+@pytest.mark.parametrize("operation", ["mark_paid_off", "delete", "duplicate"])
+async def test_working_exclusion_checks_serviced_installments_before_preview(monkeypatch, operation):
+    from app.services import financial_workspace as workspace
+    from app.services import loan_servicing_payments
+
+    profile = SimpleNamespace(id=uuid4())
+    loan = SimpleNamespace(id=uuid4(), debt_id=uuid4())
+    row = SimpleNamespace(id=loan.debt_id, profile_id=profile.id, status="active", evidence={"servicing_loan_id": str(loan.id)})
+    existing = Mock()
+    existing.scalars.return_value.all.return_value = [row]
+    db = SimpleNamespace(execute=AsyncMock(return_value=existing), scalars=AsyncMock(return_value=Mock(all=lambda: [loan])))
+    ledger = {loan.id: {"installment_count": 8, "remaining_scheduled_cents": 9900}}
+    monkeypatch.setattr(loan_servicing_payments, "servicing_summaries", AsyncMock(return_value=ledger))
+    target = str(uuid4())
+    body = {"debts": [{"id": str(row.id), "status": "active"}, {"id": target, "status": "active"}]}
+    updated = apply_debt_action(body, {"op": operation, "row_id": str(row.id), "target_row_id": target})
+    with pytest.raises(HTTPException, match="serviced loan") as error:
+        await workspace.validate_debt_scope(db, profile, updated)
+    assert error.value.status_code == 409
+
+
 def test_duplicate_retains_source_values_and_identity_without_changing_survivor():
     body = _body()
     before = deepcopy(body)
@@ -78,6 +102,72 @@ def test_deleting_is_recoverable_and_never_removes_the_row():
     out = apply_debt_action(body, {"op": "delete", "row_id": row_id})
     assert len(out["debts"]) == 2 and not active_debt(out["debts"][0])
     assert apply_debt_action(out, {"op": "restore", "row_id": row_id})["debts"][0]["balance"] == "100"
+
+
+def test_already_paid_line_is_reversible_and_preserves_history_and_source_documents():
+    from app.services.financial_version_selection import debt_schedule_monthly
+    from app.services.financial_workspace import validate_body
+
+    body = _body()
+    original = body["debts"][0]
+    original.update(debt_type="loc", balance="250000", monthly_payment="2500",
+                    evidence={"source": "statement"}, evidence_links=[{"file_id": str(uuid4()), "role": "agreement"}])
+    actor = str(uuid4())
+    action = {"op": "mark_paid_off", "row_id": original["id"]}
+    marked = apply_debt_action(body, action, actor_id=actor, actor_name="Test operator")
+    assert debt_schedule_monthly(body) == 2510
+    assert debt_schedule_monthly(marked) == 10
+    row = marked["debts"][0]
+    assert already_paid(row) and row["status"] == "dismissed"
+    assert row["balance"] == "250000" and row["evidence_links"] == original["evidence_links"]
+    assert row["evidence"]["removed"] == {
+        "reason": "paid_off", "by": actor, "by_name": "Test operator", "at": marked["reconciliation_history"][0]["at"],
+    }
+    assert apply_debt_action(marked, action) == marked
+    assert already_paid(validate_body("debt_schedule", marked)["debts"][0])
+    visible = {"debts": [body["debts"][1]]}
+    preserve_closing_history(visible, marked)
+    assert visible["debts"][1] == row
+    restored = apply_debt_action(marked, {"op": "restore", "row_id": original["id"]})
+    assert restored["debts"][0]["evidence"] == original["evidence"]
+    assert debt_schedule_monthly(restored) == 2510
+    assert [item["op"] for item in restored["reconciliation_history"]] == ["mark_paid_off", "restore"]
+    assert not already_paid(apply_debt_action(restored, {**action, "op": "delete"})["debts"][0])
+
+
+def test_mark_last_line_paid_requires_a_separate_no_debt_declaration_until_restored():
+    from app.services.financial_version_selection import debt_schedule_monthly
+
+    body = _body()
+    first, second = [row["id"] for row in body["debts"]]
+    duplicate = apply_debt_action(body, {"op": "duplicate", "row_id": second, "target_row_id": first})
+    with pytest.raises(HTTPException, match="active debt"):
+        apply_debt_action(duplicate, {"op": "mark_paid_off", "row_id": second})
+    removed = apply_debt_action(duplicate, {"op": "mark_paid_off", "row_id": first})
+    assert not any(active_debt(row) for row in removed["debts"])
+    assert debt_schedule_monthly(removed) is None
+    removed["no_debt"] = True
+    assert debt_schedule_monthly(removed) == 0
+    restored = apply_debt_action(removed, {"op": "restore", "row_id": first})
+    assert restored["no_debt"] is False and debt_schedule_monthly(restored) == 10
+
+
+async def test_outstanding_serviced_loan_cannot_be_marked_already_paid_in_a_draft(monkeypatch):
+    from app.services import financial_workspace as workspace
+    from app.services import loan_servicing_payments
+
+    profile = SimpleNamespace(id=uuid4())
+    loan = SimpleNamespace(id=uuid4(), debt_id=uuid4())
+    row = SimpleNamespace(id=loan.debt_id, status="active", profile_id=profile.id,
+                          evidence={"servicing_loan_id": str(loan.id)})
+    db = SimpleNamespace(execute=AsyncMock(return_value=Mock(scalars=lambda: Mock(all=lambda: [row]))),
+                         scalars=AsyncMock(return_value=Mock(all=lambda: [loan])))
+    ledger = {loan.id: {"installment_count": 12, "remaining_scheduled_cents": 100}}
+    monkeypatch.setattr(loan_servicing_payments, "servicing_summaries", AsyncMock(return_value=ledger))
+    body = {"debts": [{"id": str(row.id), "evidence": row.evidence}]}
+    marked = apply_debt_action(body, {"op": "mark_paid_off", "row_id": str(row.id)})
+    with pytest.raises(HTTPException, match="unpaid installments"):
+        await workspace.validate_debt_scope(db, profile, marked)
 
 
 @pytest.mark.parametrize("target", ["self", "missing", "inactive"])

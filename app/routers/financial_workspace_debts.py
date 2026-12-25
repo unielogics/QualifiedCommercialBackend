@@ -32,7 +32,11 @@ async def reconcile_debt(profile_id: UUID, payload: FinancialDebtAction, user: C
         if payload.file_id not in {file.id for file in evidence.files}:
             raise HTTPException(404, "Document not found on this file")
     snapshot = await financial_workspace.load_workspace(db, profile, kind="debt_schedule", family_id=payload.family_id, actor=user)
-    body = apply_debt_action(snapshot["body"], payload.model_dump(mode="json", exclude_unset=True), actor_id=str(user.id))
+    body = apply_debt_action(snapshot["body"], payload.model_dump(mode="json", exclude_unset=True),
+                             actor_id=str(user.id), actor_name=getattr(user, "name", None))
+    if payload.op == "mark_paid_off" and body == snapshot["body"]:
+        # Replaying a successful request must not create another revision or audit event.
+        return snapshot
     row = next(row for row in body["debts"] if str(row["id"]) == str(payload.row_id))
     review = None
     if payload.op == "select_payoff" or payload.op == "unlink_document" and row.get("payoff_amount") is None:

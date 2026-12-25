@@ -441,6 +441,8 @@ def redact_for_external(cockpit, actor):
     # cost recipient identities use the dedicated budget endpoint's narrower ACL.
     if actor.role in {Role.REGIONAL_MANAGER, Role.BROKER, Role.FIELD_REP}:
         return result
+    # Working obligations, reconciliation history and source links belong to staff.
+    (result.get("debt") or {}).pop("review", None)
     # The new staff source picker contains the private file inventory and
     # review concurrency fingerprints. Client forms use their own scoped links.
     result["operating_evidence"] = {}

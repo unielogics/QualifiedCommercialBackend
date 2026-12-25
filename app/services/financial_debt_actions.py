@@ -177,14 +177,23 @@ def closing_history(rows: list[dict]) -> dict[str, dict]:
             if str(row["id"]) in paid_ids or str(row.get("duplicate_of_id")) in paid_ids}
 
 
+def already_paid(row: dict) -> bool:
+    """A reversible schedule exclusion, distinct from a payment posted at closing."""
+    evidence = row.get("evidence")
+    removed = evidence.get("removed") if isinstance(evidence, dict) else None
+    return row.get("status") == "dismissed" and isinstance(removed, dict) and removed.get("reason") == "paid_off"
+
+
 def preserve_closing_history(body: dict, previous: dict) -> None:
     """Editable forms may omit excluded rows. Keep the closing record and its aliases."""
     previous_rows = previous.get("debts") or []
     history = closing_history(previous_rows)
     settled = {
         str(row["id"]): row for row in previous_rows
-        if row.get("status") == "dismissed" and isinstance(row.get("evidence"), dict)
-        and row["evidence"].get("servicing_loan_id")
+        if already_paid(row) or (
+            row.get("status") == "dismissed" and isinstance(row.get("evidence"), dict)
+            and row["evidence"].get("servicing_loan_id")
+        )
     }
     if not history and not settled:
         return
@@ -198,7 +207,8 @@ def preserve_closing_history(body: dict, previous: dict) -> None:
             raise HTTPException(409, "This obligation is part of a recorded payoff. Its closing history is read-only.")
 
 
-def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None) -> dict:
+def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None,
+                      actor_name: str | None = None) -> dict:
     """Pure, lossless transition. UUIDs, amounts, provenance and aliases survive."""
     result = deepcopy(body)
     rows = result.get("debts") or []
@@ -210,7 +220,17 @@ def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None) 
     if row_id in closing_history(rows):
         raise HTTPException(409, "This obligation was paid at closing. Its history is read-only.")
     op = action["op"]
-    if op == "delete":
+    stamp = datetime.now(UTC).isoformat()
+    if op in {"delete", "mark_paid_off"}:
+        if op == "mark_paid_off":
+            if already_paid(row):
+                return result
+            if not active_debt(row):
+                raise HTTPException(409, "Only an active debt can be marked already paid off.")
+            evidence = row.get("evidence")
+            row["evidence"] = {**(evidence if isinstance(evidence, dict) else {}), "removed": {
+                "reason": "paid_off", "by": actor_id, "by_name": actor_name, "at": stamp,
+            }}
         row["status"] = "dismissed"
         # Removing the surviving obligation removes its excluded aliases from
         # the live group too; all source rows and links remain recoverable.
@@ -220,8 +240,11 @@ def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None) 
                 alias["duplicate_of_id"] = None
                 alias["status"] = "dismissed"
     elif op == "restore":
+        if isinstance(row.get("evidence"), dict):
+            row["evidence"].pop("removed", None)
         row["status"] = "active"
         row["duplicate_of_id"] = None
+        result["no_debt"] = False
     elif op == "duplicate":
         target_id = str(action.get("target_row_id") or "")
         target = by_id.get(target_id)
@@ -267,7 +290,7 @@ def apply_debt_action(body: dict, action: dict, *, actor_id: str | None = None) 
     audit = list(result.get("reconciliation_history") or [])
     audit.append({"op": op, "row_id": row_id, "target_row_id": str(action.get("target_row_id") or "") or None,
                   "file_id": str(action.get("file_id") or "") or None,
-                  "actor_id": actor_id, "at": datetime.now(UTC).isoformat()})
+                  "actor_id": actor_id, "at": stamp})
     result["reconciliation_history"] = audit
     return result
 

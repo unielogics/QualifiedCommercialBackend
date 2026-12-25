@@ -642,6 +642,11 @@ async def validate_debt_scope(db: AsyncSession, profile: ApplicationProfile, bod
     if any(row.profile_id != profile.id for row in existing):
         raise HTTPException(404, "Debt row not found")
     by_id = {str(row["id"]): row for row in rows}
+    # Apply the same servicing guard to a draft exclusion as to a filed schedule.
+    # A plain removal or a duplicate flag cannot bypass an outstanding payment.
+    excluded = {key for key, raw in by_id.items() if raw.get("status") in {"dismissed", "duplicate"}}
+    if excluded:
+        await _check_serviced_exclusions(db, profile, [row for row in existing if str(row.id) in excluded], by_id)
     recorded_payoffs = {row.id for row in existing if getattr(row, "status", None) == "paid_off"}
     for row in rows:
         row_id = _uuid(row["id"])

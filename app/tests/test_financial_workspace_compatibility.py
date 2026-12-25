@@ -131,6 +131,40 @@ def test_sql_selection_excludes_previous_versions_and_pending_originals():
 
 
 @pytest.mark.asyncio
+async def test_already_paid_action_saves_working_revision_once_without_posting_a_payment():
+    profile, row_id, family = SimpleNamespace(id=uuid4()), uuid4(), uuid4()
+    user = SimpleNamespace(id=uuid4(), name="Test operator")
+    db = SimpleNamespace(commit=AsyncMock(), info={})
+    payload = FinancialDebtAction(op="mark_paid_off", family_id=family, row_id=row_id, expected_revision=7)
+    snapshot = {"family_id": str(family), "draft": {"revision": 7}, "body": {
+        "debts": [{"id": str(row_id), "status": "active", "balance": "1234.00", "monthly_payment": "50.00"}],
+    }}
+
+    async def save_draft(_db, _profile, *, body, **kwargs):
+        snapshot.update(body=body, draft={"revision": 8})
+        return snapshot
+
+    with (patch("app.routers.application_profiles._require_statement_staff") as guard,
+          patch("app.services.application_profiles.load_profile", AsyncMock(return_value=profile)),
+          patch("app.services.application_profiles.log_profile_action", AsyncMock()) as audit,
+          patch("app.services.financial_workspace.load_workspace", AsyncMock(return_value=snapshot)),
+          patch("app.services.financial_workspace.save_draft", AsyncMock(side_effect=save_draft)) as write):
+        first = await reconcile_debt(profile.id, payload, user, db)
+        replay = await reconcile_debt(profile.id, payload, user, db)
+        assert replay == first and first["draft"]["revision"] == 8
+        row = first["body"]["debts"][0]
+        assert row["status"] == "dismissed" and row["evidence"]["removed"]["reason"] == "paid_off"
+        assert row["evidence"]["removed"]["by"] == str(user.id)
+        assert guard.call_count == 2
+        write.assert_awaited_once()
+        assert write.await_args.kwargs["expected_revision"] == 7
+        assert write.await_args.kwargs["family_id"] == family
+        audit.assert_awaited_once()
+        assert audit.await_args.args[3] == "financial_debt.mark_paid_off"
+        db.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_linking_payoff_rejects_another_profiles_document_before_mutation():
     profile, file_id = SimpleNamespace(id=uuid4()), uuid4()
     payload = FinancialDebtAction(op="link_document", row_id=uuid4(), expected_revision=0, file_id=file_id, role="payoff")
