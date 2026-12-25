@@ -3,36 +3,62 @@
 URL tags are a reported source hint, never identity, consent, evidence of an ad
 click or underwriting input. No browser identifiers or financial data belong here.
 """
+
 from collections.abc import Mapping
 from typing import Any
 
 _UTM_KEYS = ("utm_source", "utm_medium", "utm_campaign", "utm_content")
 # Only labels assigned by QC to this pilot enter these reports. Add a new label
 # deliberately when setting up a different creative, not from arbitrary URL text.
-_CONTENT = {
-    "underwriting_secrets": frozenset({"earnings_gap", "tax_filing"}),
-    "ultraflex_retarget": frozenset({"video_a", "image_b"}),
+GOOGLE_PMAX = ("google", "cpc", "ultraflex_pmax", "asset_en")
+_CAMPAIGNS = {
+    "underwriting_secrets": (
+        ("meta", "paid_social", "underwriting_secrets", "earnings_gap"),
+        ("meta", "paid_social", "underwriting_secrets", "tax_filing"),
+    ),
+    "ultraflex_retarget": (
+        ("meta", "paid_social", "ultraflex_retarget", "video_a"),
+        ("meta", "paid_social", "ultraflex_retarget", "image_b"),
+    ),
+    "ultraflex_pmax": (GOOGLE_PMAX,),
 }
 
 
 def safe_pilot_tags(value: object, *, campaign: str) -> dict[str, str]:
     """Require the entire known label tuple; drop malformed/unknown input."""
-    if not isinstance(value, Mapping) or campaign not in _CONTENT:
+    if not isinstance(value, Mapping) or campaign not in _CAMPAIGNS:
         return {}
-    tags = {key: value.get(key) for key in _UTM_KEYS}
-    if not all(isinstance(v, str) and 0 < len(v) <= 64 for v in tags.values()):
+    labels = tuple(value.get(key) for key in _UTM_KEYS)
+    if not all(isinstance(v, str) for v in labels) or labels not in _CAMPAIGNS[campaign]:
         return {}
-    if (tags["utm_source"], tags["utm_medium"], tags["utm_campaign"]) != (
-        "meta", "paid_social", campaign,
-    ):
-        return {}
-    if tags["utm_content"] not in _CONTENT[campaign]:
-        return {}
-    return tags
+    return dict(zip(_UTM_KEYS, labels, strict=True))
 
 
 def ultraflex_attribution(value: object) -> dict[str, str]:
-    return safe_pilot_tags(value, campaign="ultraflex_retarget")
+    return safe_pilot_tags(value, campaign="ultraflex_retarget") or safe_pilot_tags(
+        value, campaign="ultraflex_pmax"
+    )
+
+
+def google_pmax_file(state):
+    """SQL equivalent of the Google branch of intake_pilot_tags for the daily count."""
+    from sqlalchemy import and_, func, or_
+
+    tags = state["signup_attribution"]
+    return and_(
+        ~func.coalesce(state["blueprint"].as_string().like("{%"), False),
+        or_(
+            state["experience_mode"].as_string() == "ultraflex_staged",
+            and_(
+                state["source"].as_string() == "small_business_loans",
+                state["small_business_request_hash"].as_string() != "",
+            ),
+        ),
+        *(
+            tags[key].as_string() == label
+            for key, label in zip(_UTM_KEYS, GOOGLE_PMAX, strict=True)
+        ),
+    )
 
 
 def intake_pilot_tags(state: object) -> dict[str, str]:
@@ -60,15 +86,20 @@ def intake_milestones(state: object, tags: Mapping[str, Any]) -> dict[str, int]:
             "playbook_signups": 1,
             "playbook_converted": int(bool(blueprint.get("converted_at"))),
             # Conversion alone is not submission: use the client application service's marker.
-            "application_submissions": int(bool(blueprint.get("converted_at") and state.get("client_application_submitted_at"))),
+            "application_submissions": int(
+                bool(blueprint.get("converted_at") and state.get("client_application_submitted_at"))
+            ),
         }
     stage = state.get("ultraflex_application")
     staged = state.get("experience_mode") == "ultraflex_staged"
     result = {
         "application_starts": int(staged),
         "application_submissions": int(
-            bool(stage.get("submitted_at")) if staged and isinstance(stage, dict)
-            else bool(state.get("small_business_request_hash")) if not staged else False
+            bool(stage.get("submitted_at"))
+            if staged and isinstance(stage, dict)
+            else bool(state.get("small_business_request_hash"))
+            if not staged
+            else False
         ),
     }
     # Legacy review creates its intake only after receipt; it cannot prove

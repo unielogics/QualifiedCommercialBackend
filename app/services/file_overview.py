@@ -15,6 +15,7 @@ from app.schemas.file_overview import (
     FileOverviewCampaign,
     FileOverviewCounts,
     FileOverviewEarnings,
+    FileOverviewGoogleCampaign,
     FileOverviewMissing,
     FileOverviewPeriod,
     FileOverviewRead,
@@ -173,9 +174,12 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         summary.total_amount = None if summary.unknown_count or summary.excluded_currency_count else money(subtotal)
     open_bucket_ids = [row.bucket_id for row in open_rows if row.id in period_ids]
     missing = await missing_items(db, open_bucket_ids)
-    paid_campaigns = await campaign_overview(db, [intake for intake, _ in rows if intake.id in period_ids], owners)
+    paid_campaigns, google_campaigns = await campaign_overview(
+        db, [intake for intake, _ in rows if intake.id in period_ids], owners
+    )
     return FileOverviewRead(period=period, files=FileOverviewCounts(total=len(period_ids), **counts),
-        requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings, paid_campaigns=paid_campaigns,
+        requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings,
+        paid_campaigns=paid_campaigns, google_campaigns=google_campaigns,
         missing_items=FileOverviewMissing(total=sum(missing.get(bucket_id, 0) for bucket_id in open_bucket_ids),
             files_with_missing=sum(bool(missing.get(bucket_id)) for bucket_id in open_bucket_ids), open_file_count=len(open_bucket_ids)))
 
@@ -184,7 +188,7 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
 async def campaign_overview(db, intakes, owners):
     """Tag-labelled cohort counts, using original intake identity, not contact
     matching. Only explicit current funding-confirmation records count as funding.
-    This is a private file report, not Meta conversion reporting."""
+    No events are sent to an ad network."""
     tagged = [(row, pilot_campaign_attribution.intake_pilot_tags(row.intake_state)) for row in intakes]
     tagged = [(row, labels) for row, labels in tagged if labels]
     profile_ids = {owners[row.id].id for row, _ in tagged if row.id in owners}
@@ -197,14 +201,27 @@ async def campaign_overview(db, intakes, owners):
                    ActualFundingConfirmation.actual_funded_amount > 0)
         )).scalars().all())
     counts = {}
+    seen = set()
     for row, labels in tagged:
-        key = labels["utm_campaign"], labels["utm_content"]
+        if row.id in seen:
+            continue
+        seen.add(row.id)
+        key = labels["utm_source"], labels["utm_medium"], labels["utm_campaign"], labels["utm_content"]
         campaign = counts.setdefault(key, Counter())
+        if labels["utm_source"] == "google":
+            campaign["tagged_files"] += 1
         campaign.update(pilot_campaign_attribution.intake_milestones(row.intake_state, labels))
         profile = owners.get(row.id)
         if profile and profile.id in funded_profiles:
             campaign["funding_confirmations"] += 1
-    return [FileOverviewCampaign(campaign=key[0], content=key[1], **counts[key]) for key in sorted(counts)]
+    meta, google = [], []
+    for (source, medium, campaign, content), totals in sorted(counts.items()):
+        fields = dict(source=source, medium=medium, campaign=campaign, content=content, **totals)
+        if source == "google":
+            google.append(FileOverviewGoogleCampaign(**fields))
+        else:
+            meta.append(FileOverviewCampaign(**fields))
+    return meta, google
 
 
 def in_period(created_at, period):

@@ -48,16 +48,27 @@ class FileOverviewMissing(BaseModel):
     open_file_count: int = 0
 
 
-class FileOverviewCampaign(BaseModel):
-    source: Literal["meta"] = "meta"
-    medium: Literal["paid_social"] = "paid_social"
-    campaign: str
-    content: str
+class _CampaignCounts(BaseModel):
     playbook_signups: int = 0
     playbook_converted: int = 0
     application_starts: int = 0
     application_submissions: int = 0
     funding_confirmations: int = 0
+
+
+class FileOverviewCampaign(_CampaignCounts):
+    source: Literal["meta"] = "meta"
+    medium: Literal["paid_social"] = "paid_social"
+    campaign: str
+    content: str
+
+
+class FileOverviewGoogleCampaign(_CampaignCounts):
+    source: Literal["google"]
+    medium: Literal["cpc"]
+    campaign: Literal["ultraflex_pmax"]
+    content: Literal["asset_en"]
+    tagged_files: int = Field(ge=0)
 
 
 class FileOverviewRead(BaseModel):
@@ -68,3 +79,5 @@ class FileOverviewRead(BaseModel):
     potential_earnings: FileOverviewEarnings
     missing_items: FileOverviewMissing
     paid_campaigns: list[FileOverviewCampaign] = Field(default_factory=list)
+    # Older clients validate every paid_campaigns row as a Meta tuple.
+    google_campaigns: list[FileOverviewGoogleCampaign] = Field(default_factory=list)
