@@ -205,6 +205,7 @@ from app.models.file_team_member import FileTeamMember  # noqa: F401
 from app.models.merchant_processing_offer import MerchantProcessingOffer  # noqa: F401
 from app.models.working_capital_review import WorkingCapitalReview  # noqa: F401
 from app.models.working_capital_alert import WorkingCapitalAlert  # noqa: F401
+from app.models.pipeline_follow_up import PipelineFollowUp  # noqa: F401
 from app.models.financial_statement import (  # noqa: F401
     FinancialStatement,
     FinancialStatementOwner,

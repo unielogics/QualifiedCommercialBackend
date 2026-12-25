@@ -280,6 +280,9 @@ async def receive(payload: ReviewRequest, request: Request, db: Db, background_t
     audit(db, row, "received")
     alert_id = queue_receipt(db, row)
     try:
+        from app.services.pipeline_follow_up import enroll
+
+        await enroll(db, intake.id, intake.email)
         await db.commit()
     except IntegrityError:
         await db.rollback()

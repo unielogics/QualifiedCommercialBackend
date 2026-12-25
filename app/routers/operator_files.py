@@ -46,6 +46,7 @@ from app.models.loan import Loan
 from app.models.operator_file import BucketIntakeLink, BucketIntakeLinkFile
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
+from app.routers.pipeline_follow_up import staff as follow_up_routes
 from app.schemas.fee_economics import ClosingMilestone, ProjectedFeeEconomics
 from app.schemas.operator_file import (
     AttentionAction,
@@ -113,6 +114,8 @@ from app.services.pipeline_intake import PROGRAM, PROGRAM_NAME
 from app.services.user_access import is_audit_client
 
 router = APIRouter(prefix="/operator-files", tags=["operator-files"])
+# These fixed suffixes must precede the /{source_kind}/{source_id} detail route.
+router.include_router(follow_up_routes)
 
 INTERNAL_ROLES = {Role.SUPER_ADMIN, Role.LOAN_EXEC}
 OPERATOR_ROLES = {Role.SUPER_ADMIN, Role.LOAN_EXEC, Role.BROKER, Role.REGIONAL_MANAGER}

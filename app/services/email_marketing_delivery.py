@@ -106,6 +106,12 @@ async def dispatch_one(db, identifier: int, now: datetime):
     campaign = await db.get(MarketingCampaign, delivery.campaign_id) if delivery.campaign_id else None
     filters = email_marketing.AudienceFilters.model_validate(campaign.filters if campaign else {})
     await _lock_suppression_addresses(db, [subscriber.email])
+    if delivery.campaign_id is None:
+        from app.services.pipeline_follow_up import owns_welcome
+
+        if await owns_welcome(db, subscriber.email):
+            await finish(db, delivery, "blocked", now)
+            return
     eligible = await db.scalar(email_marketing.eligible_ids(filters).where(MarketingSubscriber.id == subscriber.id))
     if eligible is None:
         await finish(db, delivery, "blocked", now)
