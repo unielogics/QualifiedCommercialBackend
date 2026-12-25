@@ -5,19 +5,40 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
 from app.deps import CurrentUser
 from app.models.notification import Notification
+from app.schemas.lead_alerts import LeadAlertRead, LeadAlertUpdate
 from app.schemas.notification import NotificationListRead, NotificationRead
 from app.services.communication_events import publish_communication_event
 from app.services.notification_groups import NotificationGroup, group_expression, recipient_scope
 from app.services.notification_navigation import notification_read
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
+
+
+@router.get("/lead-preferences", response_model=LeadAlertRead)
+async def get_lead_preferences(
+    user: CurrentUser, response: Response, db: AsyncSession = Depends(get_db)
+) -> LeadAlertRead:
+    from app.services.lead_alerts import preferences
+
+    response.headers["Cache-Control"] = "private, no-store"
+    return await preferences(db, user)
+
+
+@router.put("/lead-preferences", response_model=LeadAlertRead)
+async def set_lead_preferences(
+    payload: LeadAlertUpdate, user: CurrentUser, response: Response, db: AsyncSession = Depends(get_db)
+) -> LeadAlertRead:
+    from app.services.lead_alerts import preferences
+
+    response.headers["Cache-Control"] = "private, no-store"
+    return await preferences(db, user, payload)
 
 
 @router.get("", response_model=NotificationListRead)

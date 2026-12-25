@@ -164,6 +164,15 @@ def start_scheduler() -> None:
 
     gmail_push_configured = bool(get_settings().gmail_pubsub_topic)
 
+    from app.services.lead_alerts import queue_lead_alerts
+    from app.services.lead_alert_mail import drain_lead_alert_mail
+
+    for job, callback in (("lead_activity", queue_lead_alerts), ("lead_activity_mail", drain_lead_alert_mail)):
+        scheduler.add_job(
+            _wrap(callback), "interval", seconds=60 if job == "lead_activity" else 15,
+            id=job, replace_existing=True, coalesce=True, max_instances=1,
+        )
+
     from app.services.quidity_submissions import drain_pending as drain_quidity_submissions
 
     scheduler.add_job(

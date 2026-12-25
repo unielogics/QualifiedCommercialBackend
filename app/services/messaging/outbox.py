@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 PERMISSION_REQUEST_CONTEXT = "marketing_permission"
 CONNECTION_ALERT_CONTEXT = "plaid_connection_alert"
 WORKING_CAPITAL_ALERT_CONTEXT = "working_capital_alert"
+LEAD_ALERT_CONTEXT = "lead_activity_alert"
 
 
 @dataclass
@@ -181,6 +182,9 @@ async def record(
         await db.flush()
         return row
     except Exception:  # noqa: BLE001
+        if context == LEAD_ALERT_CONTEXT:
+            log.warning("Lead activity email ledger unavailable")
+            return None
         log.exception(
             "message ledger write failed channel=%s status=%s context=%s — send outcome unaffected",
             channel, status, context,
@@ -472,7 +476,8 @@ async def mark_delivery(
 
     now = datetime.now(UTC)
     context = getattr(row, "context", "")
-    admin_alert = context in {CONNECTION_ALERT_CONTEXT, WORKING_CAPITAL_ALERT_CONTEXT}
+    lead_alert = context == LEAD_ALERT_CONTEXT
+    admin_alert = context in {CONNECTION_ALERT_CONTEXT, WORKING_CAPITAL_ALERT_CONTEXT, LEAD_ALERT_CONTEXT}
     if context == WORKING_CAPITAL_ALERT_CONTEXT and row.request_id and status != "opened":
         # A late delivery must never reopen a bounced or complained receipt.
         from app.models.working_capital_alert import WorkingCapitalAlert
@@ -502,7 +507,7 @@ async def mark_delivery(
         row.failed_at = now
         if detail:
             row.detail = status if admin_alert else detail[:500]
-        if context == CONNECTION_ALERT_CONTEXT and row.request_id:
+        if (lead_alert or context == CONNECTION_ALERT_CONTEXT) and row.request_id:
             # The worker binds the event UUID as its ledger request ID.
             # Keep emailed_at as the time SES accepted this now-failed send.
             from app.models.connection_event import ConnectionEvent
@@ -511,10 +516,14 @@ async def mark_delivery(
                 event_id = UUID(row.request_id)
             except ValueError:
                 event_id = None
-            receipt = await db.get(ConnectionEvent, event_id) if event_id else None
+            from app.models.lead_alerts import LeadAlertDelivery
+
+            model = LeadAlertDelivery if lead_alert else ConnectionEvent
+            receipt = await db.get(model, event_id) if event_id else None
             if receipt and receipt.email_state == "sent":
                 receipt.email_state = "failed"
-                receipt.email_error = status
+                if not lead_alert:
+                    receipt.email_error = status
         # Delivery feedback is a global safety signal, not merely a status
         # badge on one send. Future prospect drafts must be blocked.
         #

@@ -85,6 +85,7 @@ def send_email(
     source_name: str | None = None,
     reply_to: str | None = None,
     single_attempt: bool = False,
+    include_social_footer: bool = True,
 ) -> SesSendResult:
     """Send one email via SES. Never raises — returns SesSendResult so
     the caller (the re-engagement engine) can record the outcome and
@@ -103,7 +104,8 @@ def send_email(
     try:
         region = settings.ses_region or "us-east-1"
         client = _ses_client(region, single_attempt=True) if single_attempt else _ses_client(region)
-        body_text, body_html = with_social_footer(body_text, body_html)
+        if include_social_footer:
+            body_text, body_html = with_social_footer(body_text, body_html)
         body: dict = {"Text": {"Data": body_text, "Charset": "UTF-8"}}
         if body_html:
             body["Html"] = {"Data": body_html, "Charset": "UTF-8"}

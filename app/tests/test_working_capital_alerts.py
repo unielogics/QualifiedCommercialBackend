@@ -97,6 +97,33 @@ async def _one(identifier):
         return await db.get(Alert, identifier)
 
 
+async def test_personal_subscription_defers_to_pipeline_for_primary_only(desk, monkeypatch):
+    from app.models.lead_alerts import LeadAlertDelivery, LeadAlertPreference
+    from app.services import lead_alerts
+
+    monkeypatch.setattr(lead_alerts, "SessionLocal", worker.SessionLocal)
+    other = await desk.db.scalar(select(User).where(User.email == "other@example.test"))
+    for recipient in (desk.primary, other):
+        desk.db.add(LeadAlertPreference(
+            user_id=recipient.id, channel="both", new_leads=True, leads_since=START - timedelta(days=1),
+        ))
+    working = await _application(desk)
+    working.intake.created_at = START
+    playbook = await _playbook(desk)
+    await desk.db.commit()
+    for _ in range(2):
+        await lead_alerts.queue_lead_alerts(now=START + timedelta(minutes=2))
+    deliveries = await _rows(LeadAlertDelivery)
+    for intake_id in (working.intake.id, playbook.intake.id):
+        mine, = [d for d in deliveries if d.user_id == desk.primary.id and d.source_id == intake_id]
+        theirs, = [d for d in deliveries if d.user_id == other.id and d.source_id == intake_id]
+        assert mine.email_state == "off" and not mine.notification_id
+        assert theirs.email_state == "pending" and theirs.notification_id
+    await scheduler.job_working_capital_alerts()
+    assert desk.provider.send_email.call_count == 2
+    assert len([n for n in await _rows(Notification) if n.recipient_user_id == desk.primary.id]) == 2
+
+
 async def test_immediate_kick_races_scheduler_and_keeps_one_private_bell(desk):
     item = await _application(desk)
     await asyncio.gather(worker.deliver_receipt(item.alert_id), scheduler.job_working_capital_alerts())

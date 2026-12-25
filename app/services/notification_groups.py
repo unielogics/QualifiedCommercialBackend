@@ -13,6 +13,7 @@ from app.models.user import User
 NotificationGroup = Literal["sms", "email", "general"]
 CONNECTION_ALERT_TARGET = "plaid_connection"
 WORKING_CAPITAL_ALERT_TARGET = "working_capital_alert"
+LEAD_ALERT_TARGET = "lead_activity"
 
 
 def recipient_scope(user: User):
@@ -31,6 +32,7 @@ def recipient_scope(user: User):
         own
         & Notification.target_type.is_distinct_from(CONNECTION_ALERT_TARGET)
         & Notification.target_type.is_distinct_from(WORKING_CAPITAL_ALERT_TARGET)
+        & Notification.target_type.is_distinct_from(LEAD_ALERT_TARGET)
     )
 
 
