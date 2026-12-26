@@ -119,6 +119,33 @@ async def test_default_full_operator_response_still_validates_current_financials
 
 
 @pytest.mark.asyncio
+async def test_only_staff_get_the_guide_and_allowlisted_milestones(response_context):
+    db, intake, *_ = response_context
+    intake.latest_review = None
+    intake.intake_state.update(experience_mode="ultraflex_staged", ultraflex_guide_source="loan_basics")
+    intake.intake_state["ultraflex_draft_progress"]["saved_steps"] = ["contact", "unknown_field"]
+    saved = deepcopy(intake.intake_state)
+    staff = await core._response(db, intake, token=None, messages=[], include_management=True,
+        admin_thread=True, include_derived=False)
+    assert staff["intake"].intake_state["ultraflex_draft_progress"] == {
+        "stage": "started", "last_saved_at": "2026-12-12T17:02:00+00:00", "email_verified": False,
+        "guide_source": "loan_basics", "completed_steps": ["contact"], "completion_pct": 10,
+    }
+    public = await core._response(db, intake, token=None, messages=[], include_derived=False)
+    assert public["intake"].intake_state == {"deal_profile": intake.intake_state["deal_profile"]}
+    shared = core.without_staff_metadata(intake.intake_state)
+    assert "ultraflex_guide_source" not in shared
+    assert "saved_steps" not in shared["ultraflex_draft_progress"]
+    assert shared["ultraflex_draft_progress"]["stage"] == "started"
+    assert intake.intake_state == saved
+    intake.intake_state["ultraflex_application"]["submitted_at"] = "2026-12-12T17:35:00+00:00"
+    legacy = await core._response(db, intake, token=None, messages=[], include_management=True,
+        admin_thread=True, include_derived=False)
+    progress = legacy["intake"].intake_state["ultraflex_draft_progress"]
+    assert progress["stage"] == "submitted" and progress["completion_pct"] == 100
+
+
+@pytest.mark.asyncio
 async def test_public_room_cannot_switch_to_operator_shell_or_receive_profile_id(response_context):
     db, intake, profile, _, readiness, cockpit, fingerprint = response_context
     intake.latest_review = None

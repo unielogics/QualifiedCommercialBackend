@@ -23,9 +23,10 @@ from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
-from app.schemas.ultraflex_draft import SaveDraft, StartDraft
+from app.schemas.ultraflex_draft import DraftLoan, SaveDraft, StartDraft
 from app.services import application_profiles, business_profile, ultraflex_business_source
 from app.services import ultraflex_verification as verification
+from app.services.ultraflex_progress import GUIDE_KEY, PROGRESS_KEY, saved_steps
 from app.services.ultraflex_tax_id import read_tax_id
 
 PREFIX = "/public/small-business-loans/draft"
@@ -34,7 +35,6 @@ SESSION_TTL = timedelta(hours=12)
 INITIAL_TTL = timedelta(hours=1)
 DRAFT_TTL = timedelta(days=14)
 CASE_STATE_KEY = "ultraflex_application"
-PROGRESS_KEY = "ultraflex_draft_progress"
 UNNAMED_APPLICANT = "UltraFlex applicant"
 
 
@@ -268,6 +268,7 @@ async def sync_progress(db, draft, *, intake=None):
         stage = "started"
     intake.intake_state = {**stored, PROGRESS_KEY: {
         "stage": stage, "last_saved_at": now.isoformat(), "abandonment_after": draft.expires_at.isoformat(),
+        "saved_steps": saved_steps(draft, stored),
         "applicant_role": state["applicant_role"],
         "email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at),
         "pin_configured": state["pin_configured"],
@@ -314,6 +315,7 @@ async def start(db, request, response, payload: StartDraft):
     draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
                           full_name=payload.contact.full_name, locale=payload.locale,
                           applicant_role=payload.applicant_role,
+                          loan=DraftLoan(amount_requested=payload.amount_requested).model_dump(mode="json", exclude_none=True),
                           verification={
                               **({"flow": payload.verification_flow} if payload.verification_flow else {}),
                               **({"application_flow": payload.application_flow} if payload.application_flow else {}),
@@ -322,7 +324,7 @@ async def start(db, request, response, payload: StartDraft):
     _rotate_session(draft, response, protected=False)
     db.add(draft)
     await db.flush()
-    await _provision_case(db, draft, campaign_attribution=payload.campaign_attribution, source_path=payload.source_path)
+    await _provision_case(db, draft, payload)
     return draft
 
 
@@ -452,8 +454,12 @@ async def save(db, draft, payload: SaveDraft):
     if payload.contact is not None or applicant:
         await _sync_contact_projection(db, draft, intake)
     if payload.loan is not None:
-        draft.loan = payload.loan.model_dump(mode="json", exclude_none=True)
-        intake.requested_loan_amount = payload.loan.amount_requested
+        # A later revenue or purpose edit must not erase the amount saved at start.
+        # Explicit null still clears a field.
+        loan = {**(draft.loan or {}), **payload.loan.model_dump(mode="json", exclude_unset=True)}
+        draft.loan = {key: value for key, value in loan.items() if value is not None}
+        if "amount_requested" in payload.loan.model_fields_set:
+            intake.requested_loan_amount = payload.loan.amount_requested
     if payload.owners is not None:
         require_banking_access(draft)
         require_applicant_confirmation(draft)
@@ -463,8 +469,12 @@ async def save(db, draft, payload: SaveDraft):
     return draft
 
 
-async def _provision_case(db, draft, *, campaign_attribution=None, source_path=None):
+async def _provision_case(db, draft, payload: StartDraft):
     from app.services.application_pages import form_attribution
+    source_path = payload.source_path
+    campaign_attribution = payload.campaign_attribution
+    # Freeze the initial guide separately from both the form path and approved campaigns.
+    guide = payload.guide_source if not campaign_attribution else None
     name = draft.full_name or UNNAMED_APPLICANT
     business = draft.business.get("legal_name") or "UltraFlex application"
     client = Client(name=name, email=draft.email, phone=draft.phone, referral_source="small_business_loans")
@@ -477,10 +487,11 @@ async def _provision_case(db, draft, *, campaign_attribution=None, source_path=N
         token_hash=secrets.token_hex(32), variant="main_street_v1", status="collecting", outcome_status="screening",
         source_kind="public_form", source_detail="UltraFlex staged application", referral_source="small_business_loans",
         full_name=name, email=draft.email, phone=draft.phone, business_name=business, preferred_language=draft.locale,
-        loan_purpose=ULTRAFLEX_PROGRAM_NAME,
+        loan_purpose=ULTRAFLEX_PROGRAM_NAME, requested_loan_amount=payload.amount_requested,
         intake_state={"experience_mode": "ultraflex_staged", "source": "small_business_loans",
                       "funding_intent": "working_capital", "requested_program_key": ULTRAFLEX_PROGRAM_KEY,
                       "messages": [],
+                      **({GUIDE_KEY: guide} if guide else {}),
                       **({"signup_attribution": {
                           "page": ("/es" if draft.locale == "es" else "") + "/ultraflex",
                           **form_attribution("ultraflex", source_path),

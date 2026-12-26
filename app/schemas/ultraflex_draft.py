@@ -2,7 +2,7 @@
 
 from datetime import date
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 from uuid import UUID
 
 from pydantic import (
@@ -27,10 +27,16 @@ from app.services.ultraflex_offer_labels import initial_campaign
 
 Channel = Literal["email", "sms"]
 ApplicantRole = Literal["owner", "representative"]
+GuideSource = Literal["loan_basics", "application_checklist", "approval_readiness"]
 APPLICANT_NAME_PATTERN = r"^\p{L}[\p{L}\p{M} '’\-]*$"
 Challenge = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{32}$")]
 SixDigits = Annotated[str, StringConstraints(pattern=r"^[0-9]{6}$")]
 ContactCode = Annotated[str, StringConstraints(pattern=r"^(?:[0-9]{4}|[0-9]{6})$")]
+
+
+def known_guide(value: object) -> GuideSource | None:
+    # Optional attribution must never block an applicant or persist free text.
+    return value if isinstance(value, str) and value in get_args(GuideSource) else None
 
 
 class DraftAddress(StrictModel):
@@ -114,6 +120,8 @@ class DraftOwner(StrictModel):
 
 class StartDraft(StrictModel):
     source_path: str | None = Field(default=None, max_length=256)
+    guide_source: GuideSource | None = None
+    amount_requested: int | None = Field(default=None, strict=True, ge=50000, le=250000, multiple_of=1000)
     contact: DraftContact
     locale: Literal["en", "es"] = "en"
     applicant_role: ApplicantRole | None = None
@@ -121,6 +129,11 @@ class StartDraft(StrictModel):
     verification_flow: Literal["sms_first"] | None = None
     application_flow: Literal["banking_first"] | None = None
     campaign_attribution: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("guide_source", mode="before")
+    @classmethod
+    def guide_label(cls, value):
+        return known_guide(value)
 
     @field_validator("campaign_attribution", mode="before")
     @classmethod
