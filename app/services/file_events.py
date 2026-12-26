@@ -431,6 +431,8 @@ def render_digest(
 
     Times are the reader's, in the firm's zone; nobody reads a digest in UTC.
     """
+    from app.services.email import design
+
     count = len(events)
     subject = f"{count} update{'s' if count != 1 else ''} on {business}"
     ordered = sorted(events, key=lambda e: e.created_at)
@@ -447,9 +449,12 @@ def render_digest(
         )
     footer = f"Open the file: {link}" if link else "Reach your Qualified Commercial contact for anything that needs a reply."
     text = f"Updates on {business}:\n\n" + "\n".join(lines) + f"\n\n{footer}\n"
-    html_body = (
-        f"<p>Updates on <strong>{html.escape(business)}</strong>:</p><ul>{''.join(items)}</ul>"
-        + (f'<p><a href="{html.escape(link)}">Open the file</a></p>' if link else f"<p style=\"color:#64748b\">{html.escape(footer)}</p>")
+    html_body = design.render(
+        subject,
+        f'<ul style="padding:0 0 0 18px;line-height:25px">{"".join(items)}</ul>'
+        + (design.button("Open the file", link) if link else design.note(footer)),
+        eyebrow="File activity",
+        social=bool(link),
     )
     return subject, text, html_body
 

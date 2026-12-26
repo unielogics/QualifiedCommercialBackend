@@ -25,7 +25,7 @@ from email.utils import formataddr
 
 from app.config import get_settings
 from app.services import booking_metrics
-from app.services.email.social_footer import with_social_footer
+from app.services.email.social_footer import prepare
 
 log = logging.getLogger(__name__)
 
@@ -105,8 +105,7 @@ def send_email(
     try:
         region = settings.ses_region or "us-east-1"
         client = _ses_client(region, single_attempt=True) if single_attempt else _ses_client(region)
-        if include_social_footer:
-            body_text, body_html = with_social_footer(body_text, body_html)
+        body_text, body_html = prepare(body_text, body_html, subject=subject, social=include_social_footer)
         body: dict = {"Text": {"Data": body_text, "Charset": "UTF-8"}}
         if body_html:
             body["Html"] = {"Data": body_html, "Charset": "UTF-8"}
@@ -187,8 +186,7 @@ def send_raw_email(
         return SesSendResult(False, None, "bad recipients")
 
     try:
-        if include_social_footer:
-            body_text, body_html = with_social_footer(body_text, body_html)
+        body_text, body_html = prepare(body_text, body_html, subject=subject, social=include_social_footer)
         msg = EmailMessage()
         msg["From"] = formataddr(((source_name or "Qualified Commercial").strip(), from_addr))
         msg["To"] = ", ".join(recipients)

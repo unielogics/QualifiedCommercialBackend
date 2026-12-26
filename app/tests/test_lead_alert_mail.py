@@ -174,13 +174,19 @@ async def test_concurrent_claim_commits_encrypted_ledger_before_one_handoff(desk
     assert request["ConfigurationSetName"] == "synthetic"
     assert request["Message"]["Subject"]["Data"] == "[Qualified Commercial] New QC file"
     body = request["Message"]["Body"]
-    assert set(body) == {"Text"}
+    assert set(body) == {"Text", "Html"}
+    html = body["Html"]["Data"]
+    assert desk.item.body in html and "Review file" in html
+    assert f'href="https://desk.example.test{desk.item.deep_link}"' in html
+    assert "wa.me" not in html and "instagram.com" not in html
     assert body["Text"]["Data"] == (
         f"{desk.item.body}\n\nRecorded 2026-12-25 13:20 UTC\n\n"
         f"Open in Qualified Commercial\nhttps://desk.example.test{desk.item.deep_link}"
     )
     (ledger,) = await _rows()
     assert ledger.status == "sent" and ledger.provider_message_id == "synthetic-accepted"
+    assert ledger.body_html_enc and ledger.body_html_enc != html
+    assert user_inbox_sync.decrypt_body(ledger.body_html_enc, ledger.encryption_provider) == html
 
 
 async def test_email_only_daily_and_contact_go_to_current_account(desk):
@@ -196,9 +202,19 @@ async def test_email_only_daily_and_contact_go_to_current_account(desk):
     assert len(messages) == 2
     assert all(m["Destination"] == {"ToAddresses": [desk.owner.email]} for m in messages)
     texts = [m["Message"]["Body"]["Text"]["Data"] for m in messages]
+    designs = [m["Message"]["Body"]["Html"]["Data"] for m in messages]
     for item in (daily, contact):
         assert any(text.startswith(item.body) and text.endswith(item.deep_link) for text in texts)
+        assert any(item.body in html and item.deep_link in html for html in designs)
     assert not desk.bell.emailed_at and len(await _rows(Notification)) == 1
+
+
+def test_historical_summary_is_shown_as_escaped_text_without_inventing_counts():
+    html = worker._daily_summary(
+        "Earlier snapshot <em>follow-up</em>\n7 inquiries & 2 bookings", "https://desk.example.test"
+    )
+    assert "&lt;em&gt;" in html and "7 inquiries &amp; 2 bookings" in html
+    assert "<em>" not in html and "Confirmed funding" not in html
 
 
 @pytest.mark.parametrize(

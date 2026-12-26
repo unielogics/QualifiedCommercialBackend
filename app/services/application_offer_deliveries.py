@@ -706,7 +706,9 @@ def compose_body_html(
 ) -> str:
     """Deterministic HTML alternative; every numeric term comes from the server."""
 
-    intro = "<br>".join(escape(line) for line in personal_message.strip().splitlines())
+    from app.services.email import design
+
+    intro = design.paragraph(personal_message.strip())
     sections: list[str] = []
     for item in resolved:
         lines = "".join(f"<li>{escape(line)}</li>" for line in item.lines)
@@ -714,30 +716,21 @@ def compose_body_html(
         item_deadline = (item_expiries or {}).get(item.key, expires_at)
         formatted_deadline = local_stamp(item_deadline, fmt="%B %-d, %Y at %-I:%M %p")
         sections.append(
-            '<section style="border:1px solid #dbe3ec;border-radius:10px;padding:18px;margin:18px 0">'
-            f'<h2 style="font-size:18px;color:#13233d;margin:0 0 10px">{escape(item.title)}</h2>'
-            f'<ul style="padding-left:20px;line-height:1.55">{lines}</ul>'
-            f'<p><a style="color:#0f7a73;font-weight:700" href="{escape(url, quote=True)}">Review and respond securely</a></p>'
-            f'<p style="font-size:13px;color:#68778b"><strong>Response deadline:</strong> {escape(formatted_deadline)}</p>'
-            "</section>"
+            design.section(item.title)
+            + f'<ul style="padding-left:20px;margin:10px 0 16px;line-height:1.55">{lines}</ul>'
+            + design.facts([("Response deadline", formatted_deadline)])
+            + design.button("Review and respond securely", url)
         )
     nearest_deadline = local_stamp(expires_at, fmt="%B %-d, %Y at %-I:%M %p")
-    return (
-        '<!doctype html><html><body style="margin:0;background:#f5f7fa;font-family:Arial,sans-serif;color:#25364d">'
-        '<div style="max-width:720px;margin:0 auto;background:white">'
-        '<header style="background:#0b1d3a;color:white;padding:24px 30px">'
-        '<strong style="font-size:20px">Qualified Commercial</strong><br>'
-        '<span style="color:#9fded8;font-size:12px">Secure offer package</span></header>'
-        f'<main style="padding:28px 30px"><p style="line-height:1.6">{intro}</p>'
-        '<h1 style="font-size:21px;color:#13233d;margin-top:28px">Offer details</h1>'
-        + "".join(sections)
+    content = (
+        intro + "".join(sections)
         + '<div style="background:#fff4df;border:1px solid #e8b34f;border-radius:10px;padding:16px;margin:22px 0">'
         f"<strong>Nearest response deadline: {escape(nearest_deadline)}</strong><br>"
         "Each offer must be accepted or declined within 48 hours of delivery, or by its earlier "
         "source expiration shown above. Expired terms require reconfirmation before you can proceed.</div>"
         f'<p style="font-size:12px;line-height:1.5;color:#68778b">{escape(package_disclaimer(resolved)).replace(chr(10), "<br>")}</p>'
-        "</main></div></body></html>"
     )
+    return design.render("Offer details", content, eyebrow="Secure offer package")
 
 
 async def render_base_pdf(

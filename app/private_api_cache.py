@@ -27,6 +27,13 @@ class PrivateApiCacheMiddleware:
             return
 
         async def send_no_store(message):
+            if (message.get("type") == "http.response.start"
+                    and scope["path"].startswith("/api/v1/public/mail-assets/v1/")
+                    and message.get("status") == 200
+                    and (b"content-type", b"image/png") in message.get("headers", [])):
+                # Immutable shared artwork carries no client data.
+                await send(message)
+                return
             if message.get("type") == "http.response.start":
                 headers = [
                     (key, value)

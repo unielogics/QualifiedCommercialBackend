@@ -25,7 +25,8 @@ from app.models.connection_event import ConnectionEvent
 from app.models.message_send import MessageSend
 from app.models.notification import Notification
 from app.services import connection_activity, notifications
-from app.services.email import ses_client
+from app.services.email import design, ses_client
+from app.services.local_time import local_stamp
 from app.services.messaging import outbox
 from app.services.notification_groups import CONNECTION_ALERT_TARGET
 from app.services.prospect_outreach import _lock_suppression_addresses, is_suppressed, valid_email
@@ -55,15 +56,31 @@ def render_connection_email(
     when = created_at if created_at.tzinfo else created_at.replace(tzinfo=UTC)
     lines = [content.body, f"Recorded {when.astimezone(UTC):%Y-%m-%d %H:%M UTC}"]
     base = get_settings().frontend_app_url.rstrip("/")
+    subject = f"[Qualified Commercial] {content.title}"[:200]
+    banking = content.banking_url if content.banking_url and content.banking_url.startswith("https://") else None
+    actions = []
     if base.startswith("https://"):
         # A fresh sign-in cannot send a URL fragment to the server. Preserve
         # the allowlisted workspace as well as the in-page anchor.
-        lines.append(f"Open connection activity: {base}/?workspace=connection-activity#connection-activity")
-    if content.banking_url and content.banking_url.startswith("https://"):
-        lines.append(f"Review banking: {content.banking_url}")
+        activity = f"{base}/?workspace=connection-activity#connection-activity"
+        lines.append(f"Open connection activity: {activity}")
+        actions.append(design.button("Open connection activity", activity, secondary=bool(banking)))
+    if banking:
+        lines.append(f"Review banking: {banking}")
+        # Use the direct file link first. Both destinations come from desk configuration.
+        actions.insert(0, design.button("Review banking", banking))
+    summary = content.explanation if content.details else content.body
+    details = [*content.details, ("Recorded", local_stamp(when, fmt="%b %-d, %Y at %-I:%M %p"))]
     return outbox.Draft(
-        to=recipient, subject=f"[Qualified Commercial] {content.title}"[:200],
+        to=recipient, subject=subject,
         body_text="\n\n".join(lines),
+        body_html=design.render(
+            subject,
+            (design.paragraph(summary) if summary else "") + design.facts(details) + "".join(actions),
+            eyebrow="Bank connections",
+            title=content.event_title or content.title,
+            preheader=content.body,
+        ),
     ).with_social_footer()
 
 
@@ -186,6 +203,7 @@ async def _send(draft: outbox.Draft) -> ses_client.SesSendResult:
             to_email=draft.to,
             subject=draft.subject,
             body_text=draft.body_text,
+            body_html=draft.body_html,
             single_attempt=True,
         )
     except Exception:

@@ -84,7 +84,7 @@ def test_exported_responsive_newsletter_preserves_its_own_layout():
     markup = result.body_html
     assert '<head>' in markup and '.qc-mail-template .hero' in markup
     assert '@media only screen and (max-width: 600px)' in markup and 'width:100% !important' in markup
-    assert 'mso-' not in markup and 'data-export' not in markup and 'max-width:640px' not in markup
+    assert 'mso-table-lspace' not in markup and 'data-export' not in markup and 'max-width:640px' not in markup
     assert 'class="container"' in markup and 'class="hero"' in markup and 'width="760"' in markup
     assert 'padding:24px' in markup and 'https://example.test/logo.png' in markup
     assert "QC logo" in result.body_text and 'Explore programs (https://example.test/programs)' in result.body_text

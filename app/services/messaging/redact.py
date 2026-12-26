@@ -38,9 +38,10 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str], object], ...] = (
     # ?token=… / &t=… / ?code=… on any link we send.
     (
         "link_param",
-        re.compile(r"([?&](?:" + "|".join(_SECRET_PARAMS) + r")=)[^\s&#\"'<>]{4,}", re.I),
+        re.compile(r"((?:\?|&(?:amp;)?)(?:" + "|".join(_SECRET_PARAMS) + r")=)[^\s&#\"'<>]{4,}", re.I),
         r"\1" + MARKER,
     ),
+    ("formatted_code", re.compile(r'(data-qc-otp="1">)\d{4,8}(?=</strong>)'), r"\1" + MARKER),
     # A bare code quoted next to the word for it: "your PIN is 104293".
     (
         "spelled_code",

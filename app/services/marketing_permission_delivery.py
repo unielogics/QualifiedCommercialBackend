@@ -1,7 +1,6 @@
 """Deliver one neutral permission invitation. Marketing enrollment happens only on confirmation."""
 from __future__ import annotations
 
-import html
 import logging
 import re
 from datetime import UTC, datetime, timedelta
@@ -14,6 +13,7 @@ from app.db import SessionLocal
 from app.models.email_marketing import MarketingPermissionRequest
 from app.models.message_send import MessageSend
 from app.services import email_marketing, email_marketing_directory, marketing_permission_requests
+from app.services.email import design
 from app.services.email_marketing_delivery import delivery_readiness
 from app.services.messaging import outbox
 
@@ -52,9 +52,13 @@ def compose(row) -> outbox.Draft:
     if not address or not link.startswith("https://"):
         raise ValueError("A physical mailing address and HTTPS permission link are required.")
     text = f"{question}\n\n{action}: {link}\n\n{explanation}\n\nQualified Commercial · {address}\n{decline}: {stop}"
-    markup = (f'<div lang="{locale}"><p>{question}</p><p><a href="{html.escape(link, quote=True)}">{action}</a></p>'
-              f'<p>{explanation}</p><hr><p>Qualified Commercial · {html.escape(address)}<br>'
-              f'<a href="{html.escape(stop, quote=True)}">{decline}</a></p></div>')
+    markup = design.render(
+        subject,
+        design.paragraph(question) + design.button(action, link)
+        + design.note(explanation) + design.legal(address, stop, decline),
+        locale=locale, eyebrow="Preferencias de correo" if locale=="es" else "Email preferences",
+        social=False,
+    )
     return outbox.Draft(to=row.email, subject=subject, body_text=text, body_html=markup, artifact_locale=locale,
                         headers={"List-Unsubscribe": f"<{stop}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"},
                         from_name="Qualified Commercial", secrets=(token,))

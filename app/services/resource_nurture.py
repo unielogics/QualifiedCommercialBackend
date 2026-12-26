@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 from uuid import UUID, uuid5
@@ -16,6 +15,7 @@ from app.models.activity import Activity
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.resource_assessment import ResourceAssessment
 from app.services import resource_assessments
+from app.services.email import design
 from app.services.email.ses_client import ses_configured
 from app.services.messaging import outbox
 from app.services.prospect_outreach import is_suppressed, set_suppression
@@ -131,10 +131,12 @@ def compose_email(row: ResourceAssessment, step: int) -> outbox.Draft:
     unsubscribe = "Cancelar suscripción" if row.locale == "es" else "Unsubscribe"
     footer = f"Qualified Commercial · {address}\n{unsubscribe}: {unsubscribe_url}"
     text = f"{message}\n\n{action}: {result_url}\n\n{footer}"
-    body = "<div style='font-family:Arial,sans-serif;max-width:620px;margin:auto;color:#16283c'><h2>Qualified Commercial</h2>"
-    body += "".join(f"<p>{html.escape(paragraph)}</p>" for paragraph in message.split("\n\n"))
-    body += f"<p><a href='{html.escape(result_url, quote=True)}'>{html.escape(action)}</a></p><hr><p>{html.escape(address)}<br>"
-    body += f"<a href='{html.escape(unsubscribe_url, quote=True)}'>{html.escape(unsubscribe)}</a></p></div>"
+    body = design.render(
+        subject,
+        "".join(design.paragraph(p) for p in message.split("\n\n"))
+        + design.button(action, result_url) + design.legal(address, unsubscribe_url, unsubscribe),
+        eyebrow="Guía de financiamiento" if row.locale=="es" else "Funding guide", locale=row.locale,
+    )
     return outbox.Draft(to=row.contact["email"], subject=subject, body_text=text, body_html=body,
                         from_name="Qualified Commercial", artifact_locale=row.locale,
                         headers={"List-Unsubscribe": f"<{unsubscribe_url}>", "List-Unsubscribe-Post": "List-Unsubscribe=One-Click"},

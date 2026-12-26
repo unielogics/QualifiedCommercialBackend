@@ -34,7 +34,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.working_capital_alert import WorkingCapitalAlert as Alert
 from app.models.working_capital_review import WorkingCapitalReview as Review
 from app.services import connection_activity, notifications
-from app.services.email import ses_client
+from app.services.email import design, ses_client
 from app.services.messaging import outbox
 from app.services.notification_groups import WORKING_CAPITAL_ALERT_TARGET
 from app.services.prospect_outreach import _lock_suppression_addresses, is_suppressed, valid_email
@@ -53,6 +53,11 @@ class _Notice:
     title: str
     body: str
     link: str
+    heading: str
+    details: tuple[tuple[str, str], ...]
+    instruction: str
+    action: str
+    numeric: bool = False
 
 
 @dataclass(frozen=True)
@@ -178,15 +183,26 @@ async def _digest(db: AsyncSession, alert: Alert, now: datetime) -> _Notice | No
     playbooks = await db.scalar(select(func.count(func.distinct(leads.c.id))))
     if not reviews and not playbooks:
         return None
+    return _reminder_notice(reviews or 0, playbooks or 0)
+
+
+def _reminder_notice(reviews: int, playbooks: int) -> _Notice:
     items = []
     if reviews:
         items.append(f"{reviews} working capital " + ("application" if reviews == 1 else "applications"))
     if playbooks:
         items.append(f"{playbooks} Funding Playbook " + ("lead" if playbooks == 1 else "leads"))
+    total = reviews + playbooks
+    instruction = "Save a working capital review or acknowledge a Playbook lead to stop reminders for that file."
     return _Notice(
         "Pipeline follow-up · " + " and ".join(items),
-        "Open the pending files in your pipeline. Save a working capital review or acknowledge a Playbook lead to stop reminders for that file.",
+        f"Open the pending files in your pipeline. {instruction}",
         "/pipeline?attention=pending",
+        heading=f"{total} " + ("file needs your review" if total == 1 else "files need your review"),
+        details=(("Working capital applications", str(reviews)), ("Funding Playbook leads", str(playbooks))),
+        instruction=instruction,
+        action="Review pending files",
+        numeric=True,
     )
 
 
@@ -203,33 +219,67 @@ async def _notice(db: AsyncSession, alert: Alert, now: datetime) -> _Notice | No
     row = (await db.execute(query)).one_or_none()
     if row is None:
         return None
-    received = row.created_at
+    return _lead_notice(alert.kind, row.id, row.business, row.created_at, now)
+
+
+def _lead_notice(event: str, identifier: UUID, business: str | None, received: datetime, now: datetime) -> _Notice:
     if received.tzinfo is None:
         received = received.replace(tzinfo=UTC)
     received = received.astimezone(_EASTERN)
     # Public text must never supply an email header or clickable link.
-    name = " ".join((row.business or "").split())
+    name = " ".join((business or "").split())
     if not re.fullmatch(r"[\w &,’'.()-]{1,120}", name) or re.search(r"\.\w{2,}|\d{7}", name):
         name = ""
-    label = name or f"File {row.id.hex[:8]}"
+    label = name or f"File {identifier.hex[:8]}"
     kind = "Outstanding" if now - received >= timedelta(hours=1) else "New"
-    if alert.intake_id:
+    reference = identifier.hex[:8].upper()
+    stamp = f"{received:%b %d, %Y at %I:%M %p %Z}"
+    details = (("Business", name),) if name else ()
+    details += (("Reference", reference),)
+    if event in {"playbook_completed", "playbook_signup"}:
         title = (
-            "Funding Playbook completed" if alert.kind == "playbook_completed"
+            "Funding Playbook completed" if event == "playbook_completed"
             else f"{kind} Funding Playbook signup"
         )
+        instruction = "Open the lead in your pipeline and acknowledge it after follow-up."
         return _Notice(
-            f"{title} · {row.id.hex[:8].upper()}",
-            f"{label} · Signed up {received:%b %d, %Y at %I:%M %p %Z}. "
-            "Open the lead in your pipeline and acknowledge it after follow-up.",
-            f"/pipeline?playbook={row.id}",
+            f"{title} · {reference}",
+            f"{label} · Signed up {stamp}. {instruction}",
+            f"/pipeline?playbook={identifier}",
+            heading=title,
+            details=(*details, ("Signed up", stamp)),
+            instruction=instruction,
+            action="Review Playbook lead",
         )
+    title = f"{kind} working capital application"
+    instruction = "Open the application in the pipeline and record your review."
     return _Notice(
-        f"{kind} working capital application · {row.id.hex[:8].upper()}",
-        f"{label} · Received {received:%b %d, %Y at %I:%M %p %Z} through the Quidity Direct form on Qualified Commercial. "
-        "Open the application in the pipeline and record your review.",
-        f"/pipeline?review={row.id}",
+        f"{title} · {reference}",
+        f"{label} · Received {stamp} through the Quidity Direct form on Qualified Commercial. {instruction}",
+        f"/pipeline?review={identifier}",
+        heading=title,
+        details=(*details, ("Received", stamp), ("Source", "Quidity Direct form on Qualified Commercial")),
+        instruction=instruction,
+        action="Review application",
     )
+
+
+def _draft(address: str, base: str, content: _Notice) -> outbox.Draft:
+    subject = f"[Qualified Commercial] {content.title}"
+    destination = base + content.link
+    return outbox.Draft(
+        to=address, subject=subject,
+        body_text=f"{content.body}\n\nOpen the pipeline\n{destination}",
+        body_html=design.render(
+            subject,
+            design.facts(list(content.details), numeric=content.numeric)
+            + design.paragraph(content.instruction)
+            + design.button(content.action, destination),
+            eyebrow="Loan pipeline",
+            title=content.heading,
+            preheader=content.body,
+        ),
+    ).with_social_footer()
 
 
 def _due(now: datetime):
@@ -292,10 +342,7 @@ async def _claim(db: AsyncSession, identifier: UUID, now: datetime) -> _Attempt 
     if not origin or origin.scheme != "https" or not origin.hostname or origin.username is not None or origin.path or origin.query or origin.fragment:
         _retry(row, now, "dashboard_unavailable")
         return None
-    draft = outbox.Draft(
-        to=address, subject=f"[Qualified Commercial] {content.title}",
-        body_text=f"{content.body}\n\nOpen the pipeline\n{base}{content.link}",
-    ).with_social_footer()
+    draft = _draft(address, base, content)
     # Do not attach this private admin email to an applicant's message history.
     ledger = await outbox.record(
         db, channel="email", status="sending", context=outbox.WORKING_CAPITAL_ALERT_CONTEXT,
@@ -351,7 +398,7 @@ async def deliver_receipt(identifier: UUID) -> None:
                 result = await asyncio.to_thread(
                     ses_client.send_email,
                     to_email=attempt.draft.to, subject=attempt.draft.subject,
-                    body_text=attempt.draft.body_text, single_attempt=True,
+                    body_text=attempt.draft.body_text, body_html=attempt.draft.body_html, single_attempt=True,
                 )
             except Exception:
                 result = ses_client.SesSendResult(False, None, "delivery_unconfirmed")

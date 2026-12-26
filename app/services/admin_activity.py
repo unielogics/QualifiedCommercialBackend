@@ -21,7 +21,7 @@ Configured via AppSettings.data["admin_notifications"]
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from html import escape
 from typing import Any
 from uuid import UUID
@@ -192,6 +192,8 @@ def _digest_settings(raw: Any) -> dict[str, Any]:
 
 def _format_digest(items: list[dict[str, Any]], *, public_url: str, tz: ZoneInfo | None = None) -> tuple[str, str, str]:
     """(subject, body_text, body_html) — one section per lead, newest lead first."""
+    from app.services.email import design
+
     by_lead: dict[str, list[dict[str, Any]]] = {}
     order: list[str] = []
     for item in items:
@@ -238,19 +240,17 @@ def _format_digest(items: list[dict[str, Any]], *, public_url: str, tz: ZoneInfo
             f'<div style="border:1px solid #e2e8f0;border-radius:10px;padding:14px 16px;margin-bottom:12px;">'
             f'<div style="font-weight:700;color:#0f172a;margin-bottom:6px;">{escape(lead_name)}'
             f'<span style="color:#64748b;font-weight:400;"> — {len(events)} update{"s" if len(events) != 1 else ""}</span></div>'
-            f'<table style="border-collapse:collapse;font-size:13px;color:#0f172a;">{"".join(rows_html)}</table>'
+            f'<table role="presentation" style="border-collapse:collapse;font-size:14px;line-height:21px;color:#102b43;">{"".join(rows_html)}</table>'
             f'<div style="margin-top:8px;"><a href="{escape(link)}" style="color:#0F766E;font-weight:700;">Open this lead →</a></div>'
             f"</div>"
         )
 
     body_text = "\n".join(text_lines)
-    body_html = (
-        '<div style="font-family:Helvetica,Arial,sans-serif;max-width:640px;">'
-        '<div style="color:#0F766E;font-weight:800;letter-spacing:.14em;font-size:11px;">QUALIFIED COMMERCIAL</div>'
-        '<h2 style="margin:4px 0 14px;color:#0f172a;">Client & broker activity</h2>'
-        + "".join(html_sections)
-        + '<p style="color:#94a3b8;font-size:11px;">You receive this because admin activity notifications are enabled. '
-        "Configure in Lending AI settings.</p></div>"
+    summary = subject.removeprefix("QC activity: ")
+    body_html = design.render(
+        subject, design.paragraph(summary) + "".join(html_sections)
+        + design.note("You receive this because admin activity notifications are enabled. Configure in Lending AI settings."),
+        title="Client & broker activity", eyebrow="Operator console", preheader=summary,
     )
     return subject, body_text, body_html
 
@@ -273,7 +273,7 @@ async def run_admin_activity_digest() -> None:
             db.add(state)
             await db.flush()
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         lookback_floor = now - timedelta(hours=int(config.get("max_lookback_hours") or 24))
         since = max(state.last_event_at, lookback_floor) if state.last_event_at else lookback_floor
 

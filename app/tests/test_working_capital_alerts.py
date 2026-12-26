@@ -137,11 +137,14 @@ async def test_immediate_kick_races_scheduler_and_keeps_one_private_bell(desk):
     assert notice.deep_link == f"/pipeline?review={item.review.id}"
     body = call["Message"]["Body"]["Text"]["Data"]
     assert "Sample Supply" in body and "https://desk.example.test" + notice.deep_link in body
+    html = call["Message"]["Body"]["Html"]["Data"]
+    assert "Sample Supply" in html and "Review application" in html
+    assert f'href="https://desk.example.test{notice.deep_link}"' in html and "wa.me" not in html
     assert notice.recipient_user_id == desk.primary.id and notice.emailed_at and not notice.pushed_at
-    assert all(word not in body + notice.body for word in ("private@", "Sensitive", "5551234567", "329134"))
+    assert all(word not in body + html + notice.body for word in ("private@", "Sensitive", "5551234567", "329134"))
     (record,) = await _rows(MessageSend)
     assert record.status == "sent" and record.context == "working_capital_alert"
-    assert record.body_text_enc == "ciphertext" and record.request_id == item.alert_id.hex
+    assert record.body_text_enc == record.body_html_enc == "ciphertext" and record.request_id == item.alert_id.hex
     assert not any([record.actor_user_id, record.owner_user_id, record.profile_id, record.intake_id])
     alert = await _one(item.alert_id)
     assert alert.email_state == "sent" and alert.email_attempts == 1 and alert.notified_at
@@ -315,6 +318,9 @@ async def test_playbook_signup_and_first_completion_each_deliver_once_with_mixed
     message = desk.provider.send_email.call_args.kwargs["Message"]
     assert "Funding Playbook completed" in message["Subject"]["Data"]
     assert f"https://desk.example.test/pipeline?playbook={lead.intake.id}" in message["Body"]["Text"]["Data"]
+    html = message["Body"]["Html"]["Data"]
+    assert f'href="https://desk.example.test/pipeline?playbook={lead.intake.id}"' in html
+    assert "Review Playbook lead" in html and "Funding Playbook completed" in html
     assert "private-key" not in str(message)
     assert desk.provider.send_email.call_count == 2
     assert {r.deep_link for r in await _rows(Notification)} == {f"/pipeline?playbook={lead.intake.id}"}
@@ -326,6 +332,9 @@ async def test_playbook_signup_and_first_completion_each_deliver_once_with_mixed
     digest = desk.provider.send_email.call_args.kwargs["Message"]
     assert "1 working capital application and 1 Funding Playbook lead" in digest["Subject"]["Data"]
     assert "/pipeline?attention=pending" in digest["Body"]["Text"]["Data"]
+    summary = digest["Body"]["Html"]["Data"]
+    assert "2 files need your review" in summary and "/pipeline?attention=pending" in summary
+    assert "Working capital applications" in summary and "Funding Playbook leads" in summary
 
 
 async def test_playbook_completion_supersedes_signup_and_stops_after_acknowledgment(desk):
