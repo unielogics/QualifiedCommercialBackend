@@ -111,6 +111,7 @@ from app.services.operator_file_links import (
     queue_link_change_review,
 )
 from app.services.pipeline_intake import PROGRAM, PROGRAM_NAME
+from app.services.ultraflex_progress import staff_progress, without_staff_metadata
 from app.services.user_access import is_audit_client
 
 router = APIRouter(prefix="/operator-files", tags=["operator-files"])
@@ -794,6 +795,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
     )
     loan_map = {loan.id: loan for loan in visible_loans}
     rows: list[UnifiedFileRow] = []
+    progress = await staff_progress(db, [intake for intake, *_ in pairs if intake.archived_at is None]) if user.role in INTERNAL_ROLES else {}
     for intake, bucket, client, partner in pairs:
         vertical = _variant_vertical(intake.variant)
         origin = "dealer" if intake.broker_id else "ai_intake"
@@ -828,6 +830,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 origin=origin,  # type: ignore[arg-type]
                 origin_label=ORIGIN_LABELS[origin],
                 **(page_fields(intake) if user.role in INTERNAL_ROLES else {}),
+                **{f"ultraflex_{key}": value for key, value in progress.get(intake.id, {}).items()},
                 source_label=(
                     partner.name if partner else
                     PROGRAM_NAME if getattr(intake, "referral_source", None) == PROGRAM else
@@ -2719,7 +2722,7 @@ async def promote_intake_to_funding(
             "source": "public_underwriting_intake",
             "intake_id": str(intake.id),
             "variant": intake.variant,
-            "intake_state": state,
+            "intake_state": without_staff_metadata(state),
             "result_snapshot": intake.result_snapshot,
         },
         handoff_summary=payload.notes

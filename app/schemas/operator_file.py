@@ -154,6 +154,13 @@ class PlaybookReview(BaseModel):
 class PipelineLeadFields(BaseModel):
     public_page: str | None = None
     public_page_inferred: bool = False
+    ultraflex_progress_stage: str | None = None
+    ultraflex_guide_source: str | None = None
+    ultraflex_last_saved_at: str | None = None
+    ultraflex_email_verified: bool | None = None
+    ultraflex_sms_verified: bool | None = None
+    ultraflex_completion_pct: int | None = Field(default=None, ge=0, le=100)
+    ultraflex_completed_steps: list[str] | None = None
     working_capital_review: WorkingCapitalSummary | None = None
     playbook_lead: PlaybookLead | None = None
 

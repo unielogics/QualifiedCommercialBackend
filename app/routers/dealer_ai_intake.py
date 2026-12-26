@@ -225,6 +225,7 @@ from app.services.public_underwriting_packet_pdf import (
 )
 from app.services.sms import send_sms_checked  # noqa: F401  (handlers reach this through core)
 from app.services.team_calendar import lock_calendar_owner, team_booking_settings
+from app.services.ultraflex_progress import staff_progress, without_staff_metadata
 
 router = APIRouter(prefix="/public/dealer-ai-intake", tags=["dealer-ai-intake"])
 funding_router = APIRouter(prefix="/public/funding-review", tags=["public-funding-review"])
@@ -2062,7 +2063,6 @@ class DealerIntakeResponse(BaseModel):
 
 class DealerAILeadRow(PipelineLeadFields):
     profile_id: UUID | None = None
-    ultraflex_progress_stage: str | None = None
     projected_fee_economics: ProjectedFeeEconomics | None = None
     closing_milestone: ClosingMilestone | None = None
     id: UUID
@@ -6080,7 +6080,7 @@ async def _lead_management_context(
             "estimated_credit_score": intake.estimated_credit_score,
             "referral_source": intake.referral_source,
             "asset_rows": intake.asset_rows,
-            "intake_state": intake.intake_state,
+            "intake_state": without_staff_metadata(intake.intake_state),
         },
         "bucket": {
             "id": str(intake.bucket_id),
@@ -7990,6 +7990,14 @@ async def _response(
         _staff_intake_state(intake.intake_state)
         if include_management else _client_safe_intake_state(intake.intake_state)
     )
+    if include_management and (intake_read.intake_state or {}).get("ultraflex_draft_progress"):
+        details = (await staff_progress(db, [intake])).get(intake.id, {})
+        progress = intake_read.intake_state["ultraflex_draft_progress"]
+        if details.get("progress_stage"):
+            progress["stage"] = details["progress_stage"]
+        progress.update({
+            key: details[key] for key in ("guide_source", "completion_pct", "completed_steps") if key in details
+        })
     if include_management or admin_thread:
         intake_read.personal_use_review = business_purpose.desk_read(intake)
     intake_read.result_snapshot = _client_safe_result(current_result_projection if current_result_projection is not None else _latest_result_for_intake(intake))

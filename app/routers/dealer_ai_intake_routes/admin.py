@@ -240,12 +240,16 @@ async def list_dealer_ai_leads(
         item.channel_unread_count = channel_unread.get(item.id, 0)
     from app.services.application_pages import page_fields
     from app.services.pipeline_leads import STAFF, decorate_leads
+    from app.services.ultraflex_progress import staff_progress
 
     if user.role in STAFF:
+        progress = await staff_progress(db, page)
         for item, intake in zip(items, page, strict=True):
             fields = page_fields(intake)
             item.public_page = fields["public_page"]
             item.public_page_inferred = fields["public_page_inferred"]
+            for key, value in progress.get(intake.id, {}).items():
+                setattr(item, f"ultraflex_{key}", value)
         await decorate_leads(db, user, items)
     return core.DealerAILeadListResponse(
         items=items,

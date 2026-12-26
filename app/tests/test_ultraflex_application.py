@@ -19,6 +19,7 @@ from app.services.file_overview import reporting_period
 from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
 from app.services.ultraflex_offer import read_report, record_visit
 from app.services.ultraflex_offer_labels import visit_key
+from app.services.ultraflex_progress import PROGRESS_KEY, STEPS, staff_progress
 from app.tests.test_quidity_submissions import application
 from app.tests.test_ultraflex_sessions import (
     CONTACT,
@@ -64,6 +65,7 @@ async def _set_uploads(db, intake, owner_id, statements=3):
 
 @pytest.mark.parametrize("source_locked", [False, True])
 @pytest.mark.parametrize("labels", [
+    {},
     {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"},
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
     {"utm_source": "facebook", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"},
@@ -91,7 +93,7 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
 
     async with browser(app) as client:
         assert (await client.get(f"{URL}/status")).status_code == 401
-        offer = labels["utm_source"] == "facebook"
+        offer = labels.get("utm_source") == "facebook"
         sent = dict(labels)
         if offer:
             nonce = str(uuid4())
@@ -100,7 +102,8 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
             await db.commit()
             sent["offer_visit_id"] = nonce
         first = await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True,
-            "verification_flow": "sms_first", "campaign_attribution": sent})
+            "verification_flow": "sms_first", "campaign_attribution": sent,
+            "guide_source": "loan_basics", "source_path": "/ultraflex"})
         assert first.status_code == 200, first.text
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         assert (await client.get(f"{URL}/status")).status_code == 403
@@ -166,6 +169,12 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         enqueue.assert_awaited_once()
         await db.refresh(intake)
+        assert intake.intake_state[PROGRESS_KEY]["saved_steps"] == list(STEPS)
+        progress = (await staff_progress(db, [intake]))[intake.id]
+        assert progress["completion_pct"] == 100 and progress["progress_stage"] == "submitted"
+        assert progress.get("guide_source") == (None if labels else "loan_basics")
+        for private in ("guide_source", "loan_basics", "saved_steps", "completed_steps", "completion_pct"):
+            assert private not in submitted.text + str(enqueue.call_args.args[2].model_dump()) + str(enqueue.call_args.kwargs)
         expected = {"page": "/ultraflex", **labels}
         if offer:
             expected.update(utm_source="meta", offer_source="facebook", offer_visit_ref=key.hex)
