@@ -121,6 +121,7 @@ class DraftOwner(StrictModel):
 class StartDraft(StrictModel):
     source_path: str | None = Field(default=None, max_length=256)
     guide_source: GuideSource | None = None
+    guide_search_handoff: bool = Field(default=False, strict=True)
     amount_requested: int | None = Field(default=None, strict=True, ge=50000, le=250000, multiple_of=1000)
     contact: DraftContact
     locale: Literal["en", "es"] = "en"
@@ -129,6 +130,26 @@ class StartDraft(StrictModel):
     verification_flow: Literal["sms_first"] | None = None
     application_flow: Literal["banking_first"] | None = None
     campaign_attribution: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def validated_search_handoff(cls, data):
+        if not isinstance(data, dict) or "guide_search_handoff" not in data:
+            return data
+        # Check raw presence before malformed campaigns are normalized away.
+        # Invalid optional hints must never block or reclassify a valid direct start.
+        valid = (
+            data["guide_search_handoff"] is True
+            and data.get("privacy_acknowledged") is True
+            and data.get("application_flow") == "banking_first"
+            and data.get("verification_flow") == "sms_first"
+            and "campaign_attribution" not in data
+            and known_guide(data.get("guide_source")) is not None
+            and (data.get("locale"), data.get("source_path")) in (
+                ("en", "/ultraflex"), ("es", "/es/ultraflex"),
+            )
+        )
+        return {**data, "guide_search_handoff": valid}
 
     @field_validator("guide_source", mode="before")
     @classmethod
