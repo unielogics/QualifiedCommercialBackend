@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import tinycss2
 
+from app.services.email import design
 from app.services.email.social_footer import with_social_footer
 
 MERGE_FIELDS = ("first_name", "last_name", "full_name", "business_name", "email", "program")
@@ -332,15 +333,20 @@ def render_message(*, subject: str, body: str, body_html: str | None = None,
     context = _values(values, locale) if personalize else None
     subject, text, markup, styles = _content(subject, body, body_html, context)
     unsub = "Cancelar suscripción" if locale == "es" else "Unsubscribe"
+    custom = bool(body_html and body_html.strip())
+    if custom:
+        # Keep operator CSS scoped to their own template, outside the brand and opt-out.
+        content = f'<div class="qc-mail-template">{markup}</div>'
+    else:
+        chat = "Escríbanos por WhatsApp" if locale == "es" else "Chat on WhatsApp"
+        content = f'<div style="font:16px/25px Arial,Helvetica,sans-serif">{markup}</div>'
+        content += design.button(chat, design.WHATSAPP_URL)
+        text += f"\n\n{chat}\n{design.WHATSAPP_URL}"
     text += f"\n\nQualified Commercial · {mailing_address}\n{unsub}: {unsubscribe_url}"
-    wrapper = ('class="qc-mail-template"' if body_html and body_html.strip()
-               else 'style="font-family:Arial,sans-serif;max-width:640px;margin:auto"')
-    markup = (f'<div {wrapper}>{markup}</div><hr><p>Qualified Commercial · {html.escape(mailing_address)}<br>'
-              f'<a href="{html.escape(unsubscribe_url, quote=True)}">{unsub}</a></p>')
-    if body_html and body_html.strip():
-        sheet = f"<style>{styles}</style>" if styles else ""
-        markup = (f'<!doctype html><html lang="{("es" if locale == "es" else "en")}"><head>'
-                  f'<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
-                  f'{sheet}</head><body>{markup}</body></html>')
-    text, markup = with_social_footer(text, markup, locale)
+    markup = design.render(
+        subject, content + design.legal(mailing_address, unsubscribe_url, unsub), locale=locale,
+        eyebrow="" if custom else ("Financiamiento" if locale=="es" else "Funding insights"),
+        title=None if custom else subject, styles=f"<style>{styles}</style>" if styles else "",
+    )
+    text, markup = with_social_footer(text, markup, locale, subject=subject)
     return RenderedMessage(subject, text, markup)

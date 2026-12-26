@@ -54,7 +54,13 @@ def test_complete_sequence_and_accessible_alternatives(locale, kind):
         assert doc.title.string == draft.subject
         assert doc.find("meta", attrs={"name": "viewport"})
         assert len(doc.find_all("h1")) == 1
-        assert not doc.select("img,script,style,form,iframe,object,video,link,[src],[background]")
+        assert not doc.select("script,form,iframe,object,video,link,[background]")
+        assert [node["src"] for node in doc.select("[src]")] == [
+            f"https://api.qualifiedcommercial.com/api/v1/public/mail-assets/v1/{name}.png"
+            for name in ("qc-light", "whatsapp")
+        ]
+        assert doc.select_one('a[href^="https://wa.me/"] img')["alt"] == ""
+        assert all("url(" not in node.get_text().lower() for node in doc.select("style"))
         assert doc.find_all("table") and all(
             t.get("role") == "presentation" for t in doc.find_all("table")
         )

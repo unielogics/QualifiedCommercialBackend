@@ -20,6 +20,7 @@ from app.models.notification import Notification
 from app.models.user import User
 from app.routers.notifications import router
 from app.schemas.lead_alerts import LeadAlertUpdate
+from app.services import lead_alert_mail
 from app.services import lead_alerts as alerts
 from app.tests.test_file_overview import add_file
 from app.tests.test_file_overview import db as db
@@ -179,6 +180,13 @@ async def test_repeat_poll_closed_day_files_contact_and_bell_link(db, admin, cam
     assert f"New UltraFlex files tagged Google Performance Max · {pmax}" in daily.body
     assert f"New UltraFlex files tagged Google Search · {search}" in daily.body
     assert "Dec 2, 6 PM" in daily.body and "Dec 3, 6 PM ET" in daily.body
+    html = lead_alert_mail._daily_summary(daily.body, "https://desk.example.test" + daily.deep_link)
+    assert "Dec 2, 6 PM" in html and "Dec 3, 6 PM ET" in html
+    assert ">3</div>New files" in html
+    assert html.index("View lead activity") < html.index("UltraFlex campaigns")
+    assert "Google Search" in html and "Google Performance Max" in html
+    assert "Contact requests without files" in html and "Confirmed funding" in html
+    assert "do not send" not in html
     async with api(db, admin) as client:
         response = await client.get("/notifications?group=general")
         assert response.status_code == 200 and response.json()["unread_count"] == 4

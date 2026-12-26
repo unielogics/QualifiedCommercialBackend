@@ -2360,9 +2360,9 @@ def _record_login_code_email(
         "Qualified Commercial LLC"
     )
     body_html = (
-        f"<p>Hi {intake.full_name},</p>"
+        f"<p>Hi {html.escape(intake.full_name)},</p>"
         f"<p>Your {html.escape(review_label)} access code is:</p>"
-        f'<p style="font-size:22px;font-weight:700;letter-spacing:2px">{code}</p>'
+        f'<p style="font-size:22px;font-weight:700;letter-spacing:2px"><strong data-qc-otp="1">{code}</strong></p>'
         f"<p>This code expires in {DEALER_LOGIN_CODE_TTL_MINUTES} minutes. "
         "If you did not request this code, you can ignore this email.</p>"
         "<p>Qualified Commercial LLC</p>"

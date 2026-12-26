@@ -45,15 +45,15 @@ def test_delivered_email_has_social_links_once_in_each_format(monkeypatch, trans
         text = rendered["Text"]["Data"]
         html = rendered["Html"]["Data"]
     assert text.startswith("Your appointment is confirmed.")
-    assert html.index("data-qc-social-footer") < html.index("</BODY>")
+    assert html.index("data-qc-social-footer") < html.lower().index("</body>")
     for url in (social_footer.INSTAGRAM_URL, social_footer.FACEBOOK_URL):
         assert text.count(url) == html.count(url) == 1
 
 
-def test_plain_text_email_keeps_its_original_format():
+def test_plain_text_gets_a_branded_html_alternative():
     text, html = social_footer.with_social_footer("Your code is ready.", None)
     assert "Your code is ready." in text and social_footer.INSTAGRAM_URL in text
-    assert html is None
+    assert "Your code is ready." in html and html.count('data-qc-mail="v1"') == 1
 
 
 def test_outbox_localizes_the_invitation_before_audit_and_provider_handoff():

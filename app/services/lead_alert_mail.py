@@ -22,7 +22,8 @@ from app.models.lead_alerts import LeadAlertDelivery, LeadAlertPreference
 from app.models.message_send import MessageSend
 from app.models.notification import Notification
 from app.models.user import User
-from app.services.email import ses_client
+from app.services.email import design, ses_client
+from app.services.local_time import local_stamp
 from app.services.messaging import outbox
 from app.services.prospect_outreach import _lock_suppression_addresses, is_suppressed, valid_email
 
@@ -60,6 +61,91 @@ def _valid_content(row: LeadAlertDelivery) -> bool:
         return False
 
 
+def _daily_summary(body: str, destination: str) -> str:
+    # Pending deliveries store the bell's exact snapshot. Never re-query today's
+    # counters for a delayed email or guess at the fields of an older snapshot.
+    report = re.fullmatch(
+        r"(?P<window>[^\n]+)\n"
+        r"New files (?P<files>[0-9]+) · Contact requests without files (?P<contacts>[0-9]+)\n"
+        r"Of the new files, (?P<playbook>[0-9]+) Playbook signups and (?P<flex>[0-9]+) UltraFlex starts\n"
+        r"New UltraFlex files tagged Google Performance Max · (?P<pmax>[0-9]+)\n"
+        r"New UltraFlex files tagged Google Search · (?P<search>[0-9]+)\n"
+        r"Applications received (?P<applications>[0-9]+) · Confirmed funding (?P<funded>[0-9]+)\n"
+        r"Uploads (?P<uploads>[0-9]+) · Client chats (?P<chats>[0-9]+) · Bookings (?P<bookings>[0-9]+)",
+        body,
+    )
+    action = design.button("View lead activity", destination)
+    if not report:
+        return "".join(design.paragraph(line) for line in body.splitlines()) + action
+    metrics = (
+        ("New files", report["files"]),
+        ("Applications received", report["applications"]),
+        ("Confirmed funding", report["funded"]),
+    )
+    tiles = "".join(
+        '<td width="33%" align="center" valign="top" bgcolor="#edf8f6" '
+        'style="padding:16px 3px;color:#102b43;font:12px/17px Arial,sans-serif;overflow-wrap:anywhere">'
+        f'<div style="margin:0 0 5px;color:#00685f;font:bold 26px/30px Arial,sans-serif">{value}</div>'
+        f"{label}</td>"
+        for label, value in metrics
+    )
+    return (
+        design.paragraph(report["window"])
+        + '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
+        + f'style="table-layout:fixed;border-collapse:collapse;margin-bottom:18px"><tr>{tiles}</tr></table>'
+        + action
+        + design.section("New file breakdown")
+        + design.facts(
+            [("Playbook signups", report["playbook"]), ("UltraFlex starts", report["flex"])],
+            numeric=True,
+        )
+        + design.section("UltraFlex campaigns")
+        + design.facts(
+            [("Google Performance Max", report["pmax"]), ("Google Search", report["search"])],
+            numeric=True,
+        )
+        + design.section("Client activity")
+        + design.facts(
+            [
+                ("Contact requests without files", report["contacts"]),
+                ("Uploads", report["uploads"]),
+                ("Client chats", report["chats"]),
+                ("Bookings", report["bookings"]),
+            ],
+            numeric=True,
+        )
+    )
+
+
+def _alert_html(row: LeadAlertDelivery, subject: str, destination: str) -> str:
+    recorded = local_stamp(row.created_at, fmt="%b %-d, %Y at %-I:%M %p")
+    if row.kind == "daily":
+        title = "Daily activity"
+        summary = _daily_summary(row.body, destination)
+        preheader = " · ".join(row.body.splitlines()[:2])
+    else:
+        event = re.fullmatch(
+            r"(Playbook signup|UltraFlex start|New file|Contact request) · ([^\n]+)\. Open (Files|Clients) to review\.",
+            row.body,
+        )
+        title = row.title
+        action = "Review contact request" if row.title == "New contact request" else "Review file"
+        if event:
+            summary = design.facts([("Activity", event[1]), ("Received", event[2])])
+        else:
+            summary = "".join(design.paragraph(line) for line in row.body.splitlines())
+        summary += design.button(action, destination)
+        preheader = row.body
+    return design.render(
+        subject,
+        summary,
+        eyebrow=f"Operator console · {recorded}",
+        title=title,
+        preheader=preheader,
+        social=False,
+    )
+
+
 def _draft(recipient: str, row: LeadAlertDelivery) -> outbox.Draft | None:
     origin = get_settings().frontend_app_url.removesuffix("/")
     if not re.fullmatch(r"https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::[0-9]{1,5})?", origin):
@@ -67,13 +153,16 @@ def _draft(recipient: str, row: LeadAlertDelivery) -> outbox.Draft | None:
     when = row.created_at
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
+    subject = f"[Qualified Commercial] {row.title}"
+    destination = origin + row.deep_link
     return outbox.Draft(
         to=recipient,
-        subject=f"[Qualified Commercial] {row.title}",
+        subject=subject,
         body_text=(
             f"{row.body}\n\nRecorded {when.astimezone(UTC):%Y-%m-%d %H:%M UTC}"
-            f"\n\nOpen in Qualified Commercial\n{origin}{row.deep_link}"
+            f"\n\nOpen in Qualified Commercial\n{destination}"
         ),
+        body_html=_alert_html(row, subject, destination),
     )
 
 
@@ -209,6 +298,7 @@ async def _send(draft: outbox.Draft) -> ses_client.SesSendResult:
             to_email=draft.to,
             subject=draft.subject,
             body_text=draft.body_text,
+            body_html=draft.body_html,
             single_attempt=True,
             include_social_footer=False,
         )

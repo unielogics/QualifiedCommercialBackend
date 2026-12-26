@@ -131,10 +131,30 @@ async def test_concurrent_drains_commit_bells_and_one_ledger_before_single_attem
     assert "https://desk.example.test/?workspace=connection-activity#connection-activity" in text
     assert "2026-12-19 15:30 UTC" in text
     assert str(desk.alert.item_id) not in text
+    html = request["Message"]["Body"]["Html"]["Data"]
+    assert "Example Orchard" in html and "Example Bank" in html and "Audit" in html
+    assert "Dec 19, 2026 at 10:30 AM ET" in html
+    assert "Review banking" in html and f"/dealers/{desk.business.id}/documents#plaid" in html
+    assert 'href="https://desk.example.test/?workspace=connection-activity#connection-activity"' in html
+    assert str(desk.alert.item_id) not in html and "wa.me" not in html
     (ledger,) = await _rows(desk, MessageSend)
     assert ledger.status == "sent" and ledger.provider_message_id == "synthetic-accepted"
     assert not any([ledger.actor_user_id, ledger.owner_user_id, ledger.profile_id, ledger.dealer_id, ledger.intake_id])
-    assert ledger.body_text_enc == "ciphertext"
+    assert ledger.body_text_enc == ledger.body_html_enc == "ciphertext"
+
+
+async def test_bank_email_escapes_provider_labels_and_uses_approved_reason_only(desk):
+    desk.alert.event_type = "reconnect_required"
+    desk.alert.reason = "item_login_required"
+    desk.alert.institution_name = "<strong>Community</strong> & Coast"
+    await desk.db.commit()
+    assert await _drain(desk) == "sent"
+    html = desk.provider.send_email.call_args.kwargs["Message"]["Body"]["Html"]["Data"]
+    assert "Bank connection needs attention" in html
+    assert "The client needs to sign in to the bank again." in html
+    assert "item_login_required" not in html
+    assert "&lt;strong&gt;Community&lt;/strong&gt; &amp; Coast" in html
+    assert "<strong>Community" not in html
 
 
 async def test_nonproduction_and_ineligible_owners_do_not_notify(desk, monkeypatch):

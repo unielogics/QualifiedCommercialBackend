@@ -341,24 +341,26 @@ async def _send_notification_email(
     worse than a slow one. The ledger row is what the audit page reads, and it
     is written whether the send worked or not.
     """
+    from app.services.messaging import outbox
+
+    draft = outbox.Draft(to=to_email, subject=subject[:200], body_text=body).with_social_footer()
     try:
         result = await asyncio.to_thread(
             send_email,
             to_email=to_email,
-            subject=subject[:200],
-            body_text=body,
+            subject=draft.subject,
+            body_text=draft.body_text,
+            body_html=draft.body_html,
         )
     except Exception as exc:  # noqa: BLE001
         log.exception("notification email failed to=%s", to_email)
         result = SesSendResult(False, None, f"send_failed: {exc}")
 
-    from app.services.messaging import outbox
-
     await outbox.record(
         db,
         channel="email",
         status="sent" if result.ok else "failed",
-        draft=outbox.Draft(to=to_email, subject=subject[:200], body_text=body),
+        draft=draft,
         context=(event_type or "notification")[:48],
         provider="ses",
         provider_message_id=result.message_id,

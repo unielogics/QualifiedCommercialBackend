@@ -22,6 +22,7 @@ import uuid
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
+from cryptography.fernet import Fernet
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -54,6 +55,14 @@ def _encrypt_body(value: str | None) -> tuple[str | None, str]:
     from app.services.provider_secrets import _encrypt_fernet, _encrypt_kms
 
     if s.provider_secrets_kms_key_id:
+        # KMS Encrypt accepts at most 4096 bytes. A full HTML alternative can
+        # easily exceed that. Wrap a fresh per-body key with the same KMS key
+        # and retain support for the original base64-only ciphertext.
+        if len(value.encode()) > 4096:
+            key = Fernet.generate_key()
+            wrapped = _encrypt_kms(key.decode("ascii"))
+            payload = Fernet(key).encrypt(value.encode()).decode("ascii")
+            return f"mail-v1:{wrapped}:{payload}", "aws_kms"
         return _encrypt_kms(value), "aws_kms"
     return _encrypt_fernet(value), "fernet"
 
@@ -64,6 +73,9 @@ def decrypt_body(ciphertext: str | None, provider: str) -> str | None:
         return None
     from app.services.provider_secrets import _decrypt_fernet, _decrypt_kms
 
+    if provider == "aws_kms" and ciphertext.startswith("mail-v1:"):
+        _, wrapped, payload = ciphertext.split(":", 2)
+        return Fernet(_decrypt_kms(wrapped).encode("ascii")).decrypt(payload.encode("ascii")).decode()
     return _decrypt_kms(ciphertext) if provider == "aws_kms" else _decrypt_fernet(ciphertext)
 
 

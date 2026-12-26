@@ -108,7 +108,7 @@ class Draft:
     secrets: tuple = ()
 
     def with_social_footer(self) -> Draft:
-        text, html = with_social_footer(self.body_text, self.body_html, self.artifact_locale)
+        text, html = with_social_footer(self.body_text, self.body_html, self.artifact_locale, subject=self.subject)
         return replace(self, body_text=text, body_html=html)
 
 
@@ -219,6 +219,8 @@ async def deliver_email(
     have one, falling back to firm SES — the existing `send_as_user` behaviour.
     Without it the message goes from the firm address.
     """
+    # Keep the original SES API selection for messages that were plain text.
+    authored_html = bool(draft.body_html)
     # Permission requests deliberately contain only the recipient's choice.
     # The same context disables the firm transport's fallback signature.
     if context == PERMISSION_REQUEST_CONTEXT:
@@ -328,7 +330,7 @@ async def deliver_email(
                 draft.cc
                 or draft.bcc
                 or draft.attachments
-                or draft.body_html
+                or authored_html
                 or draft.from_email
                 or draft.reply_to
                 or draft.headers
@@ -351,6 +353,7 @@ async def deliver_email(
                     to_email=to,
                     subject=draft.subject,
                     body_text=draft.body_text,
+                    body_html=draft.body_html,
                     source_email=draft.from_email,
                     source_name=draft.from_name,
                     reply_to=draft.reply_to,

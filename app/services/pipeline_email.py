@@ -7,6 +7,7 @@ from html import escape
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
+from app.services.email import design
 from app.services.messaging import outbox
 
 
@@ -256,58 +257,32 @@ def compose(
         if part
     )
 
-    # A fluid table for small screens, with a fixed-width wrapper for Outlook on Windows.
-    html = f"""<!doctype html>
-<html lang="{locale}">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="x-apple-disable-message-reformatting">
-  <title>{escape(subject)}</title>
-</head>
-<body style="margin:0;padding:0;background:#edf3f5;color:#253f50;font-family:Arial,Helvetica,sans-serif">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#edf3f5">
-<tr><td align="center" style="padding:24px 10px">
-<!--[if mso]><table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0"><tr><td><![endif]-->
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff"
-       style="width:100%;max-width:600px;text-align:left;border-collapse:separate;border-radius:12px">
-  <tr><td bgcolor="#102b43" style="padding:22px 26px;border-radius:12px 12px 0 0;border-bottom:4px solid #23baac;color:#ffffff;font:bold 20px/26px Arial,Helvetica,sans-serif">
-    Qualified <span style="color:#7ae0d3">Commercial</span>
-  </td></tr>
-  <tr><td style="padding:26px 26px 20px;color:#253f50;font:16px/24px Arial,Helvetica,sans-serif">
-    <p style="margin:0 0 8px;color:#00685f;font-size:12px;font-weight:bold;line-height:18px;letter-spacing:1.4px;text-transform:uppercase">{product}</p>
-    <h1 style="margin:0 0 16px;color:#102b43;font:bold 28px/34px Arial,Helvetica,sans-serif">{copy.heading}</h1>
-    <p style="margin:0 0 18px">{copy.introduction}</p>
-    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
-      <tr><td bgcolor="#edf8f6" style="border-left:4px solid #008075;padding:14px 16px;color:#143d41;font:16px/24px Arial,Helvetica,sans-serif">
-        {copy.prompt}
-      </td></tr>
-      <tr><td align="center" style="padding:22px 0 0">
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0">
-          <tr><td align="center" bgcolor="#08754d" style="border-radius:7px;mso-padding-alt:14px 20px">
-            <a href="{escape(whatsapp_url)}" style="display:inline-block;padding:14px 20px;color:#ffffff;text-decoration:none;font:bold 16px/20px Arial,Helvetica,sans-serif">{chat_cta}</a>
-          </td></tr>
-        </table>
-      </td></tr>
-      <tr><td align="center" style="padding:15px 0 20px;font:16px/22px Arial,Helvetica,sans-serif">
-        <a href="{escape(mailto)}" style="color:#00685f;text-decoration:underline;font-weight:bold">{email_cta}</a>
-      </td></tr>
-    </table>
-    <p style="margin:0;color:#4c6170;font-size:14px;line-height:21px">{privacy}</p>
-  </td></tr>
-  <tr><td bgcolor="#f6f9fa" style="padding:16px 26px;border-top:1px solid #dbe5e9;border-radius:0 0 12px 12px;color:#475d6b;font:14px/21px Arial,Helvetica,sans-serif;word-break:break-word;overflow-wrap:anywhere">
-    <strong style="color:#102b43">{escape(file_label)}</strong><br>{escape(reference_line)}
-  </td></tr>
-</table>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;max-width:600px">
-  <tr><td align="center" style="padding:18px 14px 4px;color:#485f6d;font:13px/20px Arial,Helvetica,sans-serif;overflow-wrap:anywhere">
-    <strong>Qualified Commercial</strong><br>{escape(address)}<br>
-    <a href="{escape(stop_url)}" style="display:inline-block;padding:9px 0;color:#365768;text-decoration:underline">{opt_out}</a>
-  </td></tr>
-</table>
-<!--[if mso]></td></tr></table><![endif]-->
-</td></tr></table>
-</body></html>"""
+    content = (
+        design.paragraph(copy.introduction)
+        + '<div style="margin:0 0 24px;padding:16px 18px;border-left:4px solid #008075;'
+        + 'background-color:#edf8f6;color:#143d41;font:16px/24px Arial,Helvetica,sans-serif">'
+        + escape(copy.prompt)
+        + "</div>"
+        + design.button(chat_cta, whatsapp_url)
+        + design.button(email_cta, mailto, secondary=True)
+        + design.facts(
+            [
+                ("Expediente" if es else "File", file_label),
+                ("Referencia" if es else "Reference", reference),
+            ]
+        )
+        + design.note(privacy)
+        + design.legal(address, stop_url, opt_out)
+    )
+    html = design.render(
+        subject,
+        content,
+        locale=locale,
+        title=copy.heading,
+        eyebrow=product,
+        preheader=copy.introduction,
+        social=False,
+    )
     return outbox.Draft(
         to=to_email,
         from_name="Qualified Commercial",

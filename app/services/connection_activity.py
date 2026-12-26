@@ -76,6 +76,9 @@ class AlertContent:
     body: str
     deep_link: str = "/#connection-activity"
     banking_url: str | None = None
+    event_title: str = ""
+    details: tuple[tuple[str, str], ...] = ()
+    explanation: str | None = None
 
 
 class _Business(BaseModel):
@@ -217,6 +220,9 @@ async def alert_content(db: AsyncSession, event: ConnectionEvent) -> AlertConten
     return AlertContent(
         title=f"{_TITLES[event.event_type]} · {business.business_name}",
         body=body, banking_url=business.banking_url,
+        event_title=_TITLES[event.event_type],
+        details=(("Business", business.business_name), ("Workspace", product), ("Institution", bank)),
+        explanation=reason,
     )
 
 
