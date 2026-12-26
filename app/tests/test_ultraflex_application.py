@@ -15,7 +15,7 @@ from app.models.middesk_prefill_cache import MiddeskPrefillSnapshot
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.routers import ultraflex_application as routes
-from app.services.file_overview import reporting_period
+from app.services.file_overview import campaign_overview, reporting_period
 from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
 from app.services.ultraflex_offer import read_report, record_visit
 from app.services.ultraflex_offer_labels import visit_key
@@ -65,6 +65,7 @@ async def _set_uploads(db, intake, owner_id, statements=3):
 
 @pytest.mark.parametrize("source_locked", [False, True])
 @pytest.mark.parametrize("labels", [
+    pytest.param(None, id="guide-search"),
     {},
     {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "video_a"},
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
@@ -93,19 +94,29 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
 
     async with browser(app) as client:
         assert (await client.get(f"{URL}/status")).status_code == 401
-        offer = labels.get("utm_source") == "facebook"
-        sent = dict(labels)
+        guide_search = labels is None
+        sent = dict(labels or {})
+        offer = sent.get("utm_source") == "facebook"
         if offer:
             nonce = str(uuid4())
             key = visit_key(nonce)
             await record_visit(db, key, "en", labels)
             await db.commit()
             sent["offer_visit_id"] = nonce
-        first = await client.post(f"{URL}/start", json={"contact": CONTACT, "privacy_acknowledged": True,
-            "verification_flow": "sms_first", "campaign_attribution": sent,
+        contact = {key: value for key, value in CONTACT.items() if not guide_search or key != "full_name"}
+        first = await client.post(f"{URL}/start", json={"contact": contact, "privacy_acknowledged": True,
+            "verification_flow": "sms_first", "locale": "en",
+            **({"guide_search_handoff": True, "application_flow": "banking_first"} if guide_search else {"campaign_attribution": sent}),
             "guide_source": "loan_basics", "source_path": "/ultraflex"})
         assert first.status_code == 200, first.text
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
+        if guide_search:
+            confirmed = await client.patch(URL, json={
+                "revision": first.json()["revision"], "business_confirmed": True,
+                "business": {"legal_name": "Synthetic Company", "entity_type": "llc",
+                    "address": {"line1": "1 Test Street", "city": "Orlando", "state": "FL", "zip": "32801"}},
+            })
+            assert confirmed.status_code == 200, confirmed.text
         assert (await client.get(f"{URL}/status")).status_code == 403
         await verify(client, deliveries, "sms", code_length=4)
         pin = await client.post(f"{URL}/pin", json={"pin": PIN})
@@ -115,7 +126,17 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         data = application()
         data["contact"] = {"first_name": "Test", "last_name": "Applicant", "phone": "2025550104"}
         data["loan"]["amount_requested"] = 75000
-        state = await client.patch(URL, json={"revision": pin.json()["revision"], "owners": [{
+        revision = pin.json()["revision"]
+        if guide_search:
+            monkeypatch.setattr(routes, "_plaid_stage", AsyncMock(return_value="ready"))
+            screen = await client.post(f"{URL}/bank-screen", json={"operating_account_key": None})
+            assert screen.status_code == 200 and screen.json()["can_continue"]
+            applicant = await client.patch(URL, json={"revision": revision, "applicant": {
+                "first_name": "Test", "last_name": "Applicant", "confirm_contact": True, "role": "owner",
+            }})
+            assert applicant.status_code == 200, applicant.text
+            revision = applicant.json()["revision"]
+        state = await client.patch(URL, json={"revision": revision, "owners": [{
             "first_name": data["owners"][0]["first_name"], "last_name": data["owners"][0]["last_name"],
             "email": data["owners"][0]["email"], "phone": data["owners"][0]["phone"], "ownership_percentage": 100,
         }]})
@@ -173,9 +194,16 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         progress = (await staff_progress(db, [intake]))[intake.id]
         assert progress["completion_pct"] == 100 and progress["progress_stage"] == "submitted"
         assert progress.get("guide_source") == (None if labels else "loan_basics")
-        for private in ("guide_source", "loan_basics", "saved_steps", "completed_steps", "completion_pct"):
+        for private in ("guide_source", "loan_basics", "guide_search_handoff", "ultraflex_search",
+                        "saved_steps", "completed_steps", "completion_pct"):
             assert private not in submitted.text + str(enqueue.call_args.args[2].model_dump()) + str(enqueue.call_args.kwargs)
-        expected = {"page": "/ultraflex", **labels}
+        expected = {"page": "/ultraflex", **(labels or {})}
+        if guide_search:
+            expected.update(utm_source="google", utm_medium="cpc", utm_campaign="ultraflex_search", utm_content="core_en")
+            meta, pmax, search = await campaign_overview(db, [intake, intake], {})
+            assert not meta and not pmax
+            row, = search
+            assert (row.tagged_files, row.application_starts, row.application_submissions, row.funding_confirmations) == (1, 1, 1, 0)
         if offer:
             expected.update(utm_source="meta", offer_source="facebook", offer_visit_ref=key.hex)
             day = (await db.get(Activity, key)).occurred_at.date()

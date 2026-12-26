@@ -26,6 +26,11 @@ _CAMPAIGNS = {
 }
 
 
+def google_search_labels() -> dict[str, str]:
+    """Reconstruct only QC's existing four Search labels for a validated guide handoff."""
+    return dict(zip(_UTM_KEYS, GOOGLE_SEARCH, strict=True))
+
+
 def safe_pilot_tags(value: object, *, campaign: str) -> dict[str, str]:
     """Require the entire known label tuple; drop malformed/unknown input."""
     if not isinstance(value, Mapping) or campaign not in _CAMPAIGNS:

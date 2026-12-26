@@ -26,6 +26,7 @@ from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
 from app.schemas.ultraflex_draft import DraftLoan, SaveDraft, StartDraft
 from app.services import application_profiles, business_profile, ultraflex_business_source
 from app.services import ultraflex_verification as verification
+from app.services.pilot_campaign_attribution import google_search_labels
 from app.services.ultraflex_progress import GUIDE_KEY, PROGRESS_KEY, saved_steps
 from app.services.ultraflex_tax_id import read_tax_id
 
@@ -475,6 +476,8 @@ async def _provision_case(db, draft, payload: StartDraft):
     campaign_attribution = payload.campaign_attribution
     # Freeze the initial guide separately from both the form path and approved campaigns.
     guide = payload.guide_source if not campaign_attribution else None
+    if guide and payload.guide_search_handoff:
+        campaign_attribution = google_search_labels()
     name = draft.full_name or UNNAMED_APPLICANT
     business = draft.business.get("legal_name") or "UltraFlex application"
     client = Client(name=name, email=draft.email, phone=draft.phone, referral_source="small_business_loans")

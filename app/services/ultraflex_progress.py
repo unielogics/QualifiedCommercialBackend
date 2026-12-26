@@ -9,6 +9,7 @@ from app.models.bucket import BucketFile, BucketRequestedDocument
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.schemas.ultraflex_draft import known_guide
 from app.services import ultraflex_verification as verification
+from app.services.pilot_campaign_attribution import google_search_labels
 
 PROGRESS_KEY = "ultraflex_draft_progress"
 GUIDE_KEY = "ultraflex_guide_source"
@@ -23,6 +24,12 @@ def without_staff_metadata(state):
     if not isinstance(state, dict) or not (GUIDE_KEY in state or PROGRESS_KEY in state):
         return state
     shared = {key: value for key, value in state.items() if key != GUIDE_KEY}
+    if GUIDE_KEY in state and isinstance(shared.get("signup_attribution"), dict):
+        # Keep the public form path. Guide-assisted Search stays within QC reporting.
+        labels = google_search_labels()
+        shared["signup_attribution"] = {
+            key: value for key, value in shared["signup_attribution"].items() if key not in labels
+        }
     if isinstance(shared.get(PROGRESS_KEY), dict):
         shared[PROGRESS_KEY] = {
             key: value for key, value in shared[PROGRESS_KEY].items() if key != "saved_steps"
