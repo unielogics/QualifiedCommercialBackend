@@ -21,14 +21,19 @@ STEPS = (
 
 def without_staff_metadata(state):
     """Do not copy first-party guide or milestones to AI context or loan handoff snapshots."""
-    if not isinstance(state, dict) or not (GUIDE_KEY in state or PROGRESS_KEY in state):
+    if not isinstance(state, dict):
+        return state
+    signup = state.get("signup_attribution")
+    has_ad_metadata = isinstance(signup, dict) and "ad_metadata" in signup
+    if not (GUIDE_KEY in state or PROGRESS_KEY in state or has_ad_metadata):
         return state
     shared = {key: value for key, value in state.items() if key != GUIDE_KEY}
-    if GUIDE_KEY in state and isinstance(shared.get("signup_attribution"), dict):
-        # Keep the public form path. Guide-assisted Search stays within QC reporting.
-        labels = google_search_labels()
+    if isinstance(signup, dict):
+        # Keep the form path. Ad metadata on every funnel and guide-assisted
+        # Search stay within the restricted first-party reporting surface.
+        labels = google_search_labels() if GUIDE_KEY in state else {}
         shared["signup_attribution"] = {
-            key: value for key, value in shared["signup_attribution"].items() if key not in labels
+            key: value for key, value in signup.items() if key != "ad_metadata" and key not in labels
         }
     if isinstance(shared.get(PROGRESS_KEY), dict):
         shared[PROGRESS_KEY] = {

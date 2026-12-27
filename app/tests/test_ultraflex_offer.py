@@ -565,7 +565,8 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
     monkeypatch.setattr(loans.quidity_submissions, "dispatch", dispatch)
     monkeypatch.setattr(loans.quidity_submissions.quidity_client, "environment", lambda: "sandbox")
 
-    visit = entry(IG, "es")
+    ad_fields = {"adset_id": "562898", "ad_id": "778899001122334455"}
+    visit = entry(IG | ad_fields, "es")
     async with browser(app) as client:
         assert (await client.post(VISITS, json=visit)).status_code == 204
     payload = form(
@@ -583,12 +584,15 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
     assert await loans.receive(stale, request(), Response(), db) == receipt
     intake = (await db.scalars(select(Intake))).one()
     assert intake.intake_state["signup_attribution"]["offer_source"] == "instagram"
+    assert intake.intake_state["signup_attribution"]["ad_metadata"] == ad_fields
     assert intake_pilot_tags(intake.intake_state) == META
     dispatch.assert_awaited_once()
     assert encrypt.await_count
     for private in (
         visit["visit_id"],
         visit_key(visit["visit_id"]).hex,
+        ad_fields["ad_id"],
+        "ad_metadata",
         "utm_campaign",
         "offer_source",
         "offer_visit_ref",

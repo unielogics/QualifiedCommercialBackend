@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
-from app.services.pilot_campaign_attribution import intake_pilot_tags
+from app.services.pilot_campaign_attribution import intake_acquisition, intake_pilot_tags
 
 TRUSTED_HOSTS = {"qualifiedcommercial.com", "www.qualifiedcommercial.com", "app.qualifiedcommercial.com", "rep.qualifiedcommercial.com", "capital.qualifiedcommercial.com"}
 SOURCE_PARAMS = {"source", "page", "program", "vertical", "campaign", "utm_campaign", "cta", "locale", "funding_intent"}
@@ -40,9 +40,10 @@ def source_for_intake(intake, *, include_paid_campaign=False) -> dict | None:
     recorded = bool(entry or (marketing and not attribution.get("page_inferred")))
     if not recorded and str(getattr(intake, "variant", "")).startswith("mca"):
         marketing = "https://qualifiedcommercial.com/mca-refinance"
-    if not entry and not marketing:
+    if not entry and not marketing and not include_paid_campaign:
         return None
     return {"entry_url": entry, "marketing_url": marketing, "recorded": recorded,
             "campaign": str(attribution.get("campaign") or "")[:120] or None,
             "cta": str(attribution.get("cta") or "")[:120] or None,
+            **({"acquisition": intake_acquisition(intake)} if include_paid_campaign else {}),
             **({"paid_campaign": tags} if include_paid_campaign and (tags := intake_pilot_tags(state)) else {})}

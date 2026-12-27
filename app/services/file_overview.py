@@ -79,7 +79,7 @@ def requested_currency(intake, profile, corrected):
 
 
 async def load_cohort(db, *, period=None, q=None, variant_filter=None, partner_user_id=None,
-        probability_status=None, opportunity_filter="all"):
+        probability_status=None, opportunity_filter="all", acquisition_source=None, ad_id=None):
     # Resolve these shared predicates at call time, preserving the directory's
     # canonical lifecycle and search behavior without loading its UI row payload.
     import app.routers.dealer_ai_intake as core
@@ -100,6 +100,8 @@ async def load_cohort(db, *, period=None, q=None, variant_filter=None, partner_u
     if variant_filter and variant_filter != "all":
         variant = core.DEALER_VARIANT if variant_filter == "dealer" else core.FUNDING_VARIANT if variant_filter == "real_estate" else variant_filter
         stmt = stmt.where(Intake.variant == variant)
+    if acquisition_source or ad_id:
+        stmt = stmt.where(pilot_campaign_attribution.acquisition_filter(Intake, source=acquisition_source, ad_id=ad_id))
     if q and q.strip():
         stmt = stmt.where(core._intake_search_clause(q))
     rows = (await db.execute(stmt)).all()
@@ -127,10 +129,12 @@ async def drilldown_cohort(db, *, overview_status, **scope):
 
 
 async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
-        probability_status=None, opportunity_filter="all"):
+        probability_status=None, opportunity_filter="all", acquisition_source=None, ad_id=None,
+        include_campaigns=True):
     # One global cohort supplies the all-dates pipeline and the selected creation
     # period. Project each open file only once, using shared batch contexts.
     rows, owners, _summaries = await load_cohort(db, q=q, variant_filter=variant_filter,
+        acquisition_source=acquisition_source, ad_id=ad_id,
         partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
     period_ids = {intake.id for intake, _ in rows if in_period(intake.created_at, period)}
     counts = Counter()
@@ -175,9 +179,11 @@ async def read(db, *, period, q=None, variant_filter=None, partner_user_id=None,
         summary.total_amount = None if summary.unknown_count or summary.excluded_currency_count else money(subtotal)
     open_bucket_ids = [row.bucket_id for row in open_rows if row.id in period_ids]
     missing = await missing_items(db, open_bucket_ids)
-    paid_campaigns, google_campaigns, search_campaigns = await campaign_overview(
-        db, [intake for intake, _ in rows if intake.id in period_ids], owners
-    )
+    paid_campaigns, google_campaigns, search_campaigns = [], [], []
+    if include_campaigns:
+        paid_campaigns, google_campaigns, search_campaigns = await campaign_overview(
+            db, [intake for intake, _ in rows if intake.id in period_ids], owners
+        )
     return FileOverviewRead(period=period, files=FileOverviewCounts(total=len(period_ids), **counts),
         requested_loan=requests, potential_earnings=earnings, pipeline_earnings=pipeline_earnings,
         paid_campaigns=paid_campaigns, google_campaigns=google_campaigns,

@@ -17,6 +17,7 @@ from app.routers.public_blueprints import ChangeType, Save, Start
 from app.services import blueprint_capabilities as capabilities
 from app.services import blueprint_sessions as service
 from app.services import intake_lifecycle
+from app.services.pilot_campaign_attribution import intake_acquisition
 
 
 def request(path="/api/v1/public/resources/blueprint/start", params=None):
@@ -68,7 +69,12 @@ def test_delivery_requires_valid_contact_and_explicit_choices(changes):
 
 
 @pytest.mark.parametrize("version, expected_step, email_choice", [(3, 4, False)])
-async def test_start_creates_normal_screening_file_once_without_application_event(monkeypatch, version, expected_step, email_choice):
+@pytest.mark.parametrize("ad_fields", [{}, {
+    "site_source": "ig", "campaign_id": "55256", "adset_id": "31101", "ad_id": "712340987612345678",
+}])
+async def test_start_creates_normal_screening_file_once_without_application_event(
+    monkeypatch, version, expected_step, email_choice, ad_fields,
+):
     from app.routers import dealer_ai_intake as core
     from app.routers import public_blueprints
     monkeypatch.setattr(service.blueprint_verification, "configuration", lambda: {"enabled": True})
@@ -85,9 +91,12 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     db = Mock(get=AsyncMock(return_value=None), flush=AsyncMock(), commit=AsyncMock(),
               execute=AsyncMock(side_effect=[result(), result(), result(), result()]))
     labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
-    data = payload(attribution=labels)
+    raw = {**labels, **ad_fields}
+    stored = {**labels, **({"ad_metadata": ad_fields} if ad_fields else {})}
+    data = payload(attribution=raw)
     if version == 3:
-        data = payload(answers={**data.answers, "public_flow_version": version, "business_age_band": "2_to_4"}, email_delivery_requested=email_choice, attribution=labels)
+        data = payload(answers={**data.answers, "public_flow_version": version, "business_age_band": "2_to_4"},
+                       email_delivery_requested=email_choice, attribution=raw)
     background = BackgroundTasks()
     receipt = uuid4()
     queue = AsyncMock(return_value=receipt)
@@ -108,7 +117,10 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     assert intake.variant == "main_street_v1" and intake.status == "collecting"
     assert intake.outcome_status == profile.underwriting_status == "screening"
     assert intake.intake_state["experience_mode"] == "blueprint"
-    assert intake.intake_state["signup_attribution"] == labels
+    assert intake.intake_state["signup_attribution"] == stored
+    if ad_fields:
+        assert intake_acquisition(intake)["source"] == "instagram"
+        assert ad_fields["ad_id"] not in str(response)
     assert "client_application_submitted_at" not in intake.intake_state
     assert intake.intake_state["legal_acceptance"]["credit_pull_authorized"] is False
     assert response["blueprint_token"] == service.token_for(intake)
@@ -124,10 +136,10 @@ async def test_start_creates_normal_screening_file_once_without_application_even
     db.get = AsyncMock(return_value=intake)
     db.execute = AsyncMock(return_value=result())
     before = db.add.call_count
-    repeated = await public_blueprints.start(data, request(), background, db)
+    repeated = await public_blueprints.start(data.model_copy(update={"attribution": labels}), request(), background, db)
     assert repeated["intake_id"] == response["intake_id"]
     assert db.add.call_count == before
-    assert intake.intake_state["signup_attribution"] == labels
+    assert intake.intake_state["signup_attribution"] == stored
     with pytest.raises(HTTPException) as changed:
         await service.start(db, data.model_copy(update={"attribution": {**labels, "utm_content": "tax_filing"}}), request())
     assert changed.value.status_code == 409
@@ -210,11 +222,14 @@ async def test_room_requires_client_pin_choice_before_handoff(monkeypatch):
     handoff.assert_not_awaited()
 
 
-async def test_type_change_reuses_every_identity_and_keeps_screening(monkeypatch):
+@pytest.mark.parametrize("ad_fields", [{}, {"site_source": "fb", "ad_id": "712340987612345678"}])
+async def test_type_change_reuses_every_identity_and_keeps_screening(monkeypatch, ad_fields):
     from app.services import application_profiles as profiles
     intake, profile, link = session()
     labels = {"utm_source": "meta", "utm_medium": "paid_social", "utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
-    intake.intake_state["signup_attribution"] = labels
+    stored = service._signup_attribution({**labels, **ad_fields})
+    intake.intake_state["signup_attribution"] = stored
+    acquisition = intake_acquisition(intake)
     bucket = SimpleNamespace(id=intake.bucket_id)
     monkeypatch.setattr(profiles, "resolve_profile", AsyncMock(return_value=profile))
     monkeypatch.setattr(profiles, "log_profile_action", AsyncMock())
@@ -229,7 +244,13 @@ async def test_type_change_reuses_every_identity_and_keeps_screening(monkeypatch
     assert response["variant"] == "real_estate_dscr_v1"
     assert profile.underwriting_status == response["lifecycle"] == "screening"
     assert response["mode"] == "application"
-    assert intake.intake_state["signup_attribution"] == labels
+    assert intake.intake_state["signup_attribution"] == stored
+    assert intake_acquisition(intake) == acquisition
+    assert acquisition["source"] == ("facebook" if ad_fields else "meta")
+    assert acquisition["funnel"] == "playbook"
+    if ad_fields:
+        assert acquisition["ad_id"] == ad_fields["ad_id"]
+        assert ad_fields["ad_id"] not in str(response)
     assert original_evidence.required is False and previous_selection.removed_at is not None
     assert all(not isinstance(c.args[0], (PublicUnderwritingIntake, Client)) for c in db.add.call_args_list)
 

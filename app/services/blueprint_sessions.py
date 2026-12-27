@@ -18,7 +18,12 @@ from app.models.bucket import Bucket, BucketRequestedDocument, BucketUploadLink
 from app.models.client import Client
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.services import blueprint_verification, resource_assessments, working_capital_alerts
-from app.services.pilot_campaign_attribution import safe_pilot_tags
+from app.services.pilot_campaign_attribution import (
+    AD_KEYS,
+    file_campaign,
+    safe_ad_metadata,
+    safe_pilot_tags,
+)
 
 _STARTS: dict[str, float] = {}
 _RESUMES: dict[str, float] = {}
@@ -47,7 +52,10 @@ def _signup_attribution(values):
     # Validate original strings before generic resource normalization can turn
     # a padded label into a match. Keep the ordinary first-party page context.
     context = {key: attribution[key] for key in ("source", "page", "campaign", "cta") if key in attribution}
-    return {**context, **safe_pilot_tags(values, campaign="underwriting_secrets")}
+    labels = safe_pilot_tags(values, campaign="underwriting_secrets")
+    if not labels:
+        return context
+    return {**context, **file_campaign({**labels, **safe_ad_metadata(values, "meta")})}
 
 
 def _stamp(payload):
@@ -55,6 +63,10 @@ def _stamp(payload):
     # Old clients omitted this field and always requested delivery. Keep their retry stamp valid.
     if record.get("email_delivery_requested") is True:
         record.pop("email_delivery_requested")
+    # An optional URL hint may be missing on retry. It never replaces the
+    # original attribution or changes contact and consent conflict checks.
+    if isinstance(record.get("attribution"), dict):
+        record["attribution"] = {k: v for k, v in record["attribution"].items() if k not in AD_KEYS}
     return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
 
 

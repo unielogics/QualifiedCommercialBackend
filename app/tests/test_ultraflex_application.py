@@ -16,6 +16,7 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.routers import ultraflex_application as routes
 from app.services.file_overview import campaign_overview, reporting_period
+from app.services.pilot_campaign_attribution import intake_acquisition
 from app.services.ultraflex_clock import decision_deadline, remaining_business_seconds
 from app.services.ultraflex_offer import read_report, record_visit
 from app.services.ultraflex_offer_labels import visit_key
@@ -71,6 +72,9 @@ async def _set_uploads(db, intake, owner_id, statements=3):
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_pmax", "utm_content": "asset_en"},
     {"utm_source": "facebook", "utm_medium": "paid_social", "utm_campaign": "ultraflex_retarget", "utm_content": "image_b"},
     {"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_search", "utm_content": "core_en"},
+    pytest.param({"utm_source": "google", "utm_medium": "cpc", "utm_campaign": "ultraflex_search",
+                  "utm_content": "core_en", "campaign_id": "987", "ad_group_id": "741",
+                  "ad_id": "551234567890123456"}, id="search-with-ad-id"),
 ])
 async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_case(
     staged_app, monkeypatch, source_locked, labels,  # noqa: F811
@@ -110,6 +114,13 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
             "guide_source": "loan_basics", "source_path": "/ultraflex"})
         assert first.status_code == 200, first.text
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
+        if sent.get("ad_id"):
+            retry = await client.post(f"{URL}/start", json={
+                "contact": contact, "privacy_acknowledged": True, "verification_flow": "sms_first",
+                "campaign_attribution": {**sent, "ad_id": "99999"},
+            })
+            assert retry.status_code == 200, retry.text
+            assert sent["ad_id"] not in retry.text + first.text
         if guide_search:
             confirmed = await client.patch(URL, json={
                 "revision": first.json()["revision"], "business_confirmed": True,
@@ -198,8 +209,14 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
                         "saved_steps", "completed_steps", "completion_pct"):
             assert private not in submitted.text + str(enqueue.call_args.args[2].model_dump()) + str(enqueue.call_args.kwargs)
         expected = {"page": "/ultraflex", **(labels or {})}
+        if sent.get("ad_id"):
+            expected["ad_metadata"] = {k: expected.pop(k) for k in ("campaign_id", "ad_group_id", "ad_id")}
+            assert intake_acquisition(intake)["ad_id"] == sent["ad_id"]
+            for private in ("ad_metadata", sent["ad_id"]):
+                assert private not in submitted.text + str(enqueue.call_args.args[2].model_dump()) + str(enqueue.call_args.kwargs)
         if guide_search:
             expected.update(utm_source="google", utm_medium="cpc", utm_campaign="ultraflex_search", utm_content="core_en")
+        if guide_search or sent.get("ad_id"):
             meta, pmax, search = await campaign_overview(db, [intake, intake], {})
             assert not meta and not pmax
             row, = search
