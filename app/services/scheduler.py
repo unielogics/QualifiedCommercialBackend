@@ -838,6 +838,12 @@ def start_scheduler() -> None:
         _wrap(job_tax_partner_payout_alerts), "interval", minutes=5,
         id="tax_partner_payout_alerts", replace_existing=True, coalesce=True, max_instances=1,
     )
+    from app.services.concierge.worker import run as concierge_tick
+
+    scheduler.add_job(
+        _wrap(concierge_tick), "interval", seconds=10, id="concierge_tick",
+        replace_existing=True, coalesce=True, max_instances=1,
+    )
     scheduler.start()
     log.info("scheduler started with %d jobs", len(scheduler.get_jobs()))
 

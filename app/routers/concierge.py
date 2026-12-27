@@ -1,0 +1,164 @@
+"""Structured assistance on the existing protected draft and scoped funding desk."""
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.db import get_db
+from app.deps import require_funding_access, require_role
+from app.enums import Role
+from app.models.concierge import Conversation, Event
+from app.models.user import User
+from app.schemas.quidity_submission import SafeValidationRoute
+from app.services import ultraflex_sessions as sessions
+from app.services.ai import agent_settings
+from app.services.ai import concierge_progress as program
+from app.services.concierge import desk, state
+
+
+def enabled(response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    if not get_settings().concierge_enabled:
+        raise HTTPException(404, "Unavailable.")
+
+
+router = APIRouter(
+    tags=["application-assistance"],
+    route_class=SafeValidationRoute,
+    dependencies=[Depends(enabled)],
+)
+PUBLIC = sessions.PREFIX + "/concierge"
+STAFF = "/communications/concierge"
+DB = Annotated[AsyncSession, Depends(get_db)]
+Operator = Annotated[User, Depends(require_role(Role.SUPER_ADMIN, Role.LOAN_EXEC))]
+Language = Literal["en", "es"]
+
+
+class Revision(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=0)
+
+
+class RequestHelp(Revision):
+    scope: str = Field(pattern="^[a-f0-9]{64}$")
+    locale: Language
+
+
+class Preferences(RequestHelp):
+    sms: StrictBool
+    whatsapp: StrictBool
+    disclosure_version: Literal["uf-assist-v1"]
+
+
+class StaffAction(Revision):
+    action: Literal["claim", "release", "handoff", "escalate", "callback_done", "suggest", "retry"]
+
+
+async def portal(db, request, locale=None, payload=None):
+    now = datetime.now(UTC)
+    draft = await sessions.authorize(db, request, lock=payload is not None)
+    sessions.require_banking_access(draft)
+    if not draft.sms_verified_at or not draft.pin_configured_at:
+        raise HTTPException(403, "Verify the mobile number first.")
+    intake = await sessions._active_intake(db, draft)
+    if payload:
+        await state.lock_recipient(db, draft.phone)
+    row = await db.get(Conversation, intake.id, with_for_update=payload is not None)
+    try:
+        progress = await program.project(db, draft, intake, inactive=bool(row and row.inactive))
+    except ValueError:
+        raise HTTPException(404, "Application unavailable.") from None
+    scope = state.scope(draft)
+    suppressed = await state.blocked(db, row, draft, intake)
+    if payload:
+        locale = payload.locale
+        if scope != payload.scope or payload.version != (row.version if row else 0):
+            raise HTTPException(409, "Refresh your application before making a change.")
+        revoking = isinstance(payload, Preferences) and (
+            (not payload.sms or (row and row.sms))
+            and (not payload.whatsapp or (row and row.whatsapp))
+        )
+        if not revoking and (suppressed or progress.submitted):
+            raise HTTPException(409, "Contact is unavailable.")
+        if (
+            not revoking
+            and await db.scalar(
+                select(func.count())
+                .select_from(Event)
+                .where(
+                    Event.intake_id == intake.id,
+                    Event.at > now - timedelta(hours=1),
+                    Event.kind.in_(("preferences", "callback_requested")),
+                )
+            )
+            >= 12
+        ):
+            raise HTTPException(429, "Too many changes. Please try later.")
+        if not row and not revoking:
+            row = Conversation(
+                intake_id=intake.id,
+                recipient_key=state.key(draft.phone),
+                locale=locale,
+                program=state.PROGRAM,
+                last_action="preferences",
+                last_action_at=now,
+            )
+            db.add(row)
+            await db.flush()
+        if row:
+            if isinstance(payload, Preferences):
+                await state.preferences(
+                    db, row, payload, now, restricted=suppressed or progress.submitted
+                )
+            else:
+                await state.request_callback(db, row, now)
+            await db.flush()
+    rules = await agent_settings.load_firm_communication_rules(db)
+    return {
+        "scope": scope,
+        "version": row.version if row else 0,
+        "sms": bool(row and row.sms),
+        "whatsapp": bool(row and row.whatsapp),
+        "callback_requested": bool(row and row.callback_requested),
+        "coverage_open": state.coverage(rules, now),
+        "suppressed": suppressed,
+        "next_step": progress.next_step,
+        "progress": progress.status,
+        "guidance": program.explain(progress, locale or draft.locale),
+        "guidance_version": program.GUIDANCE_VERSION,
+    }
+
+
+@router.get(PUBLIC)
+async def read(request: Request, db: DB, locale: Language | None = None):
+    return await portal(db, request, locale)
+
+
+@router.post(PUBLIC + "/preferences")
+async def preferences(payload: Preferences, request: Request, db: DB):
+    return await portal(db, request, payload=payload)
+
+
+@router.post(PUBLIC + "/callback")
+async def callback(payload: RequestHelp, request: Request, db: DB):
+    return await portal(db, request, payload=payload)
+
+
+@router.get(STAFF, dependencies=[Depends(require_funding_access)])
+async def inbox(
+    db: DB, user: Operator, intake_id: UUID | None = None, offset: Annotated[int, Query(ge=0)] = 0
+):
+    return await desk.inbox(db, intake_id, offset, datetime.now(UTC))
+
+
+@router.post(STAFF + "/{intake_id}", dependencies=[Depends(require_funding_access)])
+async def action(intake_id: UUID, payload: StaffAction, db: DB, user: Operator):
+    await desk.action(db, intake_id, user, payload, datetime.now(UTC))
+    await db.flush()
+    return {"ok": True}

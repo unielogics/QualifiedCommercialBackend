@@ -139,7 +139,7 @@ async def send_sms_checked(
         return await _blocked("No usable phone number.", (to_phone or "")[:20])
 
     if await is_opted_out(db, phone):
-        log.info("sms suppressed: %s has opted out", phone)
+        log.info("SMS suppressed after opt-out")
         return await _blocked("This number has opted out of text messages.", phone)
 
     if require_consent_kind:

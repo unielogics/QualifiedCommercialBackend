@@ -212,6 +212,13 @@ class Settings(BaseSettings):
     quidity_partner_base_url: str = "https://portal.quidity.fund/api/partner/sandbox/v1"
     quidity_public_enabled: bool = False
     ultraflex_staged_enabled: bool = False
+    # The secure assistant and supervised queue are independent of carrier activation.
+    concierge_enabled: bool = True
+    concierge_automation: bool = False
+    concierge_sms_1951_approved: bool = False
+    concierge_android_ingress_approved: bool = False
+    concierge_reminders_approved: bool = False
+    concierge_bedrock: bool = False
     ultraflex_decision_sla_enabled: bool = False
     ultraflex_soft_pull_confirmed: bool = False
 
