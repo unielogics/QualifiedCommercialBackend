@@ -1,0 +1,265 @@
+"""Funding-only desk projection, first-party application cohorts and supervised actions."""
+
+from datetime import timedelta
+from math import ceil
+
+from fastapi import HTTPException
+from sqlalchemy import func, select
+
+from app.config import get_settings
+from app.models.concierge import Conversation, Event
+from app.models.user import User
+from app.services.ai import agent_settings
+from app.services.ai import concierge_progress as program
+from app.services.concierge import state, worker
+from app.services.concierge.channels import Channels
+from app.services.concierge.state import utc
+
+PAGE = 25
+
+
+def distribution(pairs):
+    seconds = sorted(max(0, (utc(end) - utc(start)).total_seconds()) for start, end in pairs if end)
+
+    def percentile(p):
+        return round(seconds[ceil(p * len(seconds)) - 1], 1) if seconds else None
+
+    return {
+        "p50_seconds": percentile(0.5),
+        "p90_seconds": percentile(0.9),
+        "within_120_pct": round(100 * sum(x <= 120 for x in seconds) / len(pairs), 1)
+        if pairs
+        else None,
+    }
+
+
+async def metrics(db, query, now):
+    # Use only scoped IDs, event codes and timestamps, never the source JSON or SMS bodies.
+    q = query.with_only_columns(
+        Conversation.intake_id,
+        Conversation.started_at,
+        Conversation.accepted_at,
+        Conversation.callback_at,
+        Conversation.duplicates,
+        Conversation.handoff,
+        Conversation.status,
+        state.Draft.submitted_at,
+        maintain_column_froms=True,
+    ).where(Conversation.started_at.is_not(None))
+    rows = (await db.execute(q)).all()
+    events = Event.intake_id.in_(select(q.subquery().c.intake_id))
+    replies = (
+        await db.execute(select(Event.at, Event.answered_at).where(events, Event.kind == "inbound"))
+    ).all()
+    pairs = [
+        (r.started_at, min((utc(t) for t in (r.accepted_at, r.callback_at) if t), default=None))
+        for r in rows
+    ]
+    oldest = await db.scalar(
+        select(func.min(Event.at)).where(events, Event.state.in_(("reserved", "pending")))
+    )
+    errors = await db.scalar(
+        select(func.count())
+        .select_from(Event)
+        .where(events, Event.state.in_(("uncertain", "dead_letter", "failed")))
+    )
+    health = {
+        "oldest_seconds": int(max(0, (now - utc(oldest)).total_seconds())) if oldest else 0,
+        "errors": errors,
+        "duplicates": sum(r.duplicates for r in rows),
+        "paused": not get_settings().concierge_automation,
+    }
+    return {
+        "eligible": len(rows),
+        "contacted": sum(bool(end) for _, end in pairs),
+        **distribution(pairs),
+        "replies": len(replies),
+        **{"reply_" + k: v for k, v in distribution(replies).items()},
+        "submitted": sum(bool(r.submitted_at) for r in rows),
+        "completed": sum(
+            bool(r.submitted_at and utc(r.submitted_at) >= utc(r.started_at)) for r in rows
+        ),
+        "human_review": sum(
+            r.status == "review" or (r.handoff and r.status not in ("closed", "suppressed"))
+            for r in rows
+        ),
+    }, health
+
+
+async def item(db, row, draft, intake):
+    progress = await program.project(db, draft, intake, inactive=row.inactive)
+    suppressed = await state.blocked(db, row, draft, intake)
+    closed = suppressed or progress.submitted or row.status == "closed"
+    history = (
+        await db.execute(
+            select(Event.kind, Event.at)
+            .where(Event.intake_id == intake.id)
+            .order_by(Event.at.desc(), Event.id.desc())
+            .limit(20)
+        )
+    ).all()
+    owner = await db.get(User, row.owner_id) if row.owner_id else None
+    preferred = "whatsapp" if row.whatsapp else "sms" if row.sms else None
+    status = (
+        "suppressed"
+        if suppressed
+        else "closed"
+        if closed
+        else "review"
+        if progress.review
+        else row.status
+    )
+    return {
+        "intake_id": intake.id,
+        "profile_id": draft.profile_id,
+        "owner_id": row.owner_id,
+        "owner_name": owner.name if owner else None,
+        "stage": progress.stage,
+        "progress": progress.status,
+        "missing": progress.missing,
+        "completed": progress.completed,
+        "locale": row.locale,
+        "verified": bool(draft.sms_verified_at),
+        "sms": row.sms and not suppressed,
+        "whatsapp": row.whatsapp and not suppressed,
+        "channel": None
+        if closed
+        else preferred or ("callback" if row.callback_requested else None),
+        "cohort": "assisted"
+        if preferred
+        else "callback"
+        if row.callback_requested or row.callback_at
+        else "assisted",
+        "last_action": row.last_action,
+        "last_action_at": utc(row.last_action_at),
+        "started_at": utc(row.started_at),
+        "due_at": None if closed else utc(row.due_at),
+        "accepted_at": utc(row.accepted_at),
+        "delivered_at": utc(row.delivered_at),
+        "reply_at": utc(row.reply_at),
+        "callback_at": utc(row.callback_at),
+        "handoff": row.handoff,
+        "escalated": row.escalated,
+        "callback_requested": row.callback_requested and not closed,
+        "status": status,
+        "draft": ""
+        if closed or not preferred
+        else row.suggestion or program.draft_text(progress, row.locale, row.intent),
+        "guidance": program.explain(progress, row.locale),
+        "ai_assisted": row.ai_assisted and not closed,
+        "priority": "closed" if closed else "urgent" if row.escalated else "waiting",
+        "timeline": [{"event": kind, "at": utc(at)} for kind, at in history],
+        "version": row.version,
+    }
+
+
+async def inbox(db, intake_id, offset, now):
+    query = state.files().where(Conversation.started_at.is_not(None))
+    if intake_id:
+        query = query.where(Conversation.intake_id == intake_id)
+    summary, health = await metrics(db, query, now)
+    rows = (
+        await db.execute(
+            query.order_by(
+                Conversation.due_at.asc().nullslast(),
+                Conversation.last_action_at.desc(),
+                Conversation.intake_id,
+            )
+            .offset(offset)
+            .limit(PAGE)
+        )
+    ).all()
+    items = []
+    for row, draft, intake in rows:
+        try:
+            items.append(await item(db, row, draft, intake))
+        except ValueError:
+            continue
+    rules = await agent_settings.load_firm_communication_rules(db)
+    return {
+        "now": now,
+        "coverage_open": state.coverage(rules, now),
+        "transport": Channels().availability(),
+        "ai_available": get_settings().concierge_bedrock,
+        "items": items,
+        "metrics": summary,
+        "health": health,
+        "total": summary["eligible"],
+    }
+
+
+async def action(db, intake_id, user, payload, now):
+    linked = await state.file_for(db, intake_id, lock=True)
+    if not linked:
+        raise HTTPException(404, "Application unavailable.")
+    row, draft, intake = linked
+    try:
+        progress = await program.project(db, draft, intake, inactive=row.inactive)
+    except ValueError:
+        raise HTTPException(404, "Application unavailable.") from None
+    if (
+        row.version != payload.version
+        or progress.submitted
+        or row.status == "closed"
+        or await state.blocked(db, row, draft, intake)
+    ):
+        raise HTTPException(409, "The application or permissions changed. Refresh the queue.")
+    if row.owner_id and row.owner_id != user.id:
+        raise HTTPException(409, "Already assigned.")
+    name = payload.action
+    if name not in ("claim", "handoff", "escalate") and row.owner_id != user.id:
+        raise HTTPException(409, "Claim this request first.")
+    if name == "escalate":
+        await worker.escalate(db, row, now, user.id)
+        return
+    if name in ("claim", "handoff", "release"):
+        if name == "release" and (
+            row.callback_requested or row.status == "review" or progress.review
+        ):
+            raise HTTPException(409, "Staff attention is still required.")
+        # Cancel unsent work. Explicit release never replays old drafts.
+        if row.status != "dead_letter":
+            await state.cancel(db, row)
+        row.owner_id = user.id if name == "claim" else None
+        row.handoff = name != "release"
+        if row.status not in ("review", "dead_letter"):
+            row.status = "paused" if row.handoff else "draft"
+    elif name == "callback_done":
+        if not row.callback_requested:
+            raise HTTPException(409, "No requested callback.")
+        row.callback_at = row.callback_at or now
+        row.callback_requested = False
+        await worker.answered(db, row, now)
+        if not (row.sms or row.whatsapp):
+            row.status = "closed"
+    elif name == "suggest":
+        if not (row.sms or row.whatsapp):
+            raise HTTPException(409, "No messaging permission.")
+        if await db.scalar(
+            select(Event.id)
+            .where(
+                Event.intake_id == row.intake_id,
+                Event.kind == name,
+                Event.at > now - timedelta(seconds=30),
+            )
+            .limit(1)
+        ):
+            raise HTTPException(429, "Please wait before requesting another suggestion.")
+        row.suggestion, row.ai_assisted = await program.suggest(
+            progress, row.locale, row.intent, use_bedrock=get_settings().concierge_bedrock
+        )
+    elif name == "retry":
+        failed = await db.scalar(
+            select(Event)
+            .where(
+                Event.intake_id == row.intake_id,
+                Event.state == "dead_letter",
+                Event.receipt.is_(None),
+            )
+            .with_for_update()
+        )
+        if not failed or row.status != "dead_letter":
+            raise HTTPException(409, "Only confirmed non-acceptance can be recovered.")
+        # Recovery restores a supervised draft. Never auto-resend from a staff action.
+        failed.state, row.status = "draft", "paused"
+    state.record(db, row, name, now, actor=user.id)

@@ -17,6 +17,8 @@ jobs:
           version: "0.11.8"
       - run: uv sync --frozen --extra dev
       - run: uv run pytest -q
+        env:
+          QC_TEST_PRIVATE_POSTGRES: "1"
       - name: Ruff changed Python files
         shell: bash
         run: |

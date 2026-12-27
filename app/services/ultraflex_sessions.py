@@ -276,6 +276,9 @@ async def sync_progress(db, draft, *, intake=None):
         "annual_revenue": state["loan"].get("annual_revenue"),
         "use_of_funds": state["loan"].get("use_of_funds") or [],
     }}
+    from app.services.concierge.state import saved
+
+    await saved(db, draft, intake, now)
 
 
 async def _claim_contact_pair(db, email, phone, *, exclude=None):

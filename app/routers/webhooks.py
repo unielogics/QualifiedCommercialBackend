@@ -16,12 +16,9 @@ POST /webhooks/gmail?token=<secret>
   same code path the 60s scheduler uses, so push just removes the
   latency.
 
-POST /webhooks/sms/inbound
-  A reply someone sent back to one of our texts, forwarded by QCRelay from the
-  handset. This is how STOP actually stops things: the relay is a transport and
-  holds no consent state, so the opt-out has to land here to take effect. Shared
-  secret in the X-Relay-Secret header, matched against settings.sms_webhook_token.
-  Fails closed.
+POST /webhooks/sms/inbound/scoped
+  Restricted QCRelay metadata and opt-outs. The mixed-use line never imports
+  device conversations, message bodies, or MMS into the CRM.
 
 Unauthenticated by nature — Pub/Sub can't present a Clerk session —
 so the endpoint is guarded by a shared secret in the URL
@@ -241,10 +238,13 @@ async def _store_inbound_sms(
         # Every inbound text becomes a ledger row FIRST, before any early
         # return below can skip it — the compliance record must not depend on
         # whether a rep contact or client match exists.
+        from app.services.ai.concierge_progress import classify_inbound
+        from app.services.concierge import state as assistance
         from app.services.sms import ledger as sms_ledger
         from app.services.sms import optout as sms_optout
 
-        is_stop = rep_workflows.is_stop_message(body)
+        intent = classify_inbound(body)
+        is_stop = rep_workflows.is_stop_message(body) or intent == "stop"
         clients = await sms_ledger.client_candidates_for_phone(db, from_phone)
         ambiguous_sender = len(contacts) > 1 or len(clients) > 1
         contact = contacts[0] if len(contacts) == 1 and not ambiguous_sender else None
@@ -315,8 +315,14 @@ async def _store_inbound_sms(
             await db.commit()
             return Response(status_code=status.HTTP_204_NO_CONTENT)
 
+        if not contacts and ledger_client is not None and ledger_row is not None:
+            await assistance.inbound(
+                db, phone=phone, to=canonical_phone(to_phone), client_id=ledger_client.id,
+                provider=provider, reference=provider_id, intent="sensitive" if attachments else intent,
+                now=datetime.now(UTC),
+            )
         if contact is None or contact.owner_user_id is None:
-            log.warning("%s sms webhook: no rep contact for sender=%s", provider, from_phone)
+            log.info("%s sms webhook: no assigned rep contact", provider)
             # No rep thread to file it under, but the ledger row above stands.
             await notify_inbound_communication(
                 db,
@@ -550,6 +556,9 @@ async def twilio_sms_status(request: Request) -> Response:
             status=_LEDGER_STATUS.get(message_status, ""),
             detail=f"twilio {error_code or message_status}: {error_message}" if error_message else "",
         )
+        from app.services.concierge.worker import receipt
+
+        await receipt(db, "twilio", message_sid, _LEDGER_STATUS.get(message_status), datetime.now(UTC))
         await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -952,18 +961,30 @@ async def plaid_webhook(request: Request, background_tasks: BackgroundTasks) -> 
     return Response(status_code=status.HTTP_200_OK)
 
 
+@router.post("/sms/inbound/scoped")
+async def scoped_android(request: Request) -> Response:
+    from app.services.concierge.relay import receive
+
+    token = get_settings().sms_webhook_token
+    if not token or not hmac.compare_digest(request.headers.get("x-relay-secret", ""), token):
+        return Response(status_code=403)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 1024:
+            return Response(status_code=413)
+        raw.extend(chunk)
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        return Response(status_code=204)
+    async with SessionLocal.begin() as db:
+        await receive(db, data, datetime.now(UTC))
+    return Response(status_code=204)
+
+
 @router.post("/sms/inbound")
 async def sms_inbound(request: Request) -> Response:
-    """An inbound SMS reply, forwarded by QCRelay.
-
-    Every reply uses the same ingestion path as AWS and Twilio: record the SMS
-    ledger, update any rep thread, honour STOP, and create a durable notification
-    for the responsible user. Carrier state events only advance outbound rows.
-
-    Acks 204 on anything it understands. The relay should not retry a message we
-    have already recorded, and a retry storm on a malformed payload would be
-    worse than dropping one line we could not parse.
-    """
+    """Old Android clients may still send STOP or receipts. Never import raw replies."""
     settings = get_settings()
     expected = settings.sms_webhook_token
     presented = request.headers.get("x-relay-secret", "")
@@ -981,14 +1002,22 @@ async def sms_inbound(request: Request) -> Response:
     from app.dealer_os.services.consent_delivery import normalize_phone
     from app.services.sms import ledger
 
-    event = (body or {}).get("event") or "sms:received"
+    if not isinstance(body, dict):
+        return Response(status_code=204)
+    event = body.get("event") or "sms:received"
 
     # Carrier state events — the relay forwards the gateway's sms:sent /
     # sms:delivered webhooks so the ledger's outbound rows advance to what the
     # carrier actually confirmed, matched on the provider message id.
     if event in ("sms:sent", "sms:delivered"):
         message_id = (body or {}).get("messageId") or ""
+        if not isinstance(message_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,64}", message_id):
+            return Response(status_code=204)
         async with SessionLocal() as db:
+            if not await db.scalar(select(SmsMessage.id).where(
+                    SmsMessage.provider == "android", SmsMessage.direction == "outbound",
+                    SmsMessage.provider_message_id == message_id).limit(1)):
+                return Response(status_code=204)
             moved = await ledger.mark_delivery(
                 db,
                 provider_message_id=message_id,
@@ -1017,24 +1046,16 @@ async def sms_inbound(request: Request) -> Response:
                         direction="outbound",
                     )
             await db.commit()
-        log.info("sms webhook: %s for id=%s matched=%s", event, message_id, moved)
+        log.info("sms webhook: %s matched=%s", event, moved)
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
-    raw_from = (body or {}).get("from") or ""
-    message = (body or {}).get("message") or ""
-    phone = normalize_phone(raw_from)
+    from app.services.ai.concierge_progress import classify_inbound
+    from app.services.sms.optout import record_opt_out
 
-    if not phone:
-        log.warning("sms webhook: inbound from an unusable number, ignored")
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-
-    occurred_at = _parse_occurred_at((body or {}).get("occurredAt"))
-    return await _store_inbound_sms(
-        provider="android",
-        provider_id=_first_str((body or {}).get("messageId")),
-        from_phone=phone,
-        to_phone=normalize_phone((body or {}).get("to") or ""),
-        body=message,
-        occurred_at=occurred_at,
-        attachments=(body or {}).get("attachments") or [],
-    )
+    if (event == "sms:received" and isinstance(body.get("message"), str)
+            and isinstance(body.get("from"), str) and classify_inbound(body["message"]) == "stop"):
+        phone = normalize_phone(body["from"])
+        if phone:
+            async with SessionLocal.begin() as db:
+                await record_opt_out(db, phone_e164=phone, source="sms_reply")
+    return Response(status_code=204)

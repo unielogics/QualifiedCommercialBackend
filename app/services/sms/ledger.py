@@ -66,10 +66,7 @@ async def record(
         await db.flush()
         return row
     except Exception:  # noqa: BLE001
-        log.exception(
-            "sms ledger write failed dir=%s phone=%s status=%s — send outcome unaffected",
-            direction, phone_e164, status,
-        )
+        log.error("SMS ledger write failed dir=%s status=%s", direction, status)
         return None
 
 
@@ -121,7 +118,7 @@ async def client_candidates_for_phone(db: AsyncSession, phone_e164: str):
     try:
         return list((await db.execute(select(Client).where(phone_identity_sql(Client.phone) == phone).limit(2))).scalars().all())
     except Exception:  # noqa: BLE001
-        log.exception("sms ledger: client lookup failed for %s", phone_e164)
+        log.error("SMS ledger client lookup failed")
         return []
 
 
