@@ -19,13 +19,26 @@ from datetime import date, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import BackgroundTasks, Depends, Header, HTTPException, Request, Response, status
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from sqlalchemy import literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, with_loader_criteria
 
 import app.routers.dealer_ai_intake as core
 from app.schemas.file_overview import FileOverviewRead
+from app.schemas.operator_file import AcquisitionSource, FileAcquisition
+from app.services.pilot_campaign_attribution import acquisition_filter, intake_acquisition
+
+AdId = Annotated[str | None, Query(pattern=r"^[1-9][0-9]{0,19}$")]
 
 __all__ = [
     "list_dealer_ai_leads",
@@ -113,6 +126,8 @@ async def list_dealer_ai_leads(
     date_from: date | None = None,
     date_to: date | None = None,
     timezone: str = "America/New_York",
+    acquisition_source: AcquisitionSource | None = None,
+    ad_id: AdId = None,
 ) -> core.DealerAILeadListResponse:
     core._require_super_admin(user)
     limit = max(1, min(limit, 100))
@@ -145,6 +160,7 @@ async def list_dealer_ai_leads(
         from app.services.file_overview import drilldown_cohort, reporting_period
         matched, overview_owners, opportunities = await drilldown_cohort(db, overview_status=overview_status,
             period=reporting_period(date_from, date_to, timezone), q=q, variant_filter=variant_filter,
+            acquisition_source=acquisition_source, ad_id=ad_id,
             partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
         total = len(matched)
         page_ids = [row.id for row in matched[offset:offset + limit]]
@@ -177,6 +193,8 @@ async def list_dealer_ai_leads(
                 stmt = stmt.where(core.PublicUnderwritingIntake.variant == core.FUNDING_VARIANT)
             else:
                 stmt = stmt.where(core.PublicUnderwritingIntake.variant == variant_filter)
+        if acquisition_source or ad_id:
+            stmt = stmt.where(acquisition_filter(core.PublicUnderwritingIntake, source=acquisition_source, ad_id=ad_id))
         if q and q.strip():
             stmt = stmt.where(core._intake_search_clause(q))
         rows = (await db.execute(stmt)).unique().all()
@@ -245,6 +263,7 @@ async def list_dealer_ai_leads(
     if user.role in STAFF:
         progress = await staff_progress(db, page)
         for item, intake in zip(items, page, strict=True):
+            item.acquisition = FileAcquisition.model_validate(intake_acquisition(intake))
             fields = page_fields(intake)
             item.public_page = fields["public_page"]
             item.public_page_inferred = fields["public_page_inferred"]
@@ -270,11 +289,15 @@ async def get_dealer_ai_overview(
     partner_user_id: UUID | None = None,
     probability_status: str | None = None,
     opportunity_filter: Literal["all", "opportunity", "improving", "needs_review", "pending", "unavailable", "watch"] = "all",
+    acquisition_source: AcquisitionSource | None = None,
+    ad_id: AdId = None,
+    include_campaigns: bool = True,
 ) -> FileOverviewRead:
     core._require_super_admin(user)
     from app.services.file_overview import read, reporting_period
     period = reporting_period(date_from, date_to, timezone)
     return await read(db, period=period, q=q, variant_filter=variant_filter,
+        acquisition_source=acquisition_source, ad_id=ad_id, include_campaigns=include_campaigns,
         partner_user_id=partner_user_id, probability_status=probability_status, opportunity_filter=opportunity_filter)
 
 

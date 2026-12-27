@@ -59,6 +59,7 @@ from app.services import (
 from app.services.business_ein import normalize_ein
 from app.services.intake_source import safe_source_url
 from app.services.merchant_activities import PUBLIC_ACTIVITIES
+from app.services.pilot_campaign_attribution import file_campaign
 from app.services.ultraflex_offer_labels import initial_campaign
 
 LoanProgram = Literal[
@@ -532,7 +533,7 @@ async def receive(
                     "campaign": campaign,
                     **form_attribution("loan", payload.source_path, fallback=page),
                     "entry_url": safe_source_url(request.headers.get("referer")),
-                    **(payload.campaign_attribution if QUIDITY_PROGRAM in keys else {}),
+                    **(file_campaign(payload.campaign_attribution) if QUIDITY_PROGRAM in keys else {}),
                 },
                 "funding_intent": intent,
                 "requested_funding_program": snapshot,

@@ -151,7 +151,29 @@ class PlaybookReview(BaseModel):
     alert_id: UUID
 
 
+AcquisitionSource = Literal[
+    "facebook", "instagram", "meta", "google_search", "google_pmax",
+    "referral", "organic", "direct", "unknown",
+]
+
+
+class FileAcquisition(BaseModel):
+    """Read-only first-party evidence. Never a native conversion or a customer identifier."""
+
+    source: AcquisitionSource
+    evidence: Literal["url_tagged", "recorded", "unknown"]
+    acquired_at: datetime | None = None
+    funnel: Literal["playbook", "ultraflex", "unknown"]
+    utm_campaign: str | None = None
+    utm_content: str | None = None
+    campaign_id: str | None = None
+    adset_id: str | None = None
+    ad_group_id: str | None = None
+    ad_id: str | None = None
+
+
 class PipelineLeadFields(BaseModel):
+    acquisition: FileAcquisition | None = None
     public_page: str | None = None
     public_page_inferred: bool = False
     ultraflex_progress_stage: str | None = None

@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from uuid import UUID, uuid5
 
-from app.services.pilot_campaign_attribution import ultraflex_attribution
+from app.services.pilot_campaign_attribution import safe_ad_metadata, ultraflex_attribution
 
 FIELDS = ("utm_source", "utm_medium", "utm_campaign", "utm_content")
 PLACEMENTS = ("facebook", "instagram")
@@ -30,10 +30,9 @@ def offer_labels(value: object) -> dict[str, str]:
     if value.get("utm_campaign") not in ("ultraflex_retarget", "ultraflex_pmax"):
         return {}
     source = value.get("utm_source")
-    if source not in PLACEMENTS:
-        return ultraflex_attribution(value)
-    labels = ultraflex_attribution({**value, "utm_source": "meta"})
-    return {**labels, "utm_source": source} if labels else {}
+    normalized = {**value, "utm_source": "meta"} if source in PLACEMENTS else value
+    labels = ultraflex_attribution(normalized)
+    return {**labels, "utm_source": source, **safe_ad_metadata(value, source)} if labels else {}
 
 
 def initial_campaign(value: object) -> dict[str, str]:
@@ -46,7 +45,8 @@ def initial_campaign(value: object) -> dict[str, str]:
         return {}
     # Direct Search starts retain the approved labels but never an offer receipt.
     if value.get("utm_campaign") == "ultraflex_search":
-        return ultraflex_attribution(value)
+        labels = ultraflex_attribution(value)
+        return {**labels, **safe_ad_metadata(value, "google")} if labels else {}
     tags = offer_labels(value)
     if tags.get("utm_source") in PLACEMENTS:
         tags["offer_source"] = tags["utm_source"]

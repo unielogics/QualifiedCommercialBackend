@@ -110,6 +110,7 @@ from app.services.operator_file_links import (
     active_links_for_sources,
     queue_link_change_review,
 )
+from app.services.pilot_campaign_attribution import intake_acquisition
 from app.services.pipeline_intake import PROGRAM, PROGRAM_NAME
 from app.services.ultraflex_progress import staff_progress, without_staff_metadata
 from app.services.user_access import is_audit_client
@@ -829,6 +830,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 vertical_label=VERTICAL_LABELS[vertical],
                 origin=origin,  # type: ignore[arg-type]
                 origin_label=ORIGIN_LABELS[origin],
+                acquisition=intake_acquisition(intake) if user.role in pipeline_leads.STAFF else None,
                 **(page_fields(intake) if user.role in INTERNAL_ROLES else {}),
                 **{f"ultraflex_{key}": value for key, value in progress.get(intake.id, {}).items()},
                 source_label=(
@@ -994,6 +996,8 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
 def _merge_explicit_lineage(root: UnifiedFileRow, linked: UnifiedFileRow) -> None:
     """Fold an explicitly linked physical source into its logical root."""
 
+    if root.acquisition is None and root.intake_id == linked.intake_id and root.intake_id is not None:
+        root.acquisition = linked.acquisition
     if linked.public_page and not root.public_page:
         root.public_page = linked.public_page
         root.public_page_inferred = linked.public_page_inferred
