@@ -80,12 +80,15 @@ async def test_real_draft_receipts_recheck_connections_files_and_submission(stag
                         str(intake.id), "review_needed", "87000", "Synthetic Company", "application_checklist"):
             assert private not in ready.model_dump_json() + concierge.explain(ready, "en")
 
-        draft.verification = {**draft.verification, "applicant": {"first_name": "Test"}}
+        draft.verification = {**draft.verification, "applicant": {"first_name": "Ana", "last_name": "Example"}}
         draft.applicant_role = "owner"
         draft.owners = [
-            {"id": str(uuid4()), "first_name": "Applicant", "last_name": "Example", "phone": "2025550101",
+            {"id": str(uuid4()), "first_name": "Ana" if n == 1 else "Applicant", "last_name": "Example", "phone": "2025550101",
              "email": f"synthetic{n}@example.test", "ownership_percentage": 50} for n in (1, 2)
         ]
+        unnamed = await current()
+        assert unnamed.next_step == "owners" and "owner_documents" not in unnamed.status
+        draft.owners = [draft.owners[0], {**draft.owners[1], "first_name": "Pat"}]
         await _set_uploads(db, intake, draft.owners[0]["id"], statements=3)
         partial = await current()
         assert partial.status["owner_documents"] == "incomplete"

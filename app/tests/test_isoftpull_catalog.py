@@ -58,12 +58,20 @@ async def test_provider_import_requires_explicit_identity_confirmation(monkeypat
     from app.schemas.application_profile import ProviderCreditLinkRequest
 
     monkeypatch.setattr(routes.profiles, "load_profile", AsyncMock(return_value=SimpleNamespace(client_id=uuid4())))
-    monkeypatch.setattr(routes, "_owner_for_profile", AsyncMock(return_value=SimpleNamespace()))
+    owner = SimpleNamespace(first_name="Example", last_name="Person")
+    monkeypatch.setattr(routes, "_owner_for_profile", AsyncMock(return_value=owner))
     fetch = AsyncMock()
     monkeypatch.setattr(catalog, "retrieve", fetch)
     with pytest.raises(HTTPException) as error:
         await routes.link_provider_credit(uuid4(), uuid4(), ProviderCreditLinkRequest(applicant_id="123", report_id=uuid4()), SimpleNamespace(role="super_admin"), SimpleNamespace())
-    assert error.value.status_code == 422
+    assert error.value.status_code == 422 and "Confirm" in error.value.detail
+    owner.first_name, owner.last_name = "UltraFlex", "applicant"
+    with pytest.raises(HTTPException) as error:
+        await routes.link_provider_credit(
+            uuid4(), uuid4(), ProviderCreditLinkRequest(applicant_id="123", report_id=uuid4(), confirm_identity=True),
+            SimpleNamespace(role="super_admin"), SimpleNamespace(),
+        )
+    assert error.value.status_code == 422 and "name" in error.value.detail
     fetch.assert_not_awaited()
 
 
@@ -75,7 +83,7 @@ async def test_provider_import_uses_shared_report_link_and_never_runs_a_pull(mon
     from app.services import credit_links, credit_report_archive, isoftpull_client
 
     profile = SimpleNamespace(id=uuid4(), client_id=uuid4(), dealer_id=None)
-    owner = SimpleNamespace(id=uuid4())
+    owner = SimpleNamespace(id=uuid4(), first_name="Example", last_name="Person")
     original_date = datetime(2026, 10, 15, tzinfo=UTC)
     parsed = {"personal_info": {"name": "Example Person"}, "scores": [{"score": 680}], "best_score": 680}
     monkeypatch.setattr(routes.profiles, "load_profile", AsyncMock(return_value=profile))
