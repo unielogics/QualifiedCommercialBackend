@@ -50,8 +50,11 @@ def owner_has_person_name(owner) -> bool:
 
 
 def displayed_owner_names(owner) -> tuple[str, str]:
+    return displayed_person_names(owner.first_name, owner.last_name)
+
+
+def displayed_person_names(first: str | None, last: str | None) -> tuple[str, str]:
     """Show legacy invalid parts as missing, leaving the persisted row and history intact."""
-    first, last = owner.first_name, owner.last_name
     if is_person_name_pair(first, last):
         return first, last
     valid_first, valid_last = is_person_name(first), is_person_name(last)

@@ -164,7 +164,7 @@ class FinalApplication(BaseModel):
 
     @model_validator(mode="after")
     def require_person_names(self):
-        self.application.require_public_names()
+        self.application.require_person_names()
         return self
 
 

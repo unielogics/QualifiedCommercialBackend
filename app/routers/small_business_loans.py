@@ -108,7 +108,7 @@ class LoanReviewRequest(ReviewRequest):
                 raise ValueError(
                     f"Complete the {ULTRAFLEX_PROGRAM_NAME} application and authorize submission to Quidity."
                 )
-            self.quidity_application.require_public_names()
+            self.quidity_application.require_person_names()
             if any(owner.ssn_ref for owner in self.quidity_application.owners):
                 raise ValueError(
                     "Saved identity references are available only on an authenticated existing file."

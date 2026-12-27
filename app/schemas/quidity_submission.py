@@ -228,7 +228,7 @@ class QuidityCapture(StrictModel):
     owners: list[CapturedOwner] = Field(min_length=1, max_length=25)
     sole_twenty_percent_owner: bool | None = None
 
-    def require_public_names(self) -> None:
+    def require_person_names(self) -> None:
         # Only incoming applications use this check. Existing encrypted captures
         # must remain readable so staff can review and correct old records.
         if not is_person_name_pair(self.contact.first_name, self.contact.last_name):
@@ -285,4 +285,6 @@ class ManualSubmission(StrictModel):
             raise ValueError(
                 "Confirm authorization to submit the application and owners' information to Quidity."
             )
+        if self.application is not None:
+            self.application.require_person_names()
         return self

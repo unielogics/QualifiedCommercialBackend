@@ -621,7 +621,7 @@ async def test_manual_routes_require_underwriter_and_file_access(db, monkeypatch
     ) as browser:
         response = await browser.post(
             f"/application-profiles/{profile.id}/quidity",
-            json={"application": application(), "consent": True},
+            json={"application": public_application(), "consent": True},
         )
         assert response.status_code == 404
     assert guard.await_args.args == (db, profile.id, user)
@@ -649,9 +649,18 @@ async def test_manual_submit_reads_safe_draft_and_retries_frozen_snapshot(db, mo
         )
         no_saved = await browser.post(url, json={})
         assert no_saved.status_code == 422
-        bad = await browser.post(url, json={"application": application()})
+        bad = await browser.post(url, json={"application": public_application()})
         assert bad.status_code == 422 and "123-45-6789" not in bad.text
-        response = await browser.post(url, json={"application": application(), "consent": True})
+        for source in ("contact", "owners"):
+            invalid = public_application()
+            person = invalid["owners"][0] if source == "owners" else invalid["contact"]
+            person.update(first_name="UltraFlex", last_name="applicant")
+            denied = await browser.post(url, json={"application": invalid, "consent": True})
+            assert denied.status_code == 422
+            assert "123-45-6789" not in denied.text and "UltraFlex" not in denied.text
+            assert (await browser.get(url)).json()["submission"] is None
+            send.assert_not_awaited()
+        response = await browser.post(url, json={"application": public_application(), "consent": True})
         assert response.status_code == 200, response.text
         assert response.json()["submission"]["status"] == "retry_pending"
         assert response.json()["draft"]["owners"][0]["ssn"] == ""
