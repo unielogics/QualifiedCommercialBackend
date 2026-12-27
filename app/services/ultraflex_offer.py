@@ -8,8 +8,8 @@ from typing import Literal
 from uuid import UUID, uuid5
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel
-from sqlalchemy import String, and_, cast, func, or_, select
+from pydantic import BaseModel, computed_field
+from sqlalchemy import String, and_, case, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,11 +38,21 @@ class OfferRow(BaseModel):
     apply_clicks: int
     application_starts: int
     application_submissions: int
+    bank_prequalified_submissions: int | None
     funding_confirmations: int
     spend_usd: float | None
-    cost_per_lead_usd: float | None
+    cost_per_application_start_usd: float | None
     cost_per_submission_usd: float | None
+    cost_per_bank_prequalified_submission_usd: float | None
     cost_per_funded_usd: float | None
+
+    @computed_field(
+        json_schema_extra={"deprecated": True},
+        description="Legacy wire alias of cost_per_application_start_usd. No qualification implied.",
+    )
+    @property
+    def cost_per_lead_usd(self) -> float | None:
+        return self.cost_per_application_start_usd
 
 
 class OfferReport(BaseModel):
@@ -107,15 +117,39 @@ def _matches(key: Cohort, stored: dict, landing: dict) -> bool:
         tags["utm_source"] = stored["offer_source"]
     # The public ad identifiers are hints only. They never establish a link
     # without a matching receipt or alter the historical four-field grouping.
-    return _cohort(tags) == key and stored.get("ad_metadata", {}) == safe_ad_metadata(landing, key[0])
+    return _cohort(tags) == key and stored.get("ad_metadata", {}) == safe_ad_metadata(
+        landing, key[0]
+    )
 
 
-def _query(period: FileOverviewPeriod):
+def _query(period: FileOverviewPeriod, *, sqlite: bool = False):
     # Read only receipts, initial attribution and server-owned stage markers.
     # Only a profile explicitly owned by this original file can fund it.
     state = Intake.intake_state
     signup = state["signup_attribution"]
     staged = state["experience_mode"].as_string() == "ultraflex_staged"
+    application = state["ultraflex_application"]
+    # The staged submit handler runs the bank screen again before writing
+    # this state. Read only a tri-state marker, never the financial evidence.
+    # A later release from a manual queue must not rewrite the original stage.
+    # Compare JSON literals directly. PostgreSQL can coerce strings such as
+    # "false" and numbers to booleans, or abort a whole report on bad text.
+    # SQLite's JSON extraction collapses false and 0, so read its type name.
+    manual = (
+        func.json_type(state, "$.ultraflex_application.manual_review")
+        if sqlite
+        else cast(application["manual_review"], String)
+    )
+    outcome = application["bank_outcome"].as_string()
+    status = application["evidence"]["assessment"]["status"].as_string()
+    prequalified = case(
+        (or_(manual == "true", application["release"]["at"].as_string().is_not(None)), False),
+        (
+            and_(staged, manual == "false", outcome == "prequalified", status == "pass"),
+            True,
+        ),
+        else_=None,
+    )
     # The legacy route creates no file before receipt. Its one canonical
     # receipt is the first provable start and also the submission.
     legacy = and_(
@@ -147,7 +181,8 @@ def _query(period: FileOverviewPeriod):
             Intake.created_at.label("started"),
             signup.label("attribution"),
             legacy.label("legacy_receipt"),
-            state["ultraflex_application"]["submitted_at"].as_string().label("submitted"),
+            application["submitted_at"].as_string().label("submitted"),
+            prequalified.label("bank_prequalified"),
             funded.label("funded"),
         )
         .select_from(Activity)
@@ -183,7 +218,8 @@ async def read_report(
     counts = defaultdict(Counter)
     landings = {}
     files, observed = set(), set()
-    data = await db.stream(_query(period).execution_options(yield_per=500))
+    query = _query(period, sqlite=db.get_bind().dialect.name == "sqlite")
+    data = await db.stream(query.execution_options(yield_per=500))
     async for row in data:
         key = _cohort(row.receipt.get("labels")) if isinstance(row.receipt, dict) else None
         if key is None:
@@ -197,11 +233,18 @@ async def read_report(
         if not row.file or row.file in files or not isinstance(row.attribution, dict):
             continue
         elapsed = row.started.replace(tzinfo=row.started.tzinfo or UTC) - landed
-        if not (-RACE <= elapsed < WINDOW) or not _matches(key, row.attribution, row.receipt["labels"]):
+        if not (-RACE <= elapsed < WINDOW) or not _matches(
+            key, row.attribution, row.receipt["labels"]
+        ):
             continue
         files.add(row.file)
         counts[key]["application_starts"] += 1
-        counts[key]["application_submissions"] += int(bool(row.legacy_receipt or row.submitted))
+        if row.legacy_receipt or row.submitted:
+            counts[key]["application_submissions"] += 1
+            if row.legacy_receipt or row.bank_prequalified is None:
+                counts[key]["missing_bank_stage"] += 1
+            elif row.bank_prequalified:
+                counts[key]["bank_prequalified_submissions"] += 1
         counts[key]["funding_confirmations"] += int(row.funded)
 
     # Look up only the selected visits' click keys. No join to an application
@@ -224,6 +267,9 @@ async def read_report(
         source, medium, campaign, content = key
         metric = counts[key]
         total = costs.get(key)
+        prequalified = (
+            None if metric["missing_bank_stage"] else metric["bank_prequalified_submissions"]
+        )
         rows.append(
             OfferRow(
                 source=source,
@@ -234,10 +280,12 @@ async def read_report(
                 apply_clicks=metric["apply_clicks"],
                 application_starts=metric["application_starts"],
                 application_submissions=metric["application_submissions"],
+                bank_prequalified_submissions=prequalified,
                 funding_confirmations=metric["funding_confirmations"],
                 spend_usd=float(total) if total is not None else None,
-                cost_per_lead_usd=_cost(total, metric["application_starts"]),
+                cost_per_application_start_usd=_cost(total, metric["application_starts"]),
                 cost_per_submission_usd=_cost(total, metric["application_submissions"]),
+                cost_per_bank_prequalified_submission_usd=_cost(total, prequalified or 0),
                 cost_per_funded_usd=_cost(total, metric["funding_confirmations"]),
             )
         )

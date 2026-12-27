@@ -22,12 +22,13 @@ from app.enums import Role
 from app.request_context import client_ip
 from app.services.file_overview import reporting_period
 from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
-from app.services.ultraflex_offer_labels import offer_labels, visit_key
+from app.services.ultraflex_offer_labels import FIELDS, offer_labels, visit_key
 from app.services.ultraflex_offer_spend import read_spend
 
 router = APIRouter(tags=["ultraflex-offer"])
 Database = Annotated[AsyncSession, Depends(get_db)]
 _NO_STORE = {"Cache-Control": "private, no-store"}
+_RELAY = "https://offers.qualifiedcommercial.com"
 # Bounded, per-process, ephemeral. Never persist a network address or device ID.
 _recent: deque[tuple[float, int]] = deque()
 
@@ -48,7 +49,7 @@ def _allowed_origin(origin: str | None) -> bool:
     production = {"https://qualifiedcommercial.com", "https://www.qualifiedcommercial.com"}
     configured = f"{public.scheme}://{public.netloc}"
     if configured in production:
-        return origin in production
+        return origin in production or (origin == _RELAY and settings.ultraflex_offer_relay_enabled)
     return (
         settings.app_env in {"development", "test"}
         and public.hostname in {"localhost", "127.0.0.1"}
@@ -66,7 +67,8 @@ def _unique_fields(pairs):
 async def _validated_receipt(
     request: Request, *, apply_click: bool
 ) -> tuple[UUID] | tuple[UUID, str, dict[str, str]]:
-    if not _allowed_origin(request.headers.get("origin")):
+    origins = request.headers.getlist("origin")
+    if len(origins) != 1 or not _allowed_origin(origins[0]):
         raise HTTPException(403, "Invalid origin.", headers=_NO_STORE)
     _throttle(request)
     if request.url.query or any(
@@ -93,6 +95,14 @@ async def _validated_receipt(
         locale = value["locale"]
         tags = value["campaign_attribution"]
         if locale not in ("en", "es") or not isinstance(tags, dict) or tags != offer_labels(tags):
+            raise ValueError
+        # Optional ad metadata on existing www routes is outside the offers
+        # relay contract. Never accept identifiers on the isolated host.
+        if origins[0] == _RELAY:
+            if tags.keys() - set(FIELDS):
+                raise ValueError
+        elif tags.get("utm_campaign") == "ultraflex_search":
+            # Search is direct-only outside the explicitly enabled relay.
             raise ValueError
     except (ValueError, RecursionError):
         raise HTTPException(422, "Invalid visit.", headers=_NO_STORE) from None

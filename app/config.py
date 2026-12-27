@@ -88,6 +88,8 @@ class Settings(BaseSettings):
     capital_app_url: str = "https://capital.qualifiedcommercial.com"
     public_api_url: str = "https://api.qualifiedcommercial.com"
     resource_marketing_url: str = "https://qualifiedcommercial.com"
+    # Permit the isolated offers relay on the two write-only receipt routes only.
+    ultraflex_offer_relay_enabled: bool = False
     # Private, operator-reviewed daily offer-only aggregate CSV. Empty disables costs.
     ultraflex_offer_spend_csv: str = ""
     blueprint_mobile_enabled: bool = False

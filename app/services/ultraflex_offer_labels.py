@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from uuid import UUID, uuid5
 
+from app.config import get_settings
 from app.services.pilot_campaign_attribution import safe_ad_metadata, ultraflex_attribution
 
 FIELDS = ("utm_source", "utm_medium", "utm_campaign", "utm_content")
@@ -24,10 +25,14 @@ def visit_key(value: object) -> UUID | None:
 
 
 def offer_labels(value: object) -> dict[str, str]:
-    """Allow the same two creative families, including explicit Meta placements."""
+    """Keep each approved creative family and explicit placement distinct."""
     if not isinstance(value, Mapping):
         return {}
-    if value.get("utm_campaign") not in ("ultraflex_retarget", "ultraflex_pmax"):
+    if value.get("utm_campaign") not in (
+        "ultraflex_retarget",
+        "ultraflex_pmax",
+        "ultraflex_search",
+    ):
         return {}
     source = value.get("utm_source")
     normalized = {**value, "utm_source": "meta"} if source in PLACEMENTS else value
@@ -43,11 +48,14 @@ def initial_campaign(value: object) -> dict[str, str]:
     """
     if not isinstance(value, Mapping):
         return {}
-    # Direct Search starts retain the approved labels but never an offer receipt.
-    if value.get("utm_campaign") == "ultraflex_search":
-        labels = ultraflex_attribution(value)
-        return {**labels, **safe_ad_metadata(value, "google")} if labels else {}
     tags = offer_labels(value)
+    # Preserve direct Search metadata. Only the exact four-label website
+    # handoff can claim a Search receipt. The ledger verifies time and tuple.
+    if tags.get("utm_campaign") == "ultraflex_search" and (
+        set(value) != {*FIELDS, "offer_visit_id"}
+        or not get_settings().ultraflex_offer_relay_enabled
+    ):
+        return tags
     if tags.get("utm_source") in PLACEMENTS:
         tags["offer_source"] = tags["utm_source"]
         tags["utm_source"] = "meta"

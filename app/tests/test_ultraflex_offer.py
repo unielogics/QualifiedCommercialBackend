@@ -10,12 +10,14 @@ import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.config import Settings
 from app.deps import get_current_user
 from app.enums import Role
 from app.models.activity import Activity
 from app.models.payments import ActualFundingConfirmation
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.routers import ultraflex_offer as api
+from app.services import ultraflex_offer_labels
 from app.services.activity_log import INTERNAL_ONLY, kind_visibility
 from app.services.file_overview import reporting_period
 from app.services.pilot_campaign_attribution import intake_pilot_tags
@@ -46,6 +48,7 @@ from app.tests.test_ultraflex_sessions import (
 
 VISITS = "/api/v1/public/ultraflex/offer-visits"
 CLICKS = "/api/v1/public/ultraflex/offer-apply-clicks"
+RELAY = "https://offers.qualifiedcommercial.com"
 REPORT = "/api/v1/admin/ai-underwriter-leads/ultraflex-offer"
 NY = "America/New_York"
 DAY = date(2026, 12, 3)
@@ -74,9 +77,13 @@ def line(tags=FB, *, amount="20.15", day=DAY, zone=NY):
 async def setup_offer(staged_app, monkeypatch):
     app, db, _, deliveries = staged_app
     settings = SimpleNamespace(
-        app_env="test", resource_marketing_url=ORIGIN, ultraflex_offer_spend_csv=""
+        app_env="test",
+        resource_marketing_url=ORIGIN,
+        ultraflex_offer_spend_csv="",
+        ultraflex_offer_relay_enabled=False,
     )
     monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(ultraflex_offer_labels, "get_settings", lambda: settings)
     api._recent.clear()
     user = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
     app.dependency_overrides[get_current_user] = lambda: user
@@ -101,16 +108,19 @@ def start_body(visit):
     }
 
 
-@pytest.mark.parametrize("tags", [FB, IG, META, GOOGLE, {}])
+@pytest.mark.parametrize("tags", [FB, IG, META, GOOGLE, SEARCH, {}])
 async def test_visit_replay_protected_resume_and_private_report(setup_offer, tags):
-    app, db, deliveries, _, _ = setup_offer
+    app, db, deliveries, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = tags == SEARCH
+    headers = {"origin": RELAY if tags == SEARCH else ORIGIN}
     visit = entry(tags, "es")
     async with browser(app) as client, browser(app) as second:
-        sent = await client.post(VISITS, json=visit)
+        sent = await client.post(VISITS, json=visit, headers=headers)
         assert sent.status_code == 204 and not sent.content
         assert "no-store" in sent.headers["cache-control"] and "set-cookie" not in sent.headers
         for update in ({}, {"locale": "en"}, {"campaign_attribution": IG}):
-            assert (await client.post(VISITS, json=visit | update)).status_code == 204
+            replay = await client.post(VISITS, json=visit | update, headers=headers)
+            assert replay.status_code == 204
         recorded = (await db.scalars(select(Activity).where(Activity.kind == VISIT))).one()
         assert recorded.id == visit_key(visit["visit_id"])
         assert recorded.payload == {"locale": "es", "labels": tags}
@@ -132,7 +142,7 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         assert before["apply_clicks"] == 0
         click = {"visit_id": visit["visit_id"]}
         for _ in range(2):
-            result = await client.post(CLICKS, json=click)
+            result = await client.post(CLICKS, json=click, headers=headers)
             assert result.status_code == 204 and not result.content
             assert (
                 "no-store" in result.headers["cache-control"] and "set-cookie" not in result.headers
@@ -179,22 +189,106 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
             result["application_starts"] == result["landing_visits"] == result["apply_clicks"] == 1
         )
         assert result["application_submissions"] == result["funding_confirmations"] == 0
-        assert result["cost_per_lead_usd"] is result["spend_usd"] is None
+        assert result["cost_per_application_start_usd"] is result["spend_usd"] is None
 
 
-@pytest.mark.parametrize("with_receipt", [False, True])
-async def test_search_is_direct_only_even_with_a_real_offer_receipt(setup_offer, with_receipt):
-    app, db, *_ = setup_offer
-    visit = entry(GOOGLE)
-    body = start_body(visit)
-    body["campaign_attribution"] = dict(SEARCH)
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_search_visit_requires_isolated_relay_even_when_enabled(setup_offer, enabled):
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = enabled
     async with browser(app) as client:
-        if with_receipt:
-            assert (await client.post(VISITS, json=visit)).status_code == 204
-            body["campaign_attribution"]["offer_visit_id"] = visit["visit_id"]
+        for origin in (ORIGIN, "https://www.qualifiedcommercial.com"):
+            for tags in (SEARCH, SEARCH | {"ad_id": "999888777"}):
+                result = await client.post(VISITS, json=entry(tags), headers={"origin": origin})
+                assert result.status_code == 422 and "999888777" not in result.text
+        assert await db.scalar(select(func.count()).select_from(Activity)) == 0
+
+
+@pytest.mark.parametrize(
+    "kind", ["direct", "invalid", "mismatched", "extra", "direct_ad", "disabled"]
+)
+async def test_direct_search_survives_without_a_matching_clean_receipt(setup_offer, kind):
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = True
+    visit = entry(GOOGLE if kind == "mismatched" else SEARCH)
+    body = start_body(visit)
+    tags = body["campaign_attribution"] = dict(SEARCH)
+    if kind != "direct":
+        tags["offer_visit_id"] = "bad" if kind == "invalid" else visit["visit_id"]
+    if kind == "extra":
+        tags["gclid"] = "canary"
+    if kind == "direct_ad":
+        tags["ad_id"] = "999888777"
+    async with browser(app) as client:
+        assert (await client.post(VISITS, json=visit, headers={"origin": RELAY})).status_code == 204
+        settings.ultraflex_offer_relay_enabled = kind != "disabled"
         assert (await client.post(f"{URL}/start", json=body)).status_code == 200
     intake = (await db.scalars(select(Intake))).one()
-    assert intake.intake_state["signup_attribution"] == {"page": "/ultraflex", **SEARCH}
+    expected = {"page": "/ultraflex", **SEARCH}
+    if kind == "direct_ad":
+        expected["ad_metadata"] = {"ad_id": "999888777"}
+    key = visit_key(visit["visit_id"])
+    if kind == "mismatched":
+        # A well-formed nonce is a candidate only. The report verifies its labels.
+        expected["offer_visit_ref"] = key.hex
+    assert intake.intake_state["signup_attribution"] == expected
+    assert intake_pilot_tags(intake.intake_state) == SEARCH
+    day = (await db.get(Activity, key)).occurred_at.date()
+    (row,) = (await read_report(db, reporting_period(day, day, "UTC"), {})).rows
+    assert row.landing_visits == 1 and row.application_starts == 0
+
+
+@pytest.mark.parametrize("endpoint", [VISITS, CLICKS])
+async def test_exact_offer_relay_is_opt_in_for_clean_receipts_only(setup_offer, endpoint):
+    app, db, deliveries, settings, _ = setup_offer
+    assert Settings.model_fields["ultraflex_offer_relay_enabled"].default is False
+    visit = entry(SEARCH)
+    body = visit if endpoint == VISITS else {"visit_id": visit["visit_id"]}
+    headers = {"origin": RELAY}
+    async with browser(app) as client:
+        assert (await client.post(endpoint, json=body, headers=headers)).status_code == 403
+        settings.ultraflex_offer_relay_enabled = True
+        assert api._allowed_origin(ORIGIN)
+        assert api._allowed_origin("https://www.qualifiedcommercial.com")
+        for origin in (
+            "http://offers.qualifiedcommercial.com",
+            RELAY + ".invalid",
+            RELAY + ":443",
+            RELAY + "/",
+            RELAY + ", " + ORIGIN,
+            "https://audit.qualifiedcommercial.com",
+            "null",
+        ):
+            denied = await client.post(endpoint, json=body, headers={"origin": origin})
+            assert denied.status_code == 403
+        duplicate = [("origin", RELAY), ("origin", ORIGIN)]
+        assert (await client.post(endpoint, json=body, headers=duplicate)).status_code == 403
+        for extra in ({"cookie": "private=1"}, {"authorization": "x"}, {"referer": RELAY}):
+            denied = await client.post(endpoint, json=body, headers=headers | extra)
+            assert denied.status_code == 400
+        assert (await client.post(endpoint + "?q=1", json=body, headers=headers)).status_code == 400
+        invalid = await client.post(endpoint, json=body | {"gclid": "canary"}, headers=headers)
+        assert invalid.status_code == 422 and "canary" not in invalid.text
+        if endpoint == VISITS:
+            for labels in (SEARCH, GOOGLE, IG):
+                extra = entry({**labels, "ad_id": "999888777"})
+                denied = await client.post(endpoint, json=extra, headers=headers)
+                assert denied.status_code == 422 and "999888777" not in denied.text
+        denied = await client.post(f"{URL}/start", json=start_body(visit), headers=headers)
+        assert denied.status_code == 403
+        assert await db.scalar(select(func.count()).select_from(Intake)) == 0
+        assert await db.scalar(select(func.count()).select_from(Activity)) == 0
+        for base in (ORIGIN, "https://www.qualifiedcommercial.com"):
+            settings.resource_marketing_url = base
+            accepted = await client.post(endpoint, json=body, headers=headers)
+            assert accepted.status_code == 204 and not accepted.content
+            assert "no-store" in accepted.headers["cache-control"]
+            assert "set-cookie" not in accepted.headers
+        assert await db.scalar(select(func.count()).select_from(Activity)) == 1
+        for base in ("http://localhost:1234", RELAY, "https://example.invalid"):
+            settings.resource_marketing_url = base
+            assert (await client.post(endpoint, json=body, headers=headers)).status_code == 403
+        deliveries.assert_not_awaited()
 
 
 async def test_receipts_are_bounded_before_shared_financial_dependencies(setup_offer):
@@ -309,7 +403,18 @@ async def test_invalid_visits_are_discarded_without_echo_or_application_side_eff
             {"campaign_attribution": IG | {"utm_content": "asset_en"}},
             {"campaign_attribution": GOOGLE | {"utm_source": "instagram"}},
             {"campaign_attribution": GOOGLE | {"utm_content": "asset_es"}},
-            {"campaign_attribution": SEARCH},
+            {"campaign_attribution": SEARCH | {"utm_content": "asset_en"}},
+            {"campaign_attribution": SEARCH | {"utm_source": "facebook"}},
+            {"campaign_attribution": SEARCH | {"utm_campaign": "ultraflex_pmax"}},
+            {"campaign_attribution": SEARCH | {"utm_medium": "paid_social"}},
+            {"campaign_attribution": SEARCH | {"utm_content": "core_es"}},
+            {"campaign_attribution": SEARCH | {"utm_content ": "core_en"}},
+            {"campaign_attribution": SEARCH | {"gclid": canary}},
+            {"campaign_attribution": SEARCH | {"utm_campaign": "funding_playbook"}},
+            {
+                "campaign_attribution": META
+                | {"utm_campaign": "underwriting_secrets", "utm_content": "earnings_gap"}
+            },
             {"campaign_attribution": None},
         ):
             answer = await client.post(VISITS, json=payload | bad)
@@ -364,7 +469,10 @@ async def test_access_is_staff_only_and_spend_is_never_a_public_input(setup_offe
             (result,) = response.json()["rows"]
             assert result["source"] == "google" and result["spend_usd"] == 20.15
             assert result["apply_clicks"] == 0
-            assert result["cost_per_lead_usd"] is None and result["application_starts"] == 0
+            assert (
+                result["cost_per_application_start_usd"] is None
+                and result["application_starts"] == 0
+            )
         assert (
             await client.get(REPORT, params=params | {"timezone": "nowhere"})
         ).status_code == 422
@@ -425,6 +533,68 @@ async def staged_file(db, nonce, tags=FB, stamp=STAMP, submitted=False, **state)
     return profile
 
 
+@pytest.mark.parametrize("bad_marker", [0, "false", "not_boolean", []])
+async def test_malformed_manual_marker_withholds_only_the_bank_metric(setup_offer, bad_marker):
+    _, db, *_ = setup_offer
+    nonce = await landing(db)
+    await staged_file(
+        db,
+        nonce,
+        ultraflex_application={
+            "submitted_at": "2026-12-09T12:00:00+00:00",
+            "manual_review": bad_marker,
+            "bank_outcome": "prequalified",
+            "evidence": {"assessment": {"status": "pass"}},
+        },
+    )
+    await db.commit()
+    (row,) = (await read_report(db, PERIOD, parse_spend(CSV + line(), PERIOD))).rows
+    assert row.application_submissions == 1 and row.cost_per_submission_usd == 20.15
+    assert row.bank_prequalified_submissions is None
+    assert row.cost_per_bank_prequalified_submission_usd is None
+
+
+async def test_bank_prequalified_cost_requires_a_verified_final_pass(setup_offer):
+    _, db, *_ = setup_offer
+    nonce = await landing(db)
+    final = {
+        "submitted_at": "2026-12-09T12:00:00+00:00",
+        "bank_outcome": "prequalified",
+        "manual_review": False,
+        "evidence": {"assessment": {"status": "pass", "private": "excluded"}},
+    }
+    # The final bank-screen pass is separate from starts, manual submissions,
+    # later staff releases and funding. A draft bank screen alone never counts.
+    await staged_file(db, nonce, ultraflex_application=final)
+    await staged_file(db, nonce, ultraflex_application=final | {"manual_review": True})
+    await staged_file(
+        db, nonce, ultraflex_application=final | {"release": {"at": final["submitted_at"]}}
+    )
+    await staged_file(db, nonce, ultraflex_application=final | {"submitted_at": None})
+    await db.commit()
+    spend = parse_spend(CSV + line(amount="36.00"), PERIOD)
+    report = await read_report(db, PERIOD, spend)
+    (row,) = report.rows
+    assert (row.application_starts, row.application_submissions) == (4, 3)
+    assert row.bank_prequalified_submissions == 1 and row.funding_confirmations == 0
+    assert row.cost_per_application_start_usd == 9
+    assert row.cost_per_submission_usd == 12
+    assert row.cost_per_bank_prequalified_submission_usd == 36
+    assert row.cost_per_funded_usd is None
+    assert row.model_dump()["cost_per_lead_usd"] == row.cost_per_application_start_usd
+    assert "excluded" not in report.model_dump_json()
+    (unpriced,) = (await read_report(db, PERIOD, {})).rows
+    assert unpriced.bank_prequalified_submissions == 1
+    assert unpriced.cost_per_bank_prequalified_submission_usd is None
+    # Partial coverage must not produce an apparently complete cost.
+    await staged_file(db, nonce, ultraflex_application=final | {"evidence": {}})
+    await db.commit()
+    (partial,) = (await read_report(db, PERIOD, spend)).rows
+    assert partial.application_submissions == 4 and partial.cost_per_submission_usd == 9
+    assert partial.bank_prequalified_submissions is None
+    assert partial.cost_per_bank_prequalified_submission_usd is None
+
+
 @pytest.mark.parametrize("offset,expected", [(-301, 0), (-300, 1), (60, 1), (1799, 1), (1800, 0)])
 async def test_apply_click_uses_landing_day_window_and_never_counts_files(
     setup_offer, offset, expected
@@ -443,7 +613,7 @@ async def test_apply_click_uses_landing_day_window_and_never_counts_files(
     (row,) = (await read_report(db, PERIOD, parse_spend(CSV + line(), PERIOD))).rows
     assert row.apply_clicks == expected
     assert (row.landing_visits, row.application_starts, row.application_submissions) == (1, 2, 1)
-    assert row.cost_per_lead_usd == 10.08 and row.cost_per_submission_usd == 20.15
+    assert row.cost_per_application_start_usd == 10.08 and row.cost_per_submission_usd == 20.15
     tomorrow = DAY + timedelta(days=1)
     assert (await read_report(db, reporting_period(tomorrow, tomorrow, NY), {})).rows == []
 
@@ -493,11 +663,11 @@ async def test_cohorts_keyed_to_landing_day_and_current_confirmation_only(setup_
     ) == (4, 3, 2, 1)
     assert (
         row.spend_usd,
-        row.cost_per_lead_usd,
+        row.cost_per_application_start_usd,
         row.cost_per_submission_usd,
         row.cost_per_funded_usd,
     ) == (20.15, 6.72, 10.08, 20.15)
-    assert result["instagram"].cost_per_lead_usd == 0
+    assert result["instagram"].cost_per_application_start_usd == 0
     assert result["instagram"].cost_per_submission_usd is None
     assert result["google"].cost_per_submission_usd == 1.25
     assert result["google"].cost_per_funded_usd is None
@@ -525,6 +695,58 @@ async def test_no_reattribution_across_creative_placement_window_or_missing_visi
     assert (row.landing_visits, row.application_starts, row.application_submissions) == (1, 2, 0)
 
 
+async def test_search_spend_and_milestones_exclude_direct_pmax_and_unlinked_files(
+    setup_offer, tmp_path
+):
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = True
+    first = await landing(db, SEARCH)
+    second = await landing(db, SEARCH)
+    pmax = await landing(db, GOOGLE)
+    funded = await staged_file(db, first, SEARCH, submitted=True)
+    fund(db, funded)
+    await staged_file(db, second, SEARCH)
+    await staged_file(db, pmax, GOOGLE, submitted=True)
+    await staged_file(db, pmax, SEARCH, submitted=True)
+    await staged_file(db, first, GOOGLE, submitted=True)
+    await staged_file(db, first, SEARCH, submitted=True, blueprint={})
+    await staged_file(db, first, SEARCH, submitted=True, stamp=STAMP + timedelta(minutes=30))
+    await staged_file(db, None, SEARCH, submitted=True)
+    await db.commit()
+    # A rollback blocks new Search receipts without erasing earlier cohorts.
+    settings.ultraflex_offer_relay_enabled = False
+    snapshot = tmp_path / "spend.csv"
+    snapshot.write_text(CSV + line(SEARCH) + line(GOOGLE, amount="1.25"), encoding="utf-8")
+    settings.ultraflex_offer_spend_csv = str(snapshot)
+    async with browser(app) as client:
+        params = {"date_from": str(DAY), "date_to": str(DAY), "timezone": NY}
+        response = await client.get(REPORT, params=params)
+        assert response.status_code == 200
+        rows = {row["campaign"]: row for row in response.json()["rows"]}
+        assert set(rows) == {"ultraflex_search", "ultraflex_pmax"}
+        row = rows["ultraflex_search"]
+        assert row["content"] == "core_en"
+        assert row["landing_visits"] == row["application_starts"] == 2
+        assert row["application_submissions"] == row["funding_confirmations"] == 1
+        assert (
+            row["spend_usd"]
+            == row["cost_per_funded_usd"]
+            == row["cost_per_submission_usd"]
+            == 20.15
+        )
+        assert row["cost_per_application_start_usd"] == 10.08
+        sibling = rows["ultraflex_pmax"]
+        assert sibling["content"] == "asset_en"
+        assert (
+            sibling["landing_visits"]
+            == sibling["application_starts"]
+            == sibling["application_submissions"]
+            == 1
+        )
+        assert sibling["spend_usd"] == sibling["cost_per_application_start_usd"] == 1.25
+        assert sibling["funding_confirmations"] == 0
+
+
 @pytest.mark.parametrize("malformed", [None, "anything", str(uuid4())])
 async def test_optional_missing_or_unmatched_receipt_never_blocks_normal_start(
     setup_offer, malformed
@@ -540,8 +762,9 @@ async def test_optional_missing_or_unmatched_receipt_never_blocks_normal_start(
     assert (await read_report(db, PERIOD, {})).rows == []
 
 
+@pytest.mark.parametrize("tags", [IG, SEARCH])
 async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metadata(
-    setup_offer, monkeypatch
+    setup_offer, monkeypatch, tags
 ):
     from unittest.mock import AsyncMock
 
@@ -555,7 +778,8 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
         request,
     )
 
-    app, db, *_ = setup_offer
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = tags == SEARCH
     await db.run_sync(migrate)
     loans._STARTS.clear()
     monkeypatch.setattr(loans, "get_settings", lambda: SimpleNamespace(quidity_public_enabled=True))
@@ -566,9 +790,10 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
     monkeypatch.setattr(loans.quidity_submissions.quidity_client, "environment", lambda: "sandbox")
 
     ad_fields = {"adset_id": "562898", "ad_id": "778899001122334455"}
-    visit = entry(IG | ad_fields, "es")
+    visit = entry(tags | ad_fields if tags == IG else tags, "es")
     async with browser(app) as client:
-        assert (await client.post(VISITS, json=visit)).status_code == 204
+        headers = {"origin": RELAY if tags == SEARCH else ORIGIN}
+        assert (await client.post(VISITS, json=visit, headers=headers)).status_code == 204
     payload = form(
         campaign_attribution=start_body(visit)["campaign_attribution"],
         quidity_application=fast_capital_capture(),
@@ -583,9 +808,10 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
     )
     assert await loans.receive(stale, request(), Response(), db) == receipt
     intake = (await db.scalars(select(Intake))).one()
-    assert intake.intake_state["signup_attribution"]["offer_source"] == "instagram"
-    assert intake.intake_state["signup_attribution"]["ad_metadata"] == ad_fields
-    assert intake_pilot_tags(intake.intake_state) == META
+    stored = intake.intake_state["signup_attribution"]
+    assert stored.get("offer_source") == ("instagram" if tags == IG else None)
+    assert stored.get("ad_metadata") == (ad_fields if tags == IG else None)
+    assert intake_pilot_tags(intake.intake_state) == (META if tags == IG else SEARCH)
     dispatch.assert_awaited_once()
     assert encrypt.await_count
     for private in (
@@ -604,7 +830,9 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
     stamp = (await db.get(Activity, visit_key(visit["visit_id"]))).occurred_at.date()
     report = await read_report(db, reporting_period(stamp, stamp, "UTC"), {})
     (row,) = report.rows
-    assert row.source == "instagram"
+    assert row.source == tags["utm_source"] and row.campaign == tags["utm_campaign"]
+    assert row.bank_prequalified_submissions is None
+    assert row.cost_per_bank_prequalified_submission_usd is None
     assert (
         row.landing_visits,
         row.application_starts,
@@ -627,7 +855,10 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
         line(amount="=123"),
         line(amount="NaN"),
         line(GOOGLE | {"utm_content": "asset_es"}),
-        line(SEARCH),
+        line(SEARCH | {"utm_content": "asset_en"}),
+        line(SEARCH | {"utm_campaign": "ultraflex_pmax"}),
+        line(SEARCH).replace("ultraflex_offer", "ultraflex"),
+        line(SEARCH) + line(SEARCH),
         line(FB | {"utm_source": "ig"}),
         line(IG | {"utm_medium": "cpc"}),
         "sensitive\n",
