@@ -117,7 +117,7 @@ async def test_review_routes_reject_non_underwriting_roles_before_loading_data(r
 @pytest.mark.asyncio
 async def test_owner_confirmation_is_explicit_audited_idempotent_and_never_approves_credit(monkeypatch):
     person = owner(backfill_needs_review=True)
-    person.full_name = "Pat Owner"
+    person.full_name = "Pat Rivera"
     audit = patch_services(monkeypatch, [person])
     readiness = AsyncMock()
     monkeypatch.setattr(application_programs, "get_program_readiness", readiness)

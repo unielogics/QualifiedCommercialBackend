@@ -28,6 +28,7 @@ from app.services import (
     quidity_client,
 )
 from app.services.financial_tax_earnings import entities_match
+from app.services.person_names import displayed_person_names, is_person_name_pair
 from app.services.re_application_prefill import split_address
 
 
@@ -45,6 +46,8 @@ def person_key(first, last):
 
 def person_matches(first, last, observed):
     # A middle name may be printed, but both given name and surname must agree.
+    if not is_person_name_pair(first, last):
+        return False
     expected = person_key(first, last).split()
     found = person_key(observed, "").split()
     return bool(
@@ -832,6 +835,8 @@ def fingerprint(candidate):
 def selected_identifiers(result):
     selected = {}
     for index, owner in enumerate(result.draft["owners"]):
+        if not is_person_name_pair(owner.get("first_name"), owner.get("last_name")):
+            continue
         key = person_key(owner.get("first_name"), owner.get("last_name"))
         matches = [value for value in result.identifiers if value.owner == key]
         if f"owners.{index}.date_of_birth" in result.authoritative or any(
@@ -855,6 +860,11 @@ def selected_identifiers(result):
 
 
 def attach_references(profile, result):
+    # Only project the editable draft. Keep source matching and signed history intact.
+    for person in [result.draft["contact"], *result.draft["owners"]]:
+        person["first_name"], person["last_name"] = displayed_person_names(
+            person.get("first_name"), person.get("last_name")
+        )
     selected = selected_identifiers(result)
     for index, owner in enumerate(result.draft["owners"]):
         key = person_key(owner.get("first_name"), owner.get("last_name"))

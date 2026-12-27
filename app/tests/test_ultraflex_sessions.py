@@ -34,7 +34,7 @@ from app.tests._sqlite_schema import sqlite_session, sqlite_template
 URL = f"/api/v1{service.PREFIX}"
 ORIGIN = "https://qualifiedcommercial.com"
 PIN = "046297"
-CONTACT = {"full_name": "Test Applicant", "email": "applicant@example.com", "phone": "+1 (202) 555-0104"}
+CONTACT = {"full_name": "Avery Reed", "email": "applicant@example.com", "phone": "+1 (202) 555-0104"}
 
 
 @pytest.fixture(scope="module")
@@ -351,7 +351,7 @@ async def test_contact_verification_setup_autosave_recovery_and_revocation(stage
         assert "bank_outcome" not in intake.intake_state[service.CASE_STATE_KEY]
         state = renamed.json()
 
-        owner = {"first_name": "Test", "last_name": "Applicant", "ownership_percentage": 100}
+        owner = {"first_name": "Avery", "last_name": "Reed", "ownership_percentage": 100}
         saved = await client.patch(URL, json={"revision": state["revision"], "owners": [owner]})
         assert saved.status_code == 200, saved.text
         saved_state = saved.json()
@@ -557,7 +557,7 @@ async def test_owner_invite_is_single_use_non_readable_and_bound_to_current_owne
         await verify(client, deliveries, "email")
         await verify(client, deliveries, "sms")
         protected = await client.post(f"{URL}/pin", json={"pin": PIN})
-        details = {"first_name": "Another", "last_name": "Owner", "ownership_percentage": 40,
+        details = {"first_name": "Morgan", "last_name": "Lane", "ownership_percentage": 40,
                    "email": "second.owner@example.com", "phone": "2025550147"}
         saved = await client.patch(URL, json={"revision": protected.json()["revision"], "owners": [details]})
         state = saved.json()

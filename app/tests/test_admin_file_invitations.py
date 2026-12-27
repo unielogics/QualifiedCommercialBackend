@@ -212,8 +212,14 @@ async def test_long_invitation_name_fits_the_crm_without_shortening_intake(helpe
     assert intake.full_name == name
 
 
-@pytest.mark.parametrize("name", ["A" * 180, "A" * 85 + " " + "B" * 94])
-async def test_seeded_owner_name_fits_owner_columns_and_preserves_full_intake_name(name):
+@pytest.mark.parametrize(("name", "can_seed"), [
+    ("A" * 180, False),
+    ("A" * 85 + " " + "B" * 94, False),
+    ("Ana" * 27 + " Garcia", False),
+    ("Ana " + "Garcia" * 14, False),
+    ("Anne" * 20 + " " + "Reed" * 20, True),
+])
+async def test_owner_seed_never_truncates_or_invents_a_name_and_preserves_the_intake(name, can_seed):
     from app.models.application_profile import ApplicationOwner
 
     db = _Db()
@@ -221,6 +227,11 @@ async def test_seeded_owner_name_fits_owner_columns_and_preserves_full_intake_na
     row = PublicUnderwritingIntake(id=uuid4(), full_name=name, email="", phone=None)
     profile = SimpleNamespace(id=uuid4(), dealer_id=None, client_id=None, intake_id=row.id)
     await intake_api.profiles_service._seed_primary_owner(db, profile, intake=row)
-    owner = next(value for value in db.rows if isinstance(value, ApplicationOwner))
-    assert len(owner.first_name) <= 80 and len(owner.last_name) <= 80
+    owners = [value for value in db.rows if isinstance(value, ApplicationOwner)]
+    if can_seed:
+        assert len(owners) == 1
+        assert len(owners[0].first_name) == len(owners[0].last_name) == 80
+        assert owners[0].full_name == name and owners[0].backfill_needs_review
+    else:
+        assert not owners
     assert row.full_name == name

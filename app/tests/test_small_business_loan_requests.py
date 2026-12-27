@@ -23,7 +23,7 @@ from app.routers import small_business_loans as loans
 from app.routers.operator_files import _program_tags_for_intake
 from app.services import application_programs, intake_source
 from app.tests._sqlite_schema import sqlite_session, sqlite_template
-from app.tests.test_quidity_submissions import application
+from app.tests.test_quidity_submissions import public_application
 from app.tests.test_small_business_catalog_seed import migrate
 
 
@@ -37,7 +37,7 @@ def form(**fields):
         {
             "program_key": "small_business_fast_working_capital",
             "requested_amount": 250000,
-            "full_name": "Sample Applicant",
+            "full_name": "Avery Reed",
             "business_name": "Example Market",
             "email": "applicant@example.com",
             "phone": "(202) 555-0104",
@@ -57,7 +57,7 @@ def form(**fields):
 
 
 def fast_capital_capture():
-    return application(
+    return public_application(
         loan={
             "amount_requested": 250000,
             "annual_revenue": 500000,

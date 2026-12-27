@@ -51,7 +51,7 @@ async def profile_on(db):
     intake = PublicUnderwritingIntake(
         bucket_id=bucket.id,
         token_hash=str(uuid4()),
-        full_name="Test Applicant",
+        full_name=owner.full_name,
         email="test@example.com",
         business_name="Synthetic Test Company",
     )
@@ -287,6 +287,21 @@ async def test_unsafe_bank_mapping_cannot_be_selected(document_db, changes, issu
     assert error.value.status_code == 422
 
 
+async def test_matching_product_labels_cannot_identify_an_owner_on_a_license(document_db):
+    from app.services import application_profiles
+
+    profile, bucket, state = await profile_on(document_db)
+    (owner,) = await application_profiles.owner_rows(document_db, profile)
+    owner.first_name, owner.last_name = "UltraFlex", "applicant"
+    _, analysis, _ = await statement(document_db, bucket, state, classification="identity")
+    analysis.analysis = {
+        "key_facts": {"document_type": "drivers_license", "full_name": owner.full_name}
+    }
+    await document_db.flush()
+    item = (await docs.state(document_db, profile))["items"][0]
+    assert "owner_unconfirmed" in item["issues"] and not item["eligible"]
+
+
 async def test_certificate_identity_is_not_license_and_real_named_license_can_be_eligible(
     document_db,
 ):
@@ -303,7 +318,7 @@ async def test_certificate_identity_is_not_license_and_real_named_license_can_be
     await db.flush()
     file.requested_document_id = requested.id
     analysis.analysis = {
-        "key_facts": {"document_type": "drivers_license", "full_name": "Test Applicant"}
+        "key_facts": {"document_type": "drivers_license", "full_name": "Avery Middle Reed"}
     }
     await db.flush()
     view = await docs.state(db, profile)

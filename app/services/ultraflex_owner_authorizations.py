@@ -21,6 +21,7 @@ from app.models.ultraflex_draft import UltraFlexDraft
 from app.models.ultraflex_owner_authorization import UltraFlexOwnerAuthorization
 from app.services import secure_ssns, ultraflex_sessions, ultraflex_verification
 from app.services.messaging import outbox
+from app.services.person_names import is_person_name_pair
 
 CONSENT_VERSION = "ultraflex-owner-consent-v1"
 OWNER_LICENSE = "ultraflex_staged_license:"
@@ -47,6 +48,7 @@ def _fingerprint(draft, row):
 
 def _active(draft, row, authorization):
     return (row is not None and authorization is not None and authorization.consent_version == CONSENT_VERSION
+            and is_person_name_pair(row.get("first_name"), row.get("last_name"))
             and hmac.compare_digest(authorization.owner_fingerprint, _fingerprint(draft, row)))
 
 
@@ -61,7 +63,7 @@ async def invite(db, request, draft, owner_id):
     if owner is None:
         raise _missing()
     email = str(owner.get("email") or "").casefold()
-    if (not email or email == draft.email or not owner.get("first_name") or not owner.get("last_name") or not owner.get("phone")
+    if (not email or email == draft.email or not is_person_name_pair(owner.get("first_name"), owner.get("last_name")) or not owner.get("phone")
             or not owner.get("ownership_percentage") or sum(str(row.get("email") or "").casefold() == email for row in draft.owners) != 1):
         raise HTTPException(422, "Save this owner's name, ownership share, phone and unique direct email before inviting them.")
 

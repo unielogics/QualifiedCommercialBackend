@@ -23,6 +23,7 @@ from app.schemas.quidity_submission import (
     us_phone,
 )
 from app.services.business_profile import normalize_website
+from app.services.person_names import is_person_name, is_person_name_pair
 from app.services.pilot_campaign_attribution import safe_ad_metadata
 from app.services.ultraflex_offer_labels import initial_campaign
 
@@ -59,6 +60,13 @@ class DraftContact(StrictModel):
     email: EmailStr = Field(max_length=254)
     phone: str = Field(max_length=30)
     full_name: str | None = Field(default=None, max_length=160)
+
+    @field_validator("full_name")
+    @classmethod
+    def contact_name(cls, value):
+        if value and not is_person_name(value):
+            raise ValueError("Enter the contact’s personal name.")
+        return value
 
     @field_validator("email")
     @classmethod
@@ -112,6 +120,19 @@ class DraftOwner(StrictModel):
     phone: str | None = Field(default=None, max_length=30)
     ownership_percentage: Decimal | None = Field(default=None, gt=0, le=100, decimal_places=2)
     home_address: DraftAddress | None = None
+
+    @model_validator(mode="after")
+    def owner_name(self):
+        # A partial roster is valid for autosave. Missing names cannot be used
+        # for an invitation or count as a completed ownership milestone.
+        if self.first_name and self.last_name:
+            valid = is_person_name_pair(self.first_name, self.last_name)
+        else:
+            partial = self.first_name or self.last_name
+            valid = not partial or is_person_name(partial)
+        if not valid:
+            raise ValueError("Enter the owner’s personal name.")
+        return self
 
     @field_validator("phone")
     @classmethod
@@ -187,6 +208,12 @@ class DraftApplicant(StrictModel):
     @classmethod
     def normalize_name(cls, value):
         return " ".join(value.split())
+
+    @model_validator(mode="after")
+    def applicant_name(self):
+        if not is_person_name_pair(self.first_name, self.last_name):
+            raise ValueError("Enter the applicant’s first and last names.")
+        return self
 
 
 class SaveDraft(StrictModel):

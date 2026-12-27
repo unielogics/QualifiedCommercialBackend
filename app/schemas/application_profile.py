@@ -14,6 +14,7 @@ from app.schemas.fee_economics import (
     ProjectedFeeEconomics,
 )
 from app.schemas.requirement_review import DocumentReviewCheck
+from app.services.person_names import is_person_name, is_person_name_pair
 
 ApplicationSourceKind = Literal["deal", "loan", "intake", "dealer"]
 ApplicationVertical = Literal["real_estate", "main_street", "dealer", "mca"]
@@ -605,9 +606,15 @@ class FileOwnerCreate(BaseModel):
     @classmethod
     def trim_required(cls, value: str) -> str:
         value = value.strip()
-        if not value:
-            raise ValueError("Required")
+        if not is_person_name(value):
+            raise ValueError("Enter the owner's real name")
         return value
+
+    @model_validator(mode="after")
+    def check_person(self) -> FileOwnerCreate:
+        if not is_person_name_pair(self.first_name, self.last_name):
+            raise ValueError("Enter the owner's real first and last name")
+        return self
 
 
 class FileOwnerPatch(BaseModel):
@@ -632,12 +639,9 @@ class FileOwnerPatch(BaseModel):
     @field_validator("first_name", "last_name")
     @classmethod
     def trim_optional_required(cls, value: str | None) -> str:
-        if value is None:
-            raise ValueError("Required")
-        value = value.strip()
-        if not value:
-            raise ValueError("Required")
-        return value
+        if value is None or not is_person_name(value):
+            raise ValueError("Enter the owner's real name")
+        return value.strip()
 
 
 class FileOwnerRead(BaseModel):

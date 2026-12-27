@@ -26,7 +26,8 @@ from app.services import quidity_prefill as prefill
 from app.services import quidity_submissions as service
 from app.tests import test_quidity_submissions as helpers
 
-application, public_app, public_form = helpers.application, helpers.public_app, helpers.public_form
+application = helpers.public_application
+public_app, public_form = helpers.public_app, helpers.public_form
 database, db = helpers.database, helpers.db
 
 
@@ -35,8 +36,8 @@ def two_owners(*, capture=None):
     data["owners"][0]["ownership_percentage"] = 60
     other = {
         **copy.deepcopy(data["owners"][0]),
-        "first_name": "Second",
-        "last_name": "Owner",
+        "first_name": "Morgan",
+        "last_name": "Lane",
         "ownership_percentage": 40,
         "email": "second@example.com",
     }
@@ -275,7 +276,7 @@ def test_document_identity_requires_own_business_ein_named_owner_and_independent
         {
             "merchant_legal_name": "Synthetic Test Company",
             "ein": "12-3456789",
-            "guarantor_name": "Test Middle Applicant",
+            "guarantor_name": "Avery Middle Reed",
             "guarantor_ssn": "123-45-6789",
             "merchant_address": "100 Example Street, Austin, TX 78701",
             "entity_type": "Corporation",
@@ -357,7 +358,7 @@ def test_conflicting_documents_never_choose_missing_values_and_explicit_license_
     assert result.draft["owners"][0]["date_of_birth"] == ""
     right = source(
         {
-            "full_name": "Test Middle Applicant",
+            "full_name": "Avery Middle Reed",
             "date_of_birth": "1980-01-01",
             "address": "10 Home Road, Austin, TX 78701",
         },
@@ -376,7 +377,7 @@ async def test_ssn_references_are_profile_owner_source_and_environment_bound(db,
     await db.commit()
     draft = application()
     candidate = prefill.Identifier(
-        prefill.person_key("Test", "Applicant"),
+        prefill.person_key("Avery", "Reed"),
         SecretStr("123456789"),
         prefill.metadata("document", "Current matched source"),
         {"file_id": str(uuid4()), "hash": "a" * 64},
@@ -401,7 +402,7 @@ async def test_ssn_references_are_profile_owner_source_and_environment_bound(db,
     capture.owners[0].first_name = "Different"
     with pytest.raises(HTTPException, match="reference changed"):
         prefill.resolve_references(profile, capture, result)
-    capture.owners[0].first_name = "Test"
+    capture.owners[0].first_name = "Avery"
     candidate.proof["hash"] = "b" * 64
     with pytest.raises(HTTPException, match="reference changed"):
         prefill.resolve_references(profile, capture, result)
@@ -423,7 +424,7 @@ def test_known_secondary_identity_is_reused_server_side_without_reentry_or_brows
     saved["owners"][1]["date_of_birth"] = "1985-02-02"
     saved["owners"][1]["ssn"] = "987654321"
     candidate = prefill.Identifier(
-        prefill.person_key("Second", "Owner"),
+        prefill.person_key("Morgan", "Lane"),
         SecretStr("987654321"),
         prefill.metadata("document", "Current matched source"),
         {"file_id": str(uuid4()), "hash": "a" * 64},
@@ -503,8 +504,8 @@ async def canonical_profile(db):
     await db.flush()
     owner = ApplicationOwner(
         profile_id=profile.id,
-        first_name="Test",
-        last_name="Applicant",
+        first_name="Avery",
+        last_name="Reed",
         ownership_pct=100,
         is_primary=True,
         phone="2025550104",
@@ -543,7 +544,7 @@ async def test_actual_current_source_acl_hash_completion_and_revocation(db):
         {
             "merchant_legal_name": "Synthetic Test Company",
             "ein": "12-3456789",
-            "guarantor_name": "Test Middle Applicant",
+            "guarantor_name": "Avery Middle Reed",
             "guarantor_ssn": "123-45-6789",
         },
     )
@@ -560,7 +561,7 @@ async def test_actual_current_source_acl_hash_completion_and_revocation(db):
         {
             "merchant_legal_name": "Synthetic Test Company",
             "ein": "12-3456789",
-            "guarantor_name": "Test Applicant",
+            "guarantor_name": "Avery Reed",
             "guarantor_ssn": "987654321",
         },
     )
@@ -587,6 +588,29 @@ async def test_actual_current_source_acl_hash_completion_and_revocation(db):
     with pytest.raises(HTTPException, match="reference changed"):
         await service.resolve_capture(db, profile, capture)
     assert not (await service.state(db, profile))["draft"]["owners"][0]["ssn_on_file"]
+
+
+@pytest.mark.asyncio
+async def test_legacy_labels_are_not_editable_names_or_identity_references(db):
+    profile, _, owner = await canonical_profile(db)
+    owner.first_name, owner.last_name = "UltraFlex", "applicant"
+    old = application()
+    for person in (old["contact"], old["owners"][0]):
+        person.update(first_name="UltraFlex", last_name="applicant")
+    row = await service.enqueue(
+        db, profile, QuidityCapture.model_validate(old), source="public_fast_working_capital"
+    )
+    await db.commit()
+    view = await service.state(db, profile)
+    draft = view["draft"]
+    for person in (draft["contact"], draft["owners"][0]):
+        assert person["first_name"] == person["last_name"] == ""
+    editable = draft["owners"][0]
+    assert not editable["ssn_on_file"] and not editable["ssn_ref"] and not editable["ssn_last_four"]
+    assert editable["ownership_percentage"] == 100 and editable["owner_id"] == str(owner.id)
+    assert "owners.0.first_name" in view["missing_fields"]
+    assert owner.first_name == "UltraFlex" and owner.last_name == "applicant"
+    assert (await service.latest(db, profile.id)).id == row.id
 
 
 @pytest.mark.asyncio
