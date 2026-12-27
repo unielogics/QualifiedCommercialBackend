@@ -533,6 +533,27 @@ async def staged_file(db, nonce, tags=FB, stamp=STAMP, submitted=False, **state)
     return profile
 
 
+@pytest.mark.parametrize("bad_marker", [0, "false", "not_boolean", []])
+async def test_malformed_manual_marker_withholds_only_the_bank_metric(setup_offer, bad_marker):
+    _, db, *_ = setup_offer
+    nonce = await landing(db)
+    await staged_file(
+        db,
+        nonce,
+        ultraflex_application={
+            "submitted_at": "2026-12-09T12:00:00+00:00",
+            "manual_review": bad_marker,
+            "bank_outcome": "prequalified",
+            "evidence": {"assessment": {"status": "pass"}},
+        },
+    )
+    await db.commit()
+    (row,) = (await read_report(db, PERIOD, parse_spend(CSV + line(), PERIOD))).rows
+    assert row.application_submissions == 1 and row.cost_per_submission_usd == 20.15
+    assert row.bank_prequalified_submissions is None
+    assert row.cost_per_bank_prequalified_submission_usd is None
+
+
 async def test_bank_prequalified_cost_requires_a_verified_final_pass(setup_offer):
     _, db, *_ = setup_offer
     nonce = await landing(db)

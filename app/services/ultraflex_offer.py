@@ -122,7 +122,7 @@ def _matches(key: Cohort, stored: dict, landing: dict) -> bool:
     )
 
 
-def _query(period: FileOverviewPeriod):
+def _query(period: FileOverviewPeriod, *, sqlite: bool = False):
     # Read only receipts, initial attribution and server-owned stage markers.
     # Only a profile explicitly owned by this original file can fund it.
     state = Intake.intake_state
@@ -132,13 +132,20 @@ def _query(period: FileOverviewPeriod):
     # The staged submit handler runs the bank screen again before writing
     # this state. Read only a tri-state marker, never the financial evidence.
     # A later release from a manual queue must not rewrite the original stage.
-    manual = application["manual_review"].as_boolean()
+    # Compare JSON literals directly. PostgreSQL can coerce strings such as
+    # "false" and numbers to booleans, or abort a whole report on bad text.
+    # SQLite's JSON extraction collapses false and 0, so read its type name.
+    manual = (
+        func.json_type(state, "$.ultraflex_application.manual_review")
+        if sqlite
+        else cast(application["manual_review"], String)
+    )
     outcome = application["bank_outcome"].as_string()
     status = application["evidence"]["assessment"]["status"].as_string()
     prequalified = case(
-        (or_(manual.is_(True), application["release"]["at"].as_string().is_not(None)), False),
+        (or_(manual == "true", application["release"]["at"].as_string().is_not(None)), False),
         (
-            and_(staged, manual.is_(False), outcome == "prequalified", status == "pass"),
+            and_(staged, manual == "false", outcome == "prequalified", status == "pass"),
             True,
         ),
         else_=None,
@@ -211,7 +218,8 @@ async def read_report(
     counts = defaultdict(Counter)
     landings = {}
     files, observed = set(), set()
-    data = await db.stream(_query(period).execution_options(yield_per=500))
+    query = _query(period, sqlite=db.get_bind().dialect.name == "sqlite")
+    data = await db.stream(query.execution_options(yield_per=500))
     async for row in data:
         key = _cohort(row.receipt.get("labels")) if isinstance(row.receipt, dict) else None
         if key is None:
