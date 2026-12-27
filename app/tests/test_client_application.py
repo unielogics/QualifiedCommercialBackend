@@ -29,7 +29,7 @@ def profile(row, vertical="dealer"):
 
 
 def complete(**changes):
-    return ClientApplicationFields.model_validate({**BUSINESS_PROFILE, "full_name": "Updated Owner", "email": "owner@example.com", "phone": "3055550123",
+    return ClientApplicationFields.model_validate({**BUSINESS_PROFILE, "full_name": "Updated Rivera", "email": "owner@example.com", "phone": "3055550123",
         "business_name": "Example LLC", "business_website": "N/A", "business_description": "We maintain commercial equipment.",
         "loan_purpose": "Purchase tools", "requested_loan_amount": 75000, **changes})
 
@@ -148,7 +148,7 @@ def test_submission_updates_intake_crm_room_recipient_without_finalizing_underwr
     service.validate_submission(answers, "dealer")
     service.apply_application(row, application_profile, link, client, answers, submit=True)
     assert row.email == client.email == link.recipient_email == "owner@example.com"
-    assert row.full_name == client.name == link.recipient_name == "Updated Owner"
+    assert row.full_name == client.name == link.recipient_name == "Updated Rivera"
     assert row.intake_state["business_profile"]["website_none"] is True
     assert row.intake_state["client_application_submitted_at"]
     assert application_profile.is_draft is True
@@ -213,7 +213,10 @@ def test_single_name_seed_and_long_names_respect_owner_column_limits():
     owner = SimpleNamespace(is_primary=True, full_name="Cher Unknown", first_name="Cher", last_name="Unknown", email=None, phone=None, has_invite=False, credit_complete=False, backfill_needs_review=True)
     answers = complete(full_name="A" * 85 + " " + "B" * 85)
     service.sync_seeded_owner(owner, service.read_application(row, profile(row)), answers)
-    assert len(owner.first_name) == len(owner.last_name) == 80
+    assert (owner.first_name, owner.last_name, owner.email) == ("Cher", "Unknown", None)
+    answers = complete(full_name="Cher Rivera")
+    service.sync_seeded_owner(owner, service.read_application(row, profile(row)), answers)
+    assert (owner.first_name, owner.last_name) == ("Cher", "Rivera")
     assert owner.email == "owner@example.com"
 
 

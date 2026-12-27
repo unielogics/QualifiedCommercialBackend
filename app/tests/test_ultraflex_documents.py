@@ -65,7 +65,7 @@ async def test_receipt_reissues_only_the_same_short_lived_write_token(db, monkey
         )
         assert set(requested) == {"ultraflex_bank_statements", "ultraflex_drivers_license"}
 
-        changed = {**payload, "full_name": "Changed Applicant"}
+        changed = {**payload, "full_name": "Casey Reed"}
         conflict = await browser.post(_REVIEWS, json=changed)
         assert conflict.status_code == 409 and first["document_upload_token"] not in conflict.text
         link.expires_at = datetime.now(UTC) - timedelta(seconds=1)

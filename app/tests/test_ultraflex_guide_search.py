@@ -72,7 +72,7 @@ async def test_one_file_with_guide_and_search(staged_app, locale, path, guide): 
 
 def test_only_an_unambiguous_boolean_on_exact_localized_start_qualifies():
     assert not StartDraft.model_validate(START).guide_search_handoff
-    legacy = {**HANDOFF, "application_flow": None, "contact": {**START["contact"], "full_name": "Test Applicant"}}
+    legacy = {**HANDOFF, "application_flow": None, "contact": {**START["contact"], "full_name": "Avery Reed"}}
     assert not StartDraft.model_validate(legacy).guide_search_handoff
     for field in ("guide_source", "guide_search_handoff", "locale", "source_path", "verification_flow"):
         omitted = {k: v for k, v in HANDOFF.items() if k != field}

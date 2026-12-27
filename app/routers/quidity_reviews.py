@@ -36,6 +36,7 @@ from app.schemas.quidity_review import (
     ReviewRequest,
     Verification,
 )
+from app.schemas.quidity_submission import SafeValidationRoute
 from app.services import (
     application_profiles,
     application_programs,
@@ -59,7 +60,8 @@ def no_store(response: Response):
 
 
 public = APIRouter(
-    prefix="/public/working-capital", tags=["working-capital"], dependencies=[Depends(no_store)]
+    prefix="/public/working-capital", tags=["working-capital"], dependencies=[Depends(no_store)],
+    route_class=SafeValidationRoute,
 )
 admin = APIRouter(
     prefix="/admin/working-capital", tags=["working-capital"], dependencies=[Depends(no_store)]

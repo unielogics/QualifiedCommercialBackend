@@ -21,7 +21,7 @@ from app.tests.test_credit_requirement_sync import NOW, Rows, profile, pull, req
 
 def person(**changes):
     return ApplicationOwner(**{
-        "id": uuid4(), "profile_id": uuid4(), "first_name": "Pat", "last_name": "Owner",
+        "id": uuid4(), "profile_id": uuid4(), "first_name": "Pat", "last_name": "Rivera",
         "email": "pat@example.test", "phone": "+12025550123", "ownership_pct": 100,
         "credit_pull_id": uuid4(), "credit_pulled_at": NOW - timedelta(days=6),
         "credit_score": 720, "credit_summary": {"score_verified": True, "report_available": True},
@@ -184,7 +184,7 @@ async def test_old_consent_token_never_runs_another_pull_for_linked_source(monke
     db.get = AsyncMock(side_effect=[owner, prof])
     run = AsyncMock()
     monkeypatch.setattr(credit_pull_core, "run_soft_pull", run)
-    body = PublicFileOwnerConsentSubmit(fcra_consent=True, first_name="Pat", last_name="Owner", email="pat@example.com", phone="2025550123")
+    body = PublicFileOwnerConsentSubmit(fcra_consent=True, first_name="Pat", last_name="Rivera", email="pat@example.com", phone="2025550123")
     if stale:
         with pytest.raises(HTTPException) as error:
             await routes.submit_public_application_credit_consent("app.synthetic", body, db)

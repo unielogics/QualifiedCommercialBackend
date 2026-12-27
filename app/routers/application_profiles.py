@@ -248,6 +248,7 @@ from app.services import (
     mca_advances,
     merchant_processing,
     missing_item_automation,
+    person_names,
     pfs_schema,
     plaid_lifecycle,
     plaid_policy,
@@ -3400,6 +3401,18 @@ async def create_application_owner(
     return await profiles.owner_read_current(db, profile, row)
 
 
+def _validate_owner_name_edit(owner, patch: dict) -> None:
+    if {"first_name", "last_name"}.intersection(patch) and not person_names.is_person_name_pair(
+        patch.get("first_name", owner.first_name), patch.get("last_name", owner.last_name)
+    ):
+        raise HTTPException(422, "Enter the owner's real first and last name together.")
+
+
+def _require_named_owner(owner) -> None:
+    if not person_names.owner_has_person_name(owner):
+        raise HTTPException(422, "Correct the owner's first and last name before continuing.")
+
+
 @router.patch("/{profile_id}/owners/{owner_id}", response_model=FileOwnerRead)
 async def update_application_owner(
     profile_id: UUID,
@@ -3420,6 +3433,7 @@ async def update_application_owner(
     patch = payload.model_dump(exclude_unset=True)
     if not patch:
         return await profiles.owner_read_current(db, profile, owner)
+    _validate_owner_name_edit(owner, patch)
     if "email" in patch:
         patch["email"] = profiles.normalized_email(str(patch["email"]) if patch["email"] else None)
         await _assert_unique_email(db, profile, patch["email"], exclude_id=owner.id)
@@ -3514,12 +3528,13 @@ async def _mint_credit_invite(
     owner = next((row for row in current_owners if row.id == owner.id), None)
     if owner is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Owner not found")
+    _require_named_owner(owner)
     if owner.credit_pull_id is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "A credit report is already linked to this owner. Review or import the existing report instead of sending another authorization.")
     await arf_channel.require_profile_hosted_permission(db, profile, requested_fields=["credit_data"], capability="credit_pull")
     verification = await profiles.verification_state(db, profile)
     if not verification.ownership_complete:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"Ownership must total 100.00% before credit links are sent; current total is {verification.ownership_total:.2f}%")
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, " ".join(verification.ownership_blockers))
     if not owner.credit_required:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Credit authorization is required only for owners with 20% or more ownership")
     if not profiles.normalized_email(owner.email) or not profiles.normalized_phone(owner.phone):
@@ -3649,6 +3664,7 @@ async def list_owner_credit_candidates(
 
     profile = await profiles.load_profile(db, profile_id, user)
     owner = _application_owner_only(await _owner_for_profile(db, profile, owner_id))
+    _require_named_owner(owner)
     candidates = await credit_links.candidate_pulls(db, profile, owner)
     return [OwnerCreditCandidateRead(**candidate.read()) for candidate in candidates]
 
@@ -3666,7 +3682,7 @@ async def provider_credit_applicants(profile_id: UUID, owner_id: UUID, user: Cur
 
     _require_provider_catalog(user)
     profile = await profiles.load_profile(db, profile_id, user)
-    await _owner_for_profile(db, profile, owner_id)
+    _require_named_owner(await _owner_for_profile(db, profile, owner_id))
     if not 1 <= page <= 10000 or len(query) > 120:
         raise HTTPException(422, "Invalid search or page")
     try:
@@ -3683,7 +3699,7 @@ async def provider_existing_reports(profile_id: UUID, owner_id: UUID, applicant_
 
     _require_provider_catalog(user)
     profile = await profiles.load_profile(db, profile_id, user)
-    await _owner_for_profile(db, profile, owner_id)
+    _require_named_owner(await _owner_for_profile(db, profile, owner_id))
     try:
         rows, _ = await isoftpull_catalog.reports(applicant_id, pull_type)
         return {"items": rows}
@@ -3705,6 +3721,7 @@ async def link_provider_credit(profile_id: UUID, owner_id: UUID, payload: Provid
     _require_provider_catalog(user)
     profile = await profiles.load_profile(db, profile_id, user)
     owner = _application_owner_only(await _owner_for_profile(db, profile, owner_id))
+    _require_named_owner(owner)
     if payload.confirm_identity is not True:
         raise HTTPException(422, "Confirm that the report belongs to this owner and you are authorized to use it for this file")
     if not profile.client_id:
@@ -3757,6 +3774,7 @@ async def link_owner_credit(
 
     profile = await profiles.load_profile(db, profile_id, user)
     owner = _application_owner_only(await _owner_for_profile(db, profile, owner_id))
+    _require_named_owner(owner)
     pull = await db.get(CreditPull, payload.pull_id)
     if pull is None or not credit_links.is_completed(pull):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "That credit pull is not on record as completed")
@@ -3851,6 +3869,7 @@ async def public_application_credit_consent(
     token: str, db: AsyncSession = Depends(get_db)
 ) -> PublicFileOwnerConsentRead:
     owner = await _public_application_owner(db, token)
+    _require_named_owner(owner)
     profile = await db.get(ApplicationProfile, owner.profile_id)
     intake = await db.get(PublicUnderwritingIntake, profile.intake_id) if profile and profile.intake_id else None
     client = await db.get(Client, profile.client_id) if profile and profile.client_id else None
@@ -3922,7 +3941,7 @@ async def submit_public_application_credit_consent(
     last_name = payload.last_name.strip()
     email = profiles.normalized_email(str(payload.email))
     phone = profiles.normalized_phone(payload.phone)
-    if not first_name or not last_name or email is None or phone is None:
+    if not person_names.is_person_name_pair(first_name, last_name) or email is None or phone is None:
         await release()
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -4375,8 +4394,8 @@ async def public_room_update_application(
     except ValidationError as error:
         problems = "; ".join(f"{str(item['loc'][0]).replace('_', ' ')}: {item['msg']}" for item in error.errors())
         raise HTTPException(422, f"Correct the application information: {problems}") from error
-    if not values.full_name:
-        raise HTTPException(422, "Your full name is required to save the application.")
+    if not person_names.is_person_name(values.full_name):
+        raise HTTPException(422, "Enter your full personal name to save the application.")
     if payload.submit:
         client_room.require_passcode_setup(link)
         validate_submission(values, profile.vertical)
@@ -4468,6 +4487,7 @@ async def public_application_room_update_owner(
     _link, profile = await _public_application_room(db, token, payload.passcode, request)
     owner = await _owner_for_profile(db, profile, owner_id)
     patch = payload.owner.model_dump(exclude_unset=True)
+    _validate_owner_name_edit(owner, patch)
     if "email" in patch:
         patch["email"] = profiles.normalized_email(str(patch["email"]) if patch["email"] else None)
         await _assert_unique_email(db, profile, patch["email"], exclude_id=owner.id)
@@ -4531,10 +4551,7 @@ async def public_application_room_credit_invite(
     owner = await _owner_for_profile(db, profile, owner_id)
     verification = await profiles.verification_state(db, profile)
     if not verification.ownership_complete:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            f"Ownership must total 100.00% before credit links are sent; current total is {verification.ownership_total:.2f}%",
-        )
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, " ".join(verification.ownership_blockers))
     if not owner.credit_required:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Credit authorization is not required for this owner")
     if not profiles.normalized_email(owner.email) or not profiles.normalized_phone(owner.phone):

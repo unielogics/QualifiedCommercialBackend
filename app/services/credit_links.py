@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.enums import CreditPullStatus
 from app.models.application_profile import ApplicationOwner, ApplicationProfile
 from app.models.credit_pull import CreditPull
+from app.services.person_names import owner_has_person_name
 
 log = logging.getLogger(__name__)
 
@@ -140,7 +141,7 @@ def match_evidence(owner: Any, pull: Any, *, same_client: bool) -> dict[str, Any
     owner_email = (getattr(owner, "email", None) or "").strip().casefold()
     pull_email = (getattr(pull, "email", None) or "").strip().casefold()
     return {
-        "name_match": bool(owner_name) and owner_name == pull_name,
+        "name_match": owner_has_person_name(owner) and bool(owner_name) and owner_name == pull_name,
         "dob_match": (owner_dob == pull_dob) if owner_dob and pull_dob else None,
         "email_match": bool(owner_email and pull_email and owner_email == pull_email),
         "same_client": bool(same_client),
@@ -223,6 +224,8 @@ async def candidate_pulls(db: AsyncSession, profile: Any, owner: Any) -> list[Ca
     """Completed pulls that could be this owner's: on the file's client, or
     anywhere under the owner's exact name. Sorted most trustworthy first."""
 
+    if not owner_has_person_name(owner):
+        return []
     conditions = []
     if getattr(profile, "client_id", None):
         conditions.append(CreditPull.client_id == profile.client_id)

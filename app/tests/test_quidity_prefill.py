@@ -35,8 +35,8 @@ def two_owners(*, capture=None):
     data["owners"][0]["ownership_percentage"] = 60
     other = {
         **copy.deepcopy(data["owners"][0]),
-        "first_name": "Second",
-        "last_name": "Owner",
+        "first_name": "Morgan",
+        "last_name": "Lane",
         "ownership_percentage": 40,
         "email": "second@example.com",
     }
@@ -423,7 +423,7 @@ def test_known_secondary_identity_is_reused_server_side_without_reentry_or_brows
     saved["owners"][1]["date_of_birth"] = "1985-02-02"
     saved["owners"][1]["ssn"] = "987654321"
     candidate = prefill.Identifier(
-        prefill.person_key("Second", "Owner"),
+        prefill.person_key("Morgan", "Lane"),
         SecretStr("987654321"),
         prefill.metadata("document", "Current matched source"),
         {"file_id": str(uuid4()), "hash": "a" * 64},

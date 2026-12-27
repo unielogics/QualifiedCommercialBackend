@@ -26,8 +26,14 @@ from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
 from app.schemas.ultraflex_draft import DraftLoan, SaveDraft, StartDraft
 from app.services import application_profiles, business_profile, ultraflex_business_source
 from app.services import ultraflex_verification as verification
+from app.services.person_names import displayed_owner_names, is_person_name
 from app.services.pilot_campaign_attribution import file_campaign, google_search_labels
-from app.services.ultraflex_progress import GUIDE_KEY, PROGRESS_KEY, saved_steps
+from app.services.ultraflex_progress import (
+    GUIDE_KEY,
+    PROGRESS_KEY,
+    confirmed_applicant,
+    saved_steps,
+)
 from app.services.ultraflex_tax_id import read_tax_id
 
 PREFIX = "/public/small-business-loans/draft"
@@ -172,11 +178,26 @@ def require_applicant_banking_complete(draft):
 def require_applicant_confirmation(draft):
     if banking_first(draft):
         require_applicant_banking_complete(draft)
-        if not draft.verification.get("applicant") or not draft.applicant_role:
-            raise HTTPException(409, {
-                "code": "ultraflex_applicant_confirmation_required",
-                "message": "Confirm who is applying and their direct contact details before continuing.",
-            })
+        confirmed = confirmed_applicant(draft.verification) and draft.applicant_role
+    else:
+        confirmed = is_person_name(draft.full_name)
+    if not confirmed:
+        raise HTTPException(409, {
+            "code": "ultraflex_applicant_confirmation_required",
+            "message": "Confirm who is applying and their direct contact details before continuing.",
+        })
+
+
+def _public_owner(row):
+    # Keep identifiers and all other saved fields for correction in place.
+    result = dict(row)
+    names = displayed_owner_names(SimpleNamespace(
+        first_name=row.get("first_name"), last_name=row.get("last_name"),
+    ))
+    for field, value in zip(("first_name", "last_name"), names, strict=True):
+        if not value:
+            result.pop(field, None)
+    return result
 
 
 def public_state(draft):
@@ -211,18 +232,19 @@ def public_state(draft):
             banking_complete=bool(draft.verification.get("banking_complete")),
             bank_outcome=draft.verification.get("bank_outcome", "pending"),
         )
-        if applicant := draft.verification.get("applicant"):
+        if applicant := confirmed_applicant(draft.verification):
             flow["applicant"] = applicant
     return {
         **flow,
         **({"business_prefill": source} if source else {}),
         "revision": draft.revision, "stage": stage, "locale": draft.locale,
         "applicant_role": draft.applicant_role,
-        "contact": {"email": draft.email, "phone": draft.phone, "full_name": draft.full_name},
+        "contact": {"email": draft.email, "phone": draft.phone,
+                    "full_name": draft.full_name if is_person_name(draft.full_name) else None},
         "verification": contact_verification,
         "pin_configured": pin_ready, "banking_ready": contacts_ready and pin_ready,
         "business": business, "business_confirmed": business_confirmed,
-        "loan": draft.loan or {}, "owners": draft.owners or [],
+        "loan": draft.loan or {}, "owners": [_public_owner(row) for row in draft.owners or []],
     }
 
 

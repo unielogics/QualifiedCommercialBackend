@@ -162,6 +162,11 @@ class FinalApplication(BaseModel):
     notify_email: bool = False
     notify_sms: bool = Field(default=False, strict=True)
 
+    @model_validator(mode="after")
+    def require_person_names(self):
+        self.application.require_public_names()
+        return self
+
 
 class EnhancedRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")

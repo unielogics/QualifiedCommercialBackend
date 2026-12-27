@@ -346,11 +346,18 @@ async def test_transport_classifies_safe_errors_and_never_follows_redirects(monk
         await client.create_application({}, "fixed-key", "sandbox")
 
 
+def public_application(**changes):
+    data = application(**changes)
+    for person in (data["contact"], data["owners"][0]):
+        person.update(first_name="Avery", last_name="Reed")
+    return data
+
+
 def public_form(program="small_business_fast_working_capital"):
     data = {
         "program_key": program,
         "requested_amount": 25000,
-        "full_name": "Test Applicant",
+        "full_name": "Avery Reed",
         "business_name": "Synthetic Test Company",
         "email": "test@example.com",
         "phone": "2025550104",
@@ -361,7 +368,7 @@ def public_form(program="small_business_fast_working_capital"):
         "idempotency_key": str(uuid4()),
     }
     if program == "small_business_fast_working_capital":
-        capture = application()
+        capture = public_application()
         capture["loan"]["amount_requested"] = 50000
         data.update(requested_amount=50000, quidity_application=capture, quidity_consent=True)
     return data
@@ -469,7 +476,7 @@ async def test_public_submission_commits_file_and_ciphertext_before_provider_and
     activities = list(await db.scalars(select(Activity)))
     assert "123456789" not in json.dumps([a.payload for a in activities])
     owner = await db.scalar(select(ApplicationOwner))
-    assert owner.first_name == "Test" and owner.ownership_pct == 100
+    assert owner.first_name == "Avery" and owner.ownership_pct == 100
     assert (
         owner.dob is None
         and owner.street is None

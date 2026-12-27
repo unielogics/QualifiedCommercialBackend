@@ -21,7 +21,7 @@ from app.services.ultraflex_clock import decision_deadline, remaining_business_s
 from app.services.ultraflex_offer import read_report, record_visit
 from app.services.ultraflex_offer_labels import visit_key
 from app.services.ultraflex_progress import PROGRESS_KEY, STEPS, staff_progress
-from app.tests.test_quidity_submissions import application
+from app.tests.test_quidity_submissions import public_application
 from app.tests.test_ultraflex_sessions import (
     CONTACT,
     PIN,
@@ -134,8 +134,7 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
         assert pin.status_code == 200, pin.text
         assert pin.json()["banking_ready"]
         assert pin.json()["verification"]["email_verified"] is False
-        data = application()
-        data["contact"] = {"first_name": "Test", "last_name": "Applicant", "phone": "2025550104"}
+        data = public_application()
         data["loan"]["amount_requested"] = 75000
         revision = pin.json()["revision"]
         if guide_search:
@@ -143,7 +142,7 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
             screen = await client.post(f"{URL}/bank-screen", json={"operating_account_key": None})
             assert screen.status_code == 200 and screen.json()["can_continue"]
             applicant = await client.patch(URL, json={"revision": revision, "applicant": {
-                "first_name": "Test", "last_name": "Applicant", "confirm_contact": True, "role": "owner",
+                "first_name": "Avery", "last_name": "Reed", "confirm_contact": True, "role": "owner",
             }})
             assert applicant.status_code == 200, applicant.text
             revision = applicant.json()["revision"]
@@ -266,7 +265,7 @@ async def test_representative_resumes_same_file_without_submitting_as_owner(stag
         pin = await resumed_client.post(f"{URL}/pin", json={"pin": PIN})
         assert pin.status_code == 200, pin.text
 
-        data = application()
+        data = public_application()
         rejected = await resumed_client.post(f"{URL}/submit", json={
             "revision": pin.json()["revision"], "application": data, "owner_ids": [str(uuid4())],
             "quidity_environment": "sandbox", "credit_consent": True, "quidity_consent": True,

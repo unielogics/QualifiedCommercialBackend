@@ -8,7 +8,7 @@ from decimal import Decimal
 from fastapi import HTTPException
 
 from app.schemas.client_application import ClientApplicationFields, ClientApplicationRead
-from app.services import business_profile, funding_requests
+from app.services import business_profile, funding_requests, person_names
 
 
 def funding_need_editable(intake, profile) -> bool:
@@ -38,7 +38,7 @@ def read_application(intake, profile) -> ClientApplicationRead:
     # show those answers for correction instead of validating them as new input.
     return ClientApplicationRead.model_construct(
         vertical=profile.vertical,
-        full_name=intake.full_name or None,
+        full_name=intake.full_name if person_names.is_person_name(intake.full_name) else None,
         email=intake.email or None,
         phone=intake.phone,
         business_name=intake.business_name,
@@ -167,8 +167,9 @@ def sync_seeded_owner(owner, previous: ClientApplicationRead, values: ClientAppl
     if not owner.is_primary or not matches_seed or owner.has_invite or owner.credit_complete or getattr(owner, "credit_pull_id", None):
         return
     parts = values.full_name.strip().split(None, 1)
-    owner.first_name = parts[0][:80]
-    owner.last_name = (parts[1] if len(parts) > 1 else "Unknown")[:80]
+    if len(parts) != 2 or not person_names.is_person_name_pair(*parts) or max(map(len, parts)) > 80:
+        return
+    owner.first_name, owner.last_name = parts
     if (owner.email or "") == (previous.email or ""):
         owner.email = str(values.email).lower() if values.email else None
     if (owner.phone or "") == (previous.phone or ""):

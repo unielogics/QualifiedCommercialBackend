@@ -20,6 +20,8 @@ from pydantic import (
     model_validator,
 )
 
+from app.services.person_names import is_person_name_pair
+
 EntityType = Literal["sole_proprietorship", "partnership", "corporation", "llc"]
 Purpose = Literal[
     "purchase_inventory",
@@ -225,6 +227,14 @@ class QuidityCapture(StrictModel):
     loan: Loan
     owners: list[CapturedOwner] = Field(min_length=1, max_length=25)
     sole_twenty_percent_owner: bool | None = None
+
+    def require_public_names(self) -> None:
+        # Only incoming applications use this check. Existing encrypted captures
+        # must remain readable so staff can review and correct old records.
+        if not is_person_name_pair(self.contact.first_name, self.contact.last_name):
+            raise ValueError("Enter the contact’s first and last names.")
+        if any(not is_person_name_pair(owner.first_name, owner.last_name) for owner in self.owners):
+            raise ValueError("Enter each owner’s first and last names.")
 
     @model_validator(mode="after")
     def complete_ownership(self):

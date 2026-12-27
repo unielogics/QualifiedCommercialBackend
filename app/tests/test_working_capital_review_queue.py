@@ -20,7 +20,7 @@ def sample(**changes):
         **{
             "idempotency_key": uuid4(),
             "business_name": "Sample Supply Co",
-            "full_name": "Example Applicant",
+            "full_name": "Avery Reed",
             "email": "owner@example.com",
             "phone": "2025550160",
             "years_in_business": 7,

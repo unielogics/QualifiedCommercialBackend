@@ -191,8 +191,8 @@ def test_no_duplicate_email_credit_or_false_submission():
         sms_verified_at=None, pin_configured_at=datetime.now(UTC), room_link_id=uuid4(),
         submitted_at=None, business={"confirmed": True}, applicant_role="representative",
         verification={"flow": "sms_first", "sms_fallback": True, "application_flow": "banking_first",
-                      "applicant": {"first_name": "Tester"}, "bank_outcome": "not_matched", "banking_complete": True},
-        owners=[{**START["contact"], "first_name": "Test", "last_name": "Owner", "ownership_percentage": 99}],
+                      "applicant": {"first_name": "Avery", "last_name": "Reed"}, "bank_outcome": "not_matched", "banking_complete": True},
+        owners=[{**START["contact"], "first_name": "Morgan", "last_name": "Lane", "ownership_percentage": 99}],
         loan={"amount_requested": 50000, "annual_revenue": 120000, "use_of_funds": ["expansion"], "purpose": "expansion"},
     )
     assert saved_steps(draft, {}) == ["contact", "business", "verification", "pin", "applicant", "loan"]

@@ -18,7 +18,7 @@ from typing import Any
 from sqlalchemy import select
 
 from app.models.credit_pull import CreditPull
-from app.services import credit_links
+from app.services import credit_links, person_names
 
 REQUIREMENT_KEY = "guarantor_credit_review"
 
@@ -61,7 +61,7 @@ def owner_review_fingerprint(owner: Any) -> str:
 
 def owner_review_blockers(owner: Any, owners: list) -> list[str]:
     blockers = []
-    if not str(getattr(owner, "first_name", "") or "").strip() or not str(getattr(owner, "last_name", "") or "").strip():
+    if not person_names.owner_has_person_name(owner):
         blockers.append("Enter the owner's first and last name before confirming the imported record")
     if _percent(owner) is None:
         blockers.append("Enter the owner's actual ownership percentage before confirming the imported record")
@@ -244,6 +244,9 @@ def _owner_report(
         "owner_review_fingerprint": owner_review_fingerprint(owner),
         "ownership_pct": float(owner.ownership_pct) if _percent(owner) is not None else None,
     }
+    if not person_names.owner_has_person_name(owner):
+        row.update(status="needs_review", reason="Correct this owner's first and last name before reviewing credit")
+        return row
     if pull is None:
         if owner.credit_pull_id:
             row.update(
@@ -400,6 +403,8 @@ def collection_snapshot(
             < Decimal("0.005")
         )
         required = [row for row in active if (_percent(row) or Decimal(0)) >= 20]
+    if not all(person_names.owner_has_person_name(owner) for owner in (required if scope else active)):
+        ownership_complete = False
     days = getattr(requirement, "expiration_days", None)
     required_model = _required_score_model(requirement, policy_context)
     minimum, policy_blockers = _required_minimum(requirement, policy_context)

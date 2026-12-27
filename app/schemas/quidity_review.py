@@ -1,9 +1,10 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import UUID4, BaseModel, ConfigDict, EmailStr, Field, StrictBool
+from pydantic import UUID4, BaseModel, ConfigDict, EmailStr, Field, StrictBool, field_validator
 
 from app.schemas.phone import RequiredPhone
+from app.services.person_names import is_person_name
 
 ActivityFlag = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,79}$")]
 
@@ -46,6 +47,13 @@ class ReviewRequest(ReviewFacts):
     locale: Literal["en", "es"] = "en"
     email_consent: Literal[True]
     sms_consent: StrictBool = False
+
+    @field_validator("full_name")
+    @classmethod
+    def contact_name(cls, value):
+        if not is_person_name(value):
+            raise ValueError("Enter the contact’s personal name.")
+        return value
 
 
 class FromProfile(BaseModel):

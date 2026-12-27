@@ -72,7 +72,7 @@ from app.schemas.application_profile import (
     UnlockedCopyRequestStateRead,
 )
 from app.scoping import scope_client_query, scope_loan_query
-from app.services import locked_file_requests, plaid_policy, provenance
+from app.services import locked_file_requests, person_names, plaid_policy, provenance
 from app.services.bucket_evidence import (
     analysis_usability,
     classifications_for_requested_doc,
@@ -1047,11 +1047,7 @@ async def _seed_primary_owner(
     *,
     intake: PublicUnderwritingIntake | None = None,
 ) -> None:
-    """One owner at 100%, flagged for review, so the file has somebody on it.
-
-    The credit flow needs an owner row to authorize against; this is a starting
-    point the client corrects, not an assertion that they own all of it.
-    """
+    """Suggest a named contact for review only where intake supports seeding."""
     if getattr(profile, "funding_category", None) == "merchant_services":
         return
     if profile.dealer_id is not None or (intake is not None and getattr(intake, "client_contact_suppressed", False)):
@@ -1068,22 +1064,30 @@ async def _seed_primary_owner(
     )
     if count:
         return
-    client = await db.get(Client, profile.client_id) if profile.client_id else None
     if intake is None and profile.intake_id:
         intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
-    if intake is not None and getattr(intake, "client_contact_suppressed", False):
-        # A professional's referral contact is not a borrower or guarantor.
-        # Keep ownership unknown until the actual owners are explicitly entered.
+    if intake is not None and (
+        getattr(intake, "client_contact_suppressed", False)
+        or (getattr(intake, "intake_state", None) or {}).get("experience_mode") == "ultraflex_staged"
+    ):
+        # Opening a file later must respect the same boundary as draft creation.
+        # UltraFlex contacts may be representatives. Its submitted roster owns
+        # the owner IDs, roles and percentages, even after contact verification.
         return
+    client = await db.get(Client, profile.client_id) if profile.client_id else None
     name = (intake.full_name if intake else None) or (client.name if client else "")
-    if not name:
+    if not person_names.is_person_name(name):
         return
     first, last = _split_name(name)
+    if not person_names.is_person_name_pair(first, last) or max(len(first), len(last)) > 80:
+        return
+    if name.strip().casefold() == (getattr(intake, "business_name", None) or "").strip().casefold():
+        return
     db.add(
         ApplicationOwner(
             profile_id=profile.id,
-            first_name=(first or "Owner")[:80],
-            last_name=(last or "Unknown")[:80],
+            first_name=first,
+            last_name=last,
             email=normalized_email((intake.email if intake else None) or (client.email if client else None)),
             phone=(intake.phone if intake else None) or (client.phone if client else None),
             ownership_pct=Decimal("100.00"),
@@ -1320,11 +1324,12 @@ def owner_read(owner: ApplicationOwner | DealerOwner, *, include_credit_risk: bo
     current_score = collection.get("score") if collection else None
     if collection:
         attention = None if collection.get("status") == "collected" else collection.get("reason")
+    first, last = person_names.displayed_owner_names(owner)
     return FileOwnerRead(
         id=owner.id,
-        full_name=owner.full_name,
-        first_name=owner.first_name,
-        last_name=owner.last_name,
+        full_name=f"{first} {last}" if first and last else "",
+        first_name=first,
+        last_name=last,
         email=owner.email,
         phone=owner.phone,
         ownership_pct=float(owner.ownership_pct) if owner.ownership_pct is not None else None,
@@ -1466,7 +1471,9 @@ async def verification_state(
 
     credit_collections = await current_owner_collections(db, owners)
     total = round(sum(float(owner.ownership_pct or 0) for owner in owners), 2)
-    ownership_complete = bool(owners) and abs(total - 100.0) < 0.005
+    allocated = bool(owners) and abs(total - 100.0) < 0.005
+    invalid_names = any(not person_names.owner_has_person_name(owner) for owner in owners)
+    ownership_complete = allocated and not invalid_names
     required = [owner for owner in owners if owner.credit_required]
     missing_contact = [owner for owner in required if not owner.credit_contact_complete]
     pending = [owner for owner in required if credit_collections.get(str(owner.id), {}).get("status") != "collected"]
@@ -1483,11 +1490,15 @@ async def verification_state(
     ownership_blockers: list[str] = []
     if not owners:
         ownership_blockers.append("Add at least one owner")
-    if not ownership_complete:
+    if not allocated:
         ownership_blockers.append(f"Ownership must total 100.00% (currently {total:.2f}%)")
+    if invalid_names:
+        ownership_blockers.append("Enter each owner's actual first and last name before continuing")
+    if any(getattr(owner, "backfill_needs_review", False) for owner in owners):
+        ownership_blockers.append("Confirm imported owner details and ownership percentages")
     if missing_contact:
         ownership_blockers.append("Every 20%+ owner needs a personal email and valid phone")
-    ready_step_2 = ownership_complete and not missing_contact
+    ready_step_2 = not ownership_blockers
     credit_blockers: list[str] = []
     if pending:
         credit_blockers.append(f"{len(pending)} required owner credit report(s) not yet collected or needing review")
@@ -1523,7 +1534,8 @@ async def verification_state(
         bank_connection_count=len(active_banks),
         bank_statement_months=len(evidence_months),
         credit_returned=not pending,
-        owner_credit_complete=ready_step_2 and not pending,
+        # An existing report remains collected while a named import awaits review.
+        owner_credit_complete=ownership_complete and not missing_contact and not pending,
         business_banking_complete=banking_complete,
         evidence_complete=evidence.review_file_count > 0 and not evidence.blockers,
         ready_for_step_2=ready_step_2,

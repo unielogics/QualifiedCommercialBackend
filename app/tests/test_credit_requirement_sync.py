@@ -24,7 +24,7 @@ def owner(**changes):
         **{
             "id": uuid4(),
             "first_name": "Pat",
-            "last_name": "Owner",
+            "last_name": "Rivera",
             "ownership_pct": 100,
             "dob": date(1980, 1, 1),
             "email": "pat@example.test",

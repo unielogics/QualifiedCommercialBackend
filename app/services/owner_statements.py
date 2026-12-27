@@ -48,6 +48,8 @@ from uuid import UUID, uuid4
 from fastapi import HTTPException, status
 from sqlalchemy import select
 
+from app.services.person_names import owner_has_person_name
+
 KIND = "pfs"
 REQUIREMENT_KEY = "owner_personal_financial_statement"
 LABEL = "Personal financial statement"
@@ -238,6 +240,8 @@ def owner_pct(owner: Any) -> Decimal | None:
 
 
 def owner_name(owner: Any) -> str:
+    if not owner_has_person_name(owner):
+        return ""
     return " ".join(
         part for part in (str(getattr(owner, "first_name", "") or "").strip(), str(getattr(owner, "last_name", "") or "").strip()) if part
     )
@@ -1447,12 +1451,18 @@ async def _owner_or_404(db: Any, profile: Any, owner_id: UUID) -> Any:
     return owner
 
 
+def _require_person(owner: Any) -> None:
+    if not owner_has_person_name(owner):
+        raise HTTPException(422, "Correct the owner's first and last name before requesting a personal statement.")
+
+
 async def _start(db: Any, profile: Any, owner: Any, *, actor: Any = None) -> Any:
     """A new, empty statement for one owner, prefilled with their own details."""
     from app.models.financial_form_version import FinancialFormDraft, FinancialFormFamily
     from app.services import financial_statements, pfs_schema
     from app.services import financial_workspace as workspace
 
+    _require_person(owner)
     name = owner_name(owner)
     family_id = uuid4()
     identity = {"subject": name or "applicant", "owner_ids": [str(owner.id)]}
@@ -1581,6 +1591,7 @@ async def mint_link(db: Any, profile: Any, owner: Any, *, user: Any, label: str,
     """
     from app.services import financial_statements
 
+    _require_person(owner)
     await ask_for_file(db, profile, user=user)
     family = await statement_for(db, profile, owner, actor=user)
     pointer = (family.identity or {}).get("statement_id")
@@ -1665,6 +1676,7 @@ async def email_link(db: Any, profile: Any, owner: Any, *, user: Any, slot: Any 
     from app.services.application_programs import email_is_suppressed
     from app.services.email.user_mailer import send_as_user
 
+    _require_person(owner)
     if getattr(profile, "primary_bucket_id", None) is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "This file has no document room to request into")
     recipient = profiles.normalized_email(getattr(owner, "email", None))

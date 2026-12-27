@@ -9,6 +9,7 @@ from app.models.bucket import BucketFile, BucketRequestedDocument
 from app.models.ultraflex_draft import UltraFlexDraft
 from app.schemas.ultraflex_draft import known_guide
 from app.services import ultraflex_verification as verification
+from app.services.person_names import is_person_name, is_person_name_pair
 from app.services.pilot_campaign_attribution import google_search_labels
 
 PROGRESS_KEY = "ultraflex_draft_progress"
@@ -42,6 +43,14 @@ def without_staff_metadata(state):
     return shared
 
 
+def confirmed_applicant(verification_state):
+    """A legacy product label cannot serve as the applicant confirmation."""
+    applicant = verification_state.get("applicant")
+    if isinstance(applicant, dict) and is_person_name_pair(applicant.get("first_name"), applicant.get("last_name")):
+        return applicant
+    return None
+
+
 def _complete_roster(owners):
     """A contact roster only. Private identity, licenses and consent are separate gates."""
     if not owners or len(owners) > 25:
@@ -49,7 +58,9 @@ def _complete_roster(owners):
     emails = set()
     total = Decimal(0)
     for owner in owners:
-        if not all(owner.get(key) for key in ("first_name", "last_name", "phone", "email")):
+        if not owner.get("phone") or not owner.get("email"):
+            return False
+        if not is_person_name_pair(owner.get("first_name"), owner.get("last_name")):
             return False
         emails.add(owner["email"].casefold())
         percentage = Decimal(str(owner.get("ownership_percentage")))
@@ -69,12 +80,12 @@ def saved_steps(draft, intake_state):
     else:
         verified = draft.email_verified_at and draft.sms_verified_at
     if verification_state.get("application_flow") == "banking_first":
-        applicant = verification_state.get("applicant") and draft.applicant_role
+        applicant = confirmed_applicant(verification_state) and draft.applicant_role
         banking = verification_state.get("banking_complete") and verification_state.get("bank_outcome") in (
             "prequalified", "review_needed",
         )
     else:
-        applicant = draft.full_name and draft.applicant_role
+        applicant = is_person_name(draft.full_name) and draft.applicant_role
         case = intake_state.get("ultraflex_application") or {}
         assessment = (case.get("evidence") or {}).get("assessment") or {}
         choices = [c for c in assessment.get("account_choices") or [] if c.get("verified") and c.get("key")]
@@ -153,7 +164,7 @@ async def staff_progress(db, intakes):
         d = UltraFlexDraft
         drafts = await db.execute(select(
             d.intake_id, d.bucket_id, d.submitted_at, (d.email != "").label("email"),
-            (d.phone != "").label("phone"), d.applicant_role, (d.full_name != "").label("full_name"),
+            (d.phone != "").label("phone"), d.applicant_role, d.full_name,
             d.verification, d.email_verified_at, d.sms_verified_at,
             d.room_link_id, d.pin_configured_at, d.business, d.owners, d.loan,
         ).where(d.intake_id.in_(historical)))
