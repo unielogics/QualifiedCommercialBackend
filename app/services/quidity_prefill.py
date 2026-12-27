@@ -46,6 +46,8 @@ def person_key(first, last):
 
 def person_matches(first, last, observed):
     # A middle name may be printed, but both given name and surname must agree.
+    if not is_person_name_pair(first, last):
+        return False
     expected = person_key(first, last).split()
     found = person_key(observed, "").split()
     return bool(
