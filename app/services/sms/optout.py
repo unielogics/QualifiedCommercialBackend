@@ -19,7 +19,7 @@ have gone is recoverable, and sending one to a person who said stop is not.
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -61,7 +61,7 @@ async def is_opted_out(db: AsyncSession, phone_e164: str) -> bool:
         ).scalar_one_or_none()
         return row is not None
     except Exception:  # noqa: BLE001
-        log.exception("sms opt-out lookup failed for %s — refusing the send", phone_e164)
+        log.error("SMS opt-out lookup failed, refusing send")
         return True
 
 
@@ -78,6 +78,10 @@ async def record_opt_out(
     Also revokes any dealer consent grants the number holds, so the two records
     cannot disagree about whether the person is reachable.
     """
+    from app.services.concierge.state import lock_recipient, suppress_phone
+
+    if isinstance(db, AsyncSession):
+        await lock_recipient(db, phone_e164)
     row = (
         await db.execute(select(SmsOptOut).where(SmsOptOut.phone_e164 == phone_e164))
     ).scalar_one_or_none()
@@ -114,12 +118,14 @@ async def record_opt_out(
 
             await sms_consent_svc.revoke(db, phone_e164=phone_e164, reason=reason)
     except Exception:  # noqa: BLE001
-        log.exception(
-            "opt-out recorded for %s but dealer consent revoke failed — "
-            "suppression stands, grants may be stale",
-            phone_e164,
-        )
-    log.info("sms opt-out recorded phone=%s source=%s", phone_e164, source)
+        log.error("Opt-out recorded but dealer consent revoke failed")
+    if isinstance(db, AsyncSession):
+        try:
+            async with db.begin_nested():
+                await suppress_phone(db, phone_e164)
+        except Exception:
+            log.error("Opt-out recorded, concierge cancellation needs reconciliation")
+    log.info("SMS opt-out recorded")
     return row
 
 
@@ -141,9 +147,9 @@ async def clear_opt_out(
     ).scalar_one_or_none()
     if row is None:
         return False
-    row.cleared_at = datetime.now(timezone.utc)
+    row.cleared_at = datetime.now(UTC)
     if note:
         row.note = note
     await db.flush()
-    log.info("sms opt-out cleared phone=%s", phone_e164)
+    log.info("SMS opt-out cleared")
     return True
