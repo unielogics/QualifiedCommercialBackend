@@ -29,7 +29,7 @@ Valid locale values are `en` and `es`. A visit can use an empty campaign object 
 
 Search uses the same four approved labels for direct and offer traffic. A direct Search application with no matching receipt stays in the existing file-created report. Only a matched visit and the exact four Search labels plus `offer_visit_id` on initial creation link a Search start to the offer report. Search and Performance Max keep separate spend and conversion counts. Never add the offer totals to the file-created totals.
 
-Direct Search and guide starts retain the existing approved ad metadata in the staff acquisition view. Additional fields disqualify a Search receipt from the offer cohort. The isolated relay accepts only the four campaign labels or an empty object. Existing www and apex Performance Max and Meta receipts can include the previously approved ad metadata, which must match the original file exactly. None of those fields are accepted on the isolated relay.
+Direct Search and guide starts retain the existing approved ad metadata in the staff acquisition view. A Search visit is rejected on www and apex regardless of the relay flag. Only the enabled isolated relay can submit a Search visit. When the relay is disabled, new Search starts ignore `offer_visit_id`, even if the visit arrived before rollback. Existing linked cohorts remain reportable. Additional fields disqualify a Search receipt from the offer cohort. The isolated relay accepts only the four campaign labels or an empty object. Existing www and apex Performance Max and Meta receipts can include the previously approved ad metadata, which must match the original file exactly. None of those fields are accepted on the isolated relay.
 
 ### Optional QC offers relay
 

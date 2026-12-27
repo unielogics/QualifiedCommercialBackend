@@ -117,7 +117,9 @@ def _matches(key: Cohort, stored: dict, landing: dict) -> bool:
         tags["utm_source"] = stored["offer_source"]
     # The public ad identifiers are hints only. They never establish a link
     # without a matching receipt or alter the historical four-field grouping.
-    return _cohort(tags) == key and stored.get("ad_metadata", {}) == safe_ad_metadata(landing, key[0])
+    return _cohort(tags) == key and stored.get("ad_metadata", {}) == safe_ad_metadata(
+        landing, key[0]
+    )
 
 
 def _query(period: FileOverviewPeriod):
@@ -223,7 +225,9 @@ async def read_report(
         if not row.file or row.file in files or not isinstance(row.attribution, dict):
             continue
         elapsed = row.started.replace(tzinfo=row.started.tzinfo or UTC) - landed
-        if not (-RACE <= elapsed < WINDOW) or not _matches(key, row.attribution, row.receipt["labels"]):
+        if not (-RACE <= elapsed < WINDOW) or not _matches(
+            key, row.attribution, row.receipt["labels"]
+        ):
             continue
         files.add(row.file)
         counts[key]["application_starts"] += 1

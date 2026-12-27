@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from uuid import UUID, uuid5
 
+from app.config import get_settings
 from app.services.pilot_campaign_attribution import safe_ad_metadata, ultraflex_attribution
 
 FIELDS = ("utm_source", "utm_medium", "utm_campaign", "utm_content")
@@ -50,7 +51,10 @@ def initial_campaign(value: object) -> dict[str, str]:
     tags = offer_labels(value)
     # Preserve direct Search metadata. Only the exact four-label website
     # handoff can claim a Search receipt. The ledger verifies time and tuple.
-    if tags.get("utm_campaign") == "ultraflex_search" and set(value) != {*FIELDS, "offer_visit_id"}:
+    if tags.get("utm_campaign") == "ultraflex_search" and (
+        set(value) != {*FIELDS, "offer_visit_id"}
+        or not get_settings().ultraflex_offer_relay_enabled
+    ):
         return tags
     if tags.get("utm_source") in PLACEMENTS:
         tags["offer_source"] = tags["utm_source"]

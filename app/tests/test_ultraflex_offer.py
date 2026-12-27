@@ -17,6 +17,7 @@ from app.models.activity import Activity
 from app.models.payments import ActualFundingConfirmation
 from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
 from app.routers import ultraflex_offer as api
+from app.services import ultraflex_offer_labels
 from app.services.activity_log import INTERNAL_ONLY, kind_visibility
 from app.services.file_overview import reporting_period
 from app.services.pilot_campaign_attribution import intake_pilot_tags
@@ -82,6 +83,7 @@ async def setup_offer(staged_app, monkeypatch):
         ultraflex_offer_relay_enabled=False,
     )
     monkeypatch.setattr(api, "get_settings", lambda: settings)
+    monkeypatch.setattr(ultraflex_offer_labels, "get_settings", lambda: settings)
     api._recent.clear()
     user = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
     app.dependency_overrides[get_current_user] = lambda: user
@@ -108,14 +110,17 @@ def start_body(visit):
 
 @pytest.mark.parametrize("tags", [FB, IG, META, GOOGLE, SEARCH, {}])
 async def test_visit_replay_protected_resume_and_private_report(setup_offer, tags):
-    app, db, deliveries, _, _ = setup_offer
+    app, db, deliveries, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = tags == SEARCH
+    headers = {"origin": RELAY if tags == SEARCH else ORIGIN}
     visit = entry(tags, "es")
     async with browser(app) as client, browser(app) as second:
-        sent = await client.post(VISITS, json=visit)
+        sent = await client.post(VISITS, json=visit, headers=headers)
         assert sent.status_code == 204 and not sent.content
         assert "no-store" in sent.headers["cache-control"] and "set-cookie" not in sent.headers
         for update in ({}, {"locale": "en"}, {"campaign_attribution": IG}):
-            assert (await client.post(VISITS, json=visit | update)).status_code == 204
+            replay = await client.post(VISITS, json=visit | update, headers=headers)
+            assert replay.status_code == 204
         recorded = (await db.scalars(select(Activity).where(Activity.kind == VISIT))).one()
         assert recorded.id == visit_key(visit["visit_id"])
         assert recorded.payload == {"locale": "es", "labels": tags}
@@ -137,7 +142,7 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         assert before["apply_clicks"] == 0
         click = {"visit_id": visit["visit_id"]}
         for _ in range(2):
-            result = await client.post(CLICKS, json=click)
+            result = await client.post(CLICKS, json=click, headers=headers)
             assert result.status_code == 204 and not result.content
             assert (
                 "no-store" in result.headers["cache-control"] and "set-cookie" not in result.headers
@@ -187,9 +192,24 @@ async def test_visit_replay_protected_resume_and_private_report(setup_offer, tag
         assert result["cost_per_application_start_usd"] is result["spend_usd"] is None
 
 
-@pytest.mark.parametrize("kind", ["direct", "invalid", "mismatched", "extra", "direct_ad"])
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_search_visit_requires_isolated_relay_even_when_enabled(setup_offer, enabled):
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = enabled
+    async with browser(app) as client:
+        for origin in (ORIGIN, "https://www.qualifiedcommercial.com"):
+            for tags in (SEARCH, SEARCH | {"ad_id": "999888777"}):
+                result = await client.post(VISITS, json=entry(tags), headers={"origin": origin})
+                assert result.status_code == 422 and "999888777" not in result.text
+        assert await db.scalar(select(func.count()).select_from(Activity)) == 0
+
+
+@pytest.mark.parametrize(
+    "kind", ["direct", "invalid", "mismatched", "extra", "direct_ad", "disabled"]
+)
 async def test_direct_search_survives_without_a_matching_clean_receipt(setup_offer, kind):
-    app, db, *_ = setup_offer
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = True
     visit = entry(GOOGLE if kind == "mismatched" else SEARCH)
     body = start_body(visit)
     tags = body["campaign_attribution"] = dict(SEARCH)
@@ -200,7 +220,8 @@ async def test_direct_search_survives_without_a_matching_clean_receipt(setup_off
     if kind == "direct_ad":
         tags["ad_id"] = "999888777"
     async with browser(app) as client:
-        assert (await client.post(VISITS, json=visit)).status_code == 204
+        assert (await client.post(VISITS, json=visit, headers={"origin": RELAY})).status_code == 204
+        settings.ultraflex_offer_relay_enabled = kind != "disabled"
         assert (await client.post(f"{URL}/start", json=body)).status_code == 200
     intake = (await db.scalars(select(Intake))).one()
     expected = {"page": "/ultraflex", **SEARCH}
@@ -657,6 +678,7 @@ async def test_search_spend_and_milestones_exclude_direct_pmax_and_unlinked_file
     setup_offer, tmp_path
 ):
     app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = True
     first = await landing(db, SEARCH)
     second = await landing(db, SEARCH)
     pmax = await landing(db, GOOGLE)
@@ -670,6 +692,8 @@ async def test_search_spend_and_milestones_exclude_direct_pmax_and_unlinked_file
     await staged_file(db, first, SEARCH, submitted=True, stamp=STAMP + timedelta(minutes=30))
     await staged_file(db, None, SEARCH, submitted=True)
     await db.commit()
+    # A rollback blocks new Search receipts without erasing earlier cohorts.
+    settings.ultraflex_offer_relay_enabled = False
     snapshot = tmp_path / "spend.csv"
     snapshot.write_text(CSV + line(SEARCH) + line(GOOGLE, amount="1.25"), encoding="utf-8")
     settings.ultraflex_offer_spend_csv = str(snapshot)
@@ -733,7 +757,8 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
         request,
     )
 
-    app, db, *_ = setup_offer
+    app, db, _, settings, _ = setup_offer
+    settings.ultraflex_offer_relay_enabled = tags == SEARCH
     await db.run_sync(migrate)
     loans._STARTS.clear()
     monkeypatch.setattr(loans, "get_settings", lambda: SimpleNamespace(quidity_public_enabled=True))
@@ -746,7 +771,8 @@ async def test_first_legacy_receipt_is_only_start_and_submission_no_vendor_metad
     ad_fields = {"adset_id": "562898", "ad_id": "778899001122334455"}
     visit = entry(tags | ad_fields if tags == IG else tags, "es")
     async with browser(app) as client:
-        assert (await client.post(VISITS, json=visit)).status_code == 204
+        headers = {"origin": RELAY if tags == SEARCH else ORIGIN}
+        assert (await client.post(VISITS, json=visit, headers=headers)).status_code == 204
     payload = form(
         campaign_attribution=start_body(visit)["campaign_attribution"],
         quidity_application=fast_capital_capture(),

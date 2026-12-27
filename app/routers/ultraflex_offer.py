@@ -98,9 +98,11 @@ async def _validated_receipt(
             raise ValueError
         # Optional ad metadata on existing www routes is outside the offers
         # relay contract. Never accept identifiers on the isolated host.
-        if (origins[0] == _RELAY or tags.get("utm_campaign") == "ultraflex_search") and (
-            tags.keys() - set(FIELDS)
-        ):
+        if origins[0] == _RELAY:
+            if tags.keys() - set(FIELDS):
+                raise ValueError
+        elif tags.get("utm_campaign") == "ultraflex_search":
+            # Search is direct-only outside the explicitly enabled relay.
             raise ValueError
     except (ValueError, RecursionError):
         raise HTTPException(422, "Invalid visit.", headers=_NO_STORE) from None
