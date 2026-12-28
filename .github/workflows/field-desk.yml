@@ -8,7 +8,7 @@ on:
       - app/routers/small_business_loans.py
       - app/services/ultraflex_progress.py
       - app/tests/test_field_desk*.py
-      - alembic/versions/0346_field_desk_handoffs.py
+      - alembic/versions/0347_field_desk_handoffs.py
       - .github/workflows/field-desk.yml
   workflow_dispatch:
 permissions:

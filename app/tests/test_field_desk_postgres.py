@@ -34,7 +34,7 @@ def schema(connection):
         sa.Table(model.__tablename__, metadata, *(sa.Column(c.name, c.type, primary_key=c.primary_key,
                  server_default=c.server_default) for c in model.__table__.columns))
     metadata.create_all(connection)
-    migration = runpy.run_path(str(Path(__file__).resolve().parents[2] / "alembic/versions/0346_field_desk_handoffs.py"))
+    migration = runpy.run_path(str(Path(__file__).resolve().parents[2] / "alembic/versions/0347_field_desk_handoffs.py"))
     with Operations.context(MigrationContext.configure(connection)):
         migration["upgrade"]()
         assert FieldDeskHandoff.__tablename__ in sa.inspect(connection).get_table_names()
