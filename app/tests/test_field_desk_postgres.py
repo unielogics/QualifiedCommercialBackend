@@ -21,6 +21,7 @@ from app.models.dealer_prospect import DealerProspect, DealerProspectActivity
 from app.models.field_desk_handoff import FieldDeskHandoff
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
+from app.models.user_access import UserProductAccess
 from app.tests.test_concierge_postgres import socket_dir  # noqa: F401
 
 pytestmark = pytest.mark.skipif(os.getenv("QC_TEST_PRIVATE_POSTGRES") != "1", reason="private PostgreSQL disabled")
@@ -28,7 +29,7 @@ pytestmark = pytest.mark.skipif(os.getenv("QC_TEST_PRIVATE_POSTGRES") != "1", re
 
 def schema(connection):
     metadata = sa.MetaData()
-    for model in (User, DealerProspect, DealerProspectActivity, DealerRepCompany,
+    for model in (User, UserProductAccess, DealerProspect, DealerProspectActivity, DealerRepCompany,
                   DealerRepContact, DealerRepContactAssignment, PublicUnderwritingIntake):
         sa.Table(model.__tablename__, metadata, *(sa.Column(c.name, c.type, primary_key=c.primary_key,
                  server_default=c.server_default) for c in model.__table__.columns))
