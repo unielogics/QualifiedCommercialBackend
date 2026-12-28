@@ -100,12 +100,19 @@ async def test_first_reply_and_new_request_followed_by_call(duty, monkeypatch):
     fake.send.assert_awaited_once()
 
 
-@pytest.mark.parametrize("reason", ["stop", "takeover", "quiet", "expired", "timeout", "failure"])
+@pytest.mark.parametrize(
+    "reason", ["stop", "takeover", "quiet", "expired", "timeout", "failure", "hold"]
+)
 async def test_reserved_transport_rechecks(duty, monkeypatch, reason):
     x = duty
     fake, lead, ticket, now = await enroll(x, monkeypatch, covered=reason != "quiet")
     if reason == "stop":
         await record_opt_out(x.db, phone_e164=state.canonical_phone(x.intake.phone))
+    elif reason == "hold":
+        from app.services.file_clients import NO_DIRECT_CONTACT
+
+        owner = await x.db.get(state.Client, x.intake.client_id)
+        owner.contact_permission = NO_DIRECT_CONTACT
     elif reason == "takeover":
         payload = {"action": "claim", "version": lead.version}
         assert (await x.client.post(URL + "/" + str(x.intake.id), json=payload)).status_code == 200
@@ -195,3 +202,41 @@ async def test_mcp_is_single_use_and_never_accepts_user_controlled_arguments():
     execute.assert_awaited_once()
     with pytest.raises(ValueError):
         await scoped_mcp.incoming("stop", execute)
+
+
+async def test_late_receipt_belongs_to_prior_generation_only(duty, monkeypatch):
+    x = duty
+    fake, lead, ticket, now = await enroll(x, monkeypatch)
+    await worker.dispatch(x.db, ticket, now + 10 * SEC, channels=fake)
+    await x.db.commit()
+    await state.inbound(
+        x.db,
+        phone=x.intake.phone,
+        to=BUSINESS_LINE,
+        client_id=x.intake.client_id,
+        provider="fixture",
+        reference="reply",
+        intent="status",
+        now=now + 22 * SEC,
+    )
+    await x.db.commit()
+    assert lead.generation == 2 and lead.assistant_status == "pending"
+    for _ in range(2):
+        await worker.receipt(x.db, "fixture", "fake-reference", "delivered", now + 28 * SEC)
+        await x.db.commit()
+    assert not lead.assistant_delivered_at and not lead.assistant_accepted_at
+    assert lead.assistant_status == "pending" and lead.next_at
+    events = await x.db.scalars(
+        select(ResponseEvent.generation).where(ResponseEvent.kind == "assistant_delivered")
+    )
+    assert events.all() == [1]
+    assert (await response_desk.metrics(x.db, now + 29 * SEC))["assistant_delivered"] == 1
+    pending = await worker.reserve(x.db, now + 30 * SEC)
+    await worker.dispatch(x.db, pending, now + 30 * SEC, channels=fake)
+    assert fake.send.await_count == 1
+    assert not await worker.reserve(x.db, now + 39 * SEC)
+    pending = await worker.reserve(x.db, now + 40 * SEC)
+    fake.send.return_value = Outcome("accepted", "fixture", "fake-second")
+    await worker.dispatch(x.db, pending, now + 40 * SEC, channels=fake)
+    assert fake.send.await_count == 2 and lead.assistant_status == "accepted"
+    assert not lead.acknowledged_at and not lead.connected_at

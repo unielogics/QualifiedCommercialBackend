@@ -266,6 +266,8 @@ async def receipt(db, provider, reference, status, now):
     if not row or not event or event.state != "accepted":
         return
     event.state = status
+    if not await response.transition(db, event, status, now):
+        return
     if status == "delivered":
         row.delivered_at = row.delivered_at or now
         if row.status == "accepted":
@@ -273,7 +275,6 @@ async def receipt(db, provider, reference, status, now):
     elif row.status not in ("closed", "suppressed"):
         row.status, row.handoff, row.escalated = "review", True, True
     state.record(db, row, status, now)
-    await response.transition(db, event, status, now)
 
 
 async def run():

@@ -172,7 +172,29 @@ async def transition(db, event, name, now):
     if not enabled() or event.kind not in {"welcome", "inbound"}:
         return True
     lead = await _lock(db, event.intake_id)
-    if not lead or lead.assistant_event_id != event.id or lead.mode != "assistant":
+    if not lead:
+        return name != "attempted"
+    if lead.assistant_event_id != event.id or lead.mode != "assistant":
+        # A receipt can arrive while a later request is waiting. Credit only
+        # the original acceptance, never the new cycle or its active timer.
+        if name in {"delivered", "failed"} and event.receipt:
+            prior = await db.scalar(
+                select(ResponseEvent.generation).where(
+                    ResponseEvent.intake_id == event.intake_id,
+                    ResponseEvent.dedupe == f"accept:{event.id}",
+                )
+            )
+            if prior:
+                db.add(
+                    ResponseEvent(
+                        intake_id=event.intake_id,
+                        generation=prior,
+                        kind="assistant_" + name,
+                        at=now,
+                        dedupe=f"receipt:{event.id}",
+                    )
+                )
+                await invalidate(db, lead)
         return False
     if name == "attempted":
         if (
@@ -193,7 +215,13 @@ async def transition(db, event, name, now):
             lead.next_at = now
     else:
         raise ValueError("Invalid response transition")
-    _record(db, lead, "assistant_" + name, now)
+    _record(
+        db,
+        lead,
+        "assistant_" + name,
+        now,
+        event_key=f"accept:{event.id}" if name == "accepted" else None,
+    )
     await invalidate(db, lead)
     return True
 

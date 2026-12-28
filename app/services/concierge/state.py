@@ -130,13 +130,14 @@ async def unique_identity(db, draft, intake):
 
 
 async def blocked(db, row, draft, intake):
+    from app.services.concierge import response
     from app.services.file_clients import NO_DIRECT_CONTACT
 
     return bool(
         (row and (row.recipient_key != key(draft.phone) or row.status == "suppressed"))
         or not await unique_identity(db, draft, intake)
         or (
-            get_settings().lead_response_enabled
+            response.enabled()
             and await db.scalar(
                 select(Client.contact_permission).where(Client.id == intake.client_id)
             )
