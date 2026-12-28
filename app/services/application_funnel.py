@@ -40,6 +40,10 @@ STAGES = ("verified", "verification", "access", "business", "bank", "plaid", "ma
           "roster", "owner_ids", "submitted", "reviewed", "funded")
 GATES = ("verified", "verification", "access", "business", "bank", "statements", "bank_check", "roster", "owner_ids")
 EZ_STAGES = ("verified", "submitted", "reviewed", "funded")
+# Only strict subsets of another observed count. Stage order alone does not
+# prove containment (for example a later Plaid disconnection is possible).
+_PARENTS = {"reviewed": "submitted", "verification": "verified",
+            "plaid": "bank", "manual": "bank", "statements": "bank"}
 
 
 class Milestone(BaseModel):
@@ -111,7 +115,9 @@ class _Counts:
         for key in stages:
             count = self.reached[key]
             times = self.times[key]
-            milestones[key] = None if key in self.unavailable or _hide(count, self.starts) else Milestone(
+            parent = _PARENTS.get(key)
+            protected = _hide(count, self.starts) or (parent and _hide(count, self.reached[parent]))
+            milestones[key] = None if key in self.unavailable or protected else Milestone(
                 reached=count,
                 median_minutes=round(median(times) / 60) if len(times) >= MIN_GROUP else None,
             )
@@ -123,7 +129,8 @@ class _Counts:
             for key in (*GATES, "submitted", "other"):
                 count = self.gaps[key]
                 gaps[key] = None if milestones["submitted"] is None or _hide(count, unfinished) else count
-            if list(gaps.values()).count(None) == 1:
+            residual = unfinished - sum(n for n in gaps.values() if n is not None)
+            if list(gaps.values()).count(None) == 1 or 0 < residual < MIN_GROUP:
                 visible = [k for k, count in gaps.items() if count]
                 if visible:
                     gaps[min(visible, key=gaps.get)] = None

@@ -1,6 +1,7 @@
 """Read-only cockpit contract exercised through staff HTTP requests against synthetic files."""
 
 from datetime import date, timedelta
+from uuid import uuid4
 
 import pytest
 
@@ -9,6 +10,7 @@ from app.models.activity import Activity
 from app.models.ez_term_draft import EzTermDraft
 from app.models.payments import ActualFundingConfirmation
 from app.services import acquisition as service
+from app.services.application_funnel import _Counts
 from app.services.pilot_campaign_attribution import file_campaign
 from app.services.ultraflex_offer import _click_key, record_apply_click
 from app.services.ultraflex_offer_labels import initial_campaign, visit_key
@@ -344,3 +346,43 @@ async def test_no_partial_cost_series_when_creative_is_missing_a_no_visit_day(se
         assert all(p["metrics"]["spend_usd"] is None for p in data["series"])
         paid, = [row for row in data["sources"] if row["source"] == "google_pmax"]
         assert paid["metrics"]["spend_usd"] == 40.30
+
+
+async def test_funnel_and_acquisition_hide_reviews_one_short_of_submissions(setup_offer):  # noqa: F811
+    app, db, *_ = setup_offer
+    for n in range(20):
+        _, uf_profile, _ = await draft(db, submitted=n < 10)
+        ez = EzTermDraft(email_verified_at=at(1), expires_at=at(60), saved_at=at(5))
+        if n < 10:
+            intake, _, ez_profile = await add_file(db, profile_status="submitted")
+            ez.submitted_at, ez.intake_id = at(20), intake.id
+            if n < 9:
+                for profile in (uf_profile, ez_profile):
+                    profile.underwriting_updated_at = at(30)
+                    profile.underwriting_updated_by_user_id = uuid4()
+        db.add(ez)
+    await db.commit()
+    async with browser(app) as client:
+        report = await client.get("/api/v1/admin/ai-underwriter-leads/application-funnel", params=DATES)
+        rows = {row["product"]: row for row in report.json()["rows"]}
+        for product in ("ultraflex", "ez_term"):
+            row = rows[product]
+            assert row["starts"] == 20 and row["milestones"]["submitted"]["reached"] == 10
+            assert row["milestones"]["reviewed"] is None
+            overview = await client.get(PATH, params=DATES | {"product": product})
+            metrics = overview.json()["current"]["totals"]
+            assert metrics["submitted"] == 10 and metrics["reviewed"] is None
+            assert "reviewed" in metrics["hidden"]
+
+
+def test_funnel_checks_known_subsets_and_small_combined_gap_residual():
+    counts = _Counts(starts=30)
+    counts.reached.update(verified=15, verification=14, bank=10, plaid=9, manual=8, statements=5,
+                          submitted=10, reviewed=5)
+    # Two hidden gaps alone leave an inferable total of two.
+    counts.gaps.update(verified=10, business=8, bank=1, submitted=1)
+    row = counts.summary("ultraflex", "unknown")
+    assert all(row.milestones[k] is None for k in ("verification", "plaid", "manual"))
+    assert row.milestones["statements"].reached == row.milestones["reviewed"].reached == 5
+    assert row.gaps["bank"] is row.gaps["submitted"] is row.gaps["business"] is None
+    assert row.gaps["verified"] == 10
