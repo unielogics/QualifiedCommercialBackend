@@ -215,6 +215,10 @@ def public_state(draft):
         stage = "verification"
     business = ultraflex_business_source.apply_source(dict(draft.business or {}), draft.middesk_prefill)
     business_confirmed = business.pop("confirmed", False)
+    initial_contact = draft.verification.get("quick_start")
+    needs_business = bool(initial_contact and not business_confirmed and not draft.submitted_at)
+    if needs_business and pin_ready:
+        stage = "business"
     source = ultraflex_business_source.public_source(draft)
     contact_verification = {
         "email_verified": bool(draft.email_verified_at), "sms_verified": bool(draft.sms_verified_at),
@@ -234,6 +238,8 @@ def public_state(draft):
         )
         if applicant := confirmed_applicant(draft.verification):
             flow["applicant"] = applicant
+        elif initial_contact:
+            flow["initial_contact"] = initial_contact
     return {
         **flow,
         **({"business_prefill": source} if source else {}),
@@ -242,7 +248,7 @@ def public_state(draft):
         "contact": {"email": draft.email, "phone": draft.phone,
                     "full_name": draft.full_name if is_person_name(draft.full_name) else None},
         "verification": contact_verification,
-        "pin_configured": pin_ready, "banking_ready": contacts_ready and pin_ready,
+        "pin_configured": pin_ready, "banking_ready": contacts_ready and pin_ready and not needs_business,
         "business": business, "business_confirmed": business_confirmed,
         "loan": draft.loan or {}, "owners": [_public_owner(row) for row in draft.owners or []],
     }
@@ -338,13 +344,20 @@ async def start(db, request, response, payload: StartDraft):
 
     await verification.reserve_rate(db, request, "draft_started")
     await _claim_contact_pair(db, payload.contact.email, payload.contact.phone)
+    # Reuse the single canonical file. A saved contact can be a representative,
+    # and a typed business name has not passed the EIN review.
+    quick = payload.quick_start
+    name = f"{quick.first_name} {quick.last_name}" if quick else payload.contact.full_name
     draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
-                          full_name=payload.contact.full_name, locale=payload.locale,
+                          full_name=name, locale=payload.locale,
+                          business={"legal_name": quick.business_name} if quick else {},
                           applicant_role=payload.applicant_role,
                           loan=DraftLoan(amount_requested=payload.amount_requested).model_dump(mode="json", exclude_none=True),
                           verification={
                               **({"flow": payload.verification_flow} if payload.verification_flow else {}),
                               **({"application_flow": payload.application_flow} if payload.application_flow else {}),
+                              **({"quick_start": {"first_name": quick.first_name, "last_name": quick.last_name}}
+                                 if quick else {}),
                           },
                           expires_at=datetime.now(UTC) + DRAFT_TTL)
     _rotate_session(draft, response, protected=False)
@@ -477,6 +490,7 @@ async def save(db, draft, payload: SaveDraft):
         draft.verification = {**draft.verification, "applicant": {
             "first_name": applicant.first_name, "last_name": applicant.last_name,
         }}
+        draft.verification.pop("quick_start", None)
     if payload.contact is not None or applicant:
         await _sync_contact_projection(db, draft, intake)
     if payload.loan is not None:

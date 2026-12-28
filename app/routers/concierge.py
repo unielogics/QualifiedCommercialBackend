@@ -57,7 +57,7 @@ class Preferences(RequestHelp):
 
 
 class StaffAction(Revision):
-    action: Literal["claim", "release", "handoff", "escalate", "callback_done", "suggest", "retry"]
+    action: Literal["claim", "release", "handoff", "escalate", "callback_done", "suggest", "retry", "sms_recorded"]
 
 
 async def portal(db, request, locale=None, payload=None):
@@ -131,6 +131,7 @@ async def portal(db, request, locale=None, payload=None):
         "next_step": progress.next_step,
         "progress": progress.status,
         "guidance": program.explain(progress, locale or draft.locale),
+        "checklist": program.secure_checklist(progress, locale or draft.locale),
         "guidance_version": program.GUIDANCE_VERSION,
     }
 
@@ -155,6 +156,11 @@ async def inbox(
     db: DB, user: Operator, intake_id: UUID | None = None, offset: Annotated[int, Query(ge=0)] = 0
 ):
     return await desk.inbox(db, intake_id, offset, datetime.now(UTC))
+
+
+@router.get(STAFF + "/alerts", dependencies=[Depends(require_funding_access)])
+async def alerts(db: DB, user: Operator):
+    return await desk.alerts(db, datetime.now(UTC))
 
 
 @router.post(STAFF + "/{intake_id}", dependencies=[Depends(require_funding_access)])

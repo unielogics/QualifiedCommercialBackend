@@ -18,6 +18,24 @@ from app.services.concierge.state import utc
 PAGE = 25
 
 
+async def alerts(db, now):
+    """A count of deadlines for the funding inbox, never authority to contact."""
+    deadlines = state.files().with_only_columns(
+        Conversation.due_at, maintain_column_froms=True
+    ).where(
+        Conversation.due_at.is_not(None),
+        Conversation.status.not_in(("closed", "suppressed")),
+        state.Draft.submitted_at.is_(None),
+        state.Draft.sms_verified_at.is_not(None),
+        state.Draft.expires_at > now,
+    ).subquery()
+    waiting, overdue = (await db.execute(select(
+        func.count(deadlines.c.due_at),
+        func.count().filter(deadlines.c.due_at <= now),
+    ))).one()
+    return {"waiting": waiting, "overdue": overdue}
+
+
 def distribution(pairs):
     seconds = sorted(max(0, (utc(end) - utc(start)).total_seconds()) for start, end in pairs if end)
 
@@ -51,8 +69,11 @@ async def metrics(db, query, now):
     replies = (
         await db.execute(select(Event.at, Event.answered_at).where(events, Event.kind == "inbound"))
     ).all()
+    recorded = dict((await db.execute(
+        select(Event.intake_id, Event.at).where(events, Event.dedupe == "staff-welcome")
+    )).all())
     pairs = [
-        (r.started_at, min((utc(t) for t in (r.accepted_at, r.callback_at) if t), default=None))
+        (r.started_at, min((utc(t) for t in (r.accepted_at, r.callback_at, recorded.get(r.intake_id)) if t), default=None))
         for r in rows
     ]
     oldest = await db.scalar(
@@ -72,6 +93,7 @@ async def metrics(db, query, now):
     return {
         "eligible": len(rows),
         "contacted": sum(bool(end) for _, end in pairs),
+        "staff_sms_recorded": len(recorded),
         **distribution(pairs),
         "replies": len(replies),
         **{"reply_" + k: v for k, v in distribution(replies).items()},
@@ -86,7 +108,34 @@ async def metrics(db, query, now):
     }, health
 
 
-async def item(db, row, draft, intake):
+async def _manual_welcome(db, row, draft, progress, now):
+    """Only a claimed, consented and still outstanding initial SMS can be attested.
+
+    This records an action already performed by staff. It can never send, act
+    as a delivery receipt, or reconcile an uncertain automated attempt.
+    """
+    if (
+        not row.owner_id or not row.handoff or not row.due_at or row.status != "paused"
+        or not row.sms or row.whatsapp or row.callback_requested or row.reply_at
+        or row.accepted_at or row.callback_at or row.delivered_at
+        or progress.review or progress.submitted or utc(draft.expires_at) <= now
+    ):
+        return False
+    welcome = await db.scalar(
+        select(Event).where(Event.intake_id == row.intake_id, Event.dedupe == "welcome")
+    )
+    return bool(
+        welcome and welcome.sms and not welcome.whatsapp
+        and welcome.state in ("draft", "cancelled") and not welcome.attempts
+        and not await db.scalar(select(Event.id).where(
+            Event.intake_id == row.intake_id,
+            (Event.dedupe == "staff-welcome") | (Event.kind == "uncertain")
+            | ((Event.kind == "preferences") & (Event.at > welcome.at)),
+        ).limit(1))
+    )
+
+
+async def item(db, row, draft, intake, now):
     progress = await program.project(db, draft, intake, inactive=row.inactive)
     suppressed = await state.blocked(db, row, draft, intake)
     closed = suppressed or progress.submitted or row.status == "closed"
@@ -109,8 +158,10 @@ async def item(db, row, draft, intake):
         if progress.review
         else row.status
     )
+    awaiting = not closed and not progress.review and bool(row.due_at)
     return {
         "intake_id": intake.id,
+        "can_record_sms": bool(awaiting and await _manual_welcome(db, row, draft, progress, now)),
         "profile_id": draft.profile_id,
         "owner_id": row.owner_id,
         "owner_name": owner.name if owner else None,
@@ -143,7 +194,7 @@ async def item(db, row, draft, intake):
         "callback_requested": row.callback_requested and not closed,
         "status": status,
         "draft": ""
-        if closed or not preferred
+        if closed or not preferred or progress.review or (not awaiting and not row.inactive) or utc(draft.expires_at) <= now
         else row.suggestion or program.draft_text(progress, row.locale, row.intent),
         "guidance": program.explain(progress, row.locale),
         "ai_assisted": row.ai_assisted and not closed,
@@ -172,7 +223,7 @@ async def inbox(db, intake_id, offset, now):
     items = []
     for row, draft, intake in rows:
         try:
-            items.append(await item(db, row, draft, intake))
+            items.append(await item(db, row, draft, intake, now))
         except ValueError:
             continue
     rules = await agent_settings.load_firm_communication_rules(db)
@@ -224,6 +275,14 @@ async def action(db, intake_id, user, payload, now):
         row.handoff = name != "release"
         if row.status not in ("review", "dead_letter"):
             row.status = "paused" if row.handoff else "draft"
+    elif name == "sms_recorded":
+        if not await _manual_welcome(db, row, draft, progress, now):
+            raise HTTPException(409, "No outstanding first message to record.")
+        await worker.answered(db, row, now)
+        # Deliberately separate from provider acceptance and carrier delivery.
+        event = state.record(db, row, name, now, actor=user.id, dedupe="staff-welcome")
+        event.channel = "sms"
+        return
     elif name == "callback_done":
         if not row.callback_requested:
             raise HTTPException(409, "No requested callback.")

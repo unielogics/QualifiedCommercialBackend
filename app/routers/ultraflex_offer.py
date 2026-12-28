@@ -6,7 +6,7 @@ import json
 import time
 from collections import deque
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -17,9 +17,10 @@ from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
 from app.db import get_db
-from app.deps import CurrentUser
+from app.deps import CurrentUser, FundingUser
 from app.enums import Role
 from app.request_context import client_ip
+from app.services.application_funnel import FunnelReport, read_funnel
 from app.services.file_overview import reporting_period
 from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
 from app.services.ultraflex_offer_labels import FIELDS, offer_labels, visit_key
@@ -185,3 +186,15 @@ async def offer_overview(
     period = reporting_period(date_from, date_to, timezone)
     spend = await run_in_threadpool(read_spend, get_settings().ultraflex_offer_spend_csv, period)
     return await read_report(db, period, spend)
+
+
+@router.get("/admin/ai-underwriter-leads/application-funnel", response_model=FunnelReport)
+async def application_funnel(
+    user: FundingUser, db: Database, response: Response,
+    date_from: date | None = None, date_to: date | None = None,
+    timezone: Literal["America/New_York"] = "America/New_York",
+) -> FunnelReport:
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Underwriter access required", headers=_NO_STORE)
+    response.headers.update(_NO_STORE)
+    return await read_funnel(db, reporting_period(date_from, date_to, timezone))

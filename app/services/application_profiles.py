@@ -1068,11 +1068,13 @@ async def _seed_primary_owner(
         intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
     if intake is not None and (
         getattr(intake, "client_contact_suppressed", False)
-        or (getattr(intake, "intake_state", None) or {}).get("experience_mode") == "ultraflex_staged"
+        or (getattr(intake, "intake_state", None) or {}).get("experience_mode") in (
+            "ultraflex_staged", "ez_term_direct",
+        )
     ):
         # Opening a file later must respect the same boundary as draft creation.
-        # UltraFlex contacts may be representatives. Its submitted roster owns
-        # the owner IDs, roles and percentages, even after contact verification.
+        # An UltraFlex or direct EZ Term contact may be a representative.
+        # Ownership must come from a roster, not from contact verification.
         return
     client = await db.get(Client, profile.client_id) if profile.client_id else None
     name = (intake.full_name if intake else None) or (client.name if client else "")
