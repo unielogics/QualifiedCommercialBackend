@@ -1,27 +1,34 @@
-"""Operator dashboard reports.
-
-Aggregates loans into the headline KPIs the desktop dashboard renders. Kept
-intentionally simple — every value is computed from the current Loan rows
-in scope (so role gating still applies). Delta fields are reserved for a
-future "trailing 30/90-day" comparison; today they're returned as None.
-"""
+"""Operator reports. Keep the scoped loan register separate from firm-wide ledgers."""
 
 from __future__ import annotations
 
 from datetime import date
+from typing import Annotated
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
-from app.deps import CurrentUser
+from app.deps import CurrentUser, FundingUser
 from app.enums import LOAN_STAGE_ORDER, LoanStage, Role
 from app.models.loan import Loan
 from app.scoping import scope_loan_query
+from app.services.financial_reporting import FinancialReport, financial_report
 
 router = APIRouter(prefix="/reports", tags=["reports"])
+ReportDB = Annotated[AsyncSession, Depends(get_db)]
+
+
+@router.get("/financials", response_model=FinancialReport)
+async def financials(user: FundingUser, response: Response, db: ReportDB) -> FinancialReport:
+    """Current funding confirmations and fee reconciliation for funding managers."""
+    headers = {"Cache-Control": "private, no-store", "Vary": "Authorization"}
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Funding management access required", headers=headers)
+    response.headers.update(headers)
+    return await financial_report(db)
 
 
 class StageBreakdown(BaseModel):
@@ -54,7 +61,7 @@ def _scope(user, stmt):
 
 
 @router.get("/dashboard", response_model=DashboardReport)
-async def dashboard_report(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> DashboardReport:
+async def dashboard_report(user: CurrentUser, db: ReportDB) -> DashboardReport:
     rows = (await db.execute(_scope(user, select(Loan)))).scalars().all()
 
     today = date.today()

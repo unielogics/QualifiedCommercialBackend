@@ -219,7 +219,7 @@ class Landing:
     metadata: tuple[tuple[str, str], ...]
 
 
-async def landing_counts(db: AsyncSession, period: FileOverviewPeriod) -> dict[Landing, Counter]:
+async def landing_counts(db: AsyncSession, period: FileOverviewPeriod, *, funded_files=None) -> dict[Landing, Counter]:
     """Visit-date facts shared with the cockpit. Identifiers stay exact strings."""
     zone = ZoneInfo(period.timezone)
     counts = defaultdict(Counter)
@@ -247,6 +247,8 @@ async def landing_counts(db: AsyncSession, period: FileOverviewPeriod) -> dict[L
         ):
             continue
         files.add(row.file)
+        if funded_files is not None and row.funded:
+            funded_files[row.file] = bucket
         counts[bucket]["application_starts"] += 1
         if row.legacy_receipt or row.submitted:
             counts[bucket]["application_submissions"] += 1

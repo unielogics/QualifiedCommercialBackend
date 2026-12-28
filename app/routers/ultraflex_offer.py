@@ -22,12 +22,14 @@ from app.enums import Role
 from app.request_context import client_ip
 from app.services.acquisition import (
     AcquisitionReport,
+    FinancialAcquisition,
     Grain,
     Product,
     Selection,
     periods,
     read_acquisition,
 )
+from app.services.acquisition_spend import read_snapshot
 from app.services.application_funnel import FunnelReport, read_funnel
 from app.services.file_overview import reporting_period
 from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
@@ -208,19 +210,24 @@ async def application_funnel(
     return await read_funnel(db, reporting_period(date_from, date_to, timezone))
 
 
-@router.get("/admin/ai-underwriter-leads/acquisition", response_model=AcquisitionReport)
+@router.get("/admin/ai-underwriter-leads/acquisition", response_model=FinancialAcquisition | AcquisitionReport)
 async def acquisition(
     user: FundingUser, db: Database, response: Response,
     product: Product = "ultraflex", source: Selection = "all",
     date_from: date | None = None, date_to: date | None = None,
     timezone: Literal["America/New_York"] = "America/New_York",
-    compare: bool = True, grain: Grain | None = None,
+    compare: bool = True, grain: Grain | None = None, financials: bool = False,
 ) -> AcquisitionReport:
     if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
         raise HTTPException(403, "Underwriter access required", headers=_NO_STORE)
     response.headers.update(_NO_STORE)
     current, previous, combined, interval = periods(date_from, date_to, compare, grain)
     spend = {}
-    if product == "offer":
+    snapshot = None
+    if financials:
+        snapshot = await run_in_threadpool(
+            read_snapshot, get_settings().acquisition_spend_csv if product != "ez_term" else ""
+        )
+    if product == "offer" and (snapshot is None or snapshot.status == "unconfigured"):
         spend = await run_in_threadpool(read_spend, get_settings().ultraflex_offer_spend_csv, combined)
-    return await read_acquisition(db, product, source, current, previous, combined, interval, spend)
+    return await read_acquisition(db, product, source, current, previous, combined, interval, spend, snapshot)

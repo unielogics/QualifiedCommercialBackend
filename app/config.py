@@ -92,6 +92,8 @@ class Settings(BaseSettings):
     ultraflex_offer_relay_enabled: bool = False
     # Private, operator-reviewed daily offer-only aggregate CSV. Empty disables costs.
     ultraflex_offer_spend_csv: str = ""
+    # Optional reviewed platform aggregates. Empty preserves the offer-only reader.
+    acquisition_spend_csv: str = ""
     blueprint_mobile_enabled: bool = False
     blueprint_plaid_redirect_uri: str = ""
     blueprint_waf_proxy_secret: SecretStr = SecretStr("")
