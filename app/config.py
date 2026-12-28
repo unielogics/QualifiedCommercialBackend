@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
+from datetime import datetime
 from functools import lru_cache
 from typing import Literal
 
@@ -229,6 +230,12 @@ class Settings(BaseSettings):
     concierge_android_ingress_approved: bool = False
     concierge_reminders_approved: bool = False
     concierge_bedrock: bool = False
+    # Direct Claude is for private operator drafts only. No provider fallback.
+    concierge_claude_enabled: bool = False
+    concierge_claude_api_key: SecretStr = SecretStr("")
+    concierge_claude_start_at: datetime | None = None
+    concierge_claude_expires_at: datetime | None = None
+    concierge_claude_opening_cents: int = Field(default=10000, ge=0, le=10000)
     ultraflex_decision_sla_enabled: bool = False
     ultraflex_soft_pull_confirmed: bool = False
 
