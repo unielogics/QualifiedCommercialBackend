@@ -80,6 +80,7 @@ async def setup_offer(staged_app, monkeypatch):
         app_env="test",
         resource_marketing_url=ORIGIN,
         ultraflex_offer_spend_csv="",
+        acquisition_spend_csv="",
         ultraflex_offer_relay_enabled=False,
     )
     monkeypatch.setattr(api, "get_settings", lambda: settings)

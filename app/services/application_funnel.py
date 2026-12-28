@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from statistics import median
 from types import SimpleNamespace
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel
 from sqlalchemy import JSON, and_, case, func, literal_column, or_, select, type_coerce
@@ -250,6 +251,7 @@ class FileMilestones:
     reached: dict
     diverted: bool = False
     unavailable: tuple = ()
+    profile_id: UUID | None = None
 
 
 async def ultraflex_milestones(db, period):
@@ -289,7 +291,8 @@ async def ultraflex_milestones(db, period):
                 "reviewed": _review(submitted, row.staff, row.released, row.decision),
                 "funded": row.funded,
             }, diverted=row.diverted or row.outcome == "not_matched" or history_missing,
-                unavailable=("business", "bank_check", "roster") if history_missing else ())
+                unavailable=("business", "bank_check", "roster") if history_missing else (),
+                profile_id=row.profile_id)
 
 
 async def ez_milestones(db, period):
@@ -298,7 +301,7 @@ async def ez_milestones(db, period):
     # A verification request by itself can be a resume attempt without a file.
     # Only a saved draft enters this group. Never infer direct or paid traffic.
     rows = await db.stream(
-        select(Ez.saved_at, Ez.submitted_at, *_outcomes()).select_from(Ez)
+        select(Ez.saved_at, Ez.submitted_at, Profile.id.label("profile_id"), *_outcomes()).select_from(Ez)
         .outerjoin(Profile, Profile.intake_id == Ez.intake_id)
         .where(Ez.email_verified_at.is_not(None), Ez.saved_at >= period.starts_at, Ez.saved_at < period.ends_before)
     )
@@ -307,7 +310,7 @@ async def ez_milestones(db, period):
         yield FileMilestones(_utc(row.saved_at), {"source": "unknown"}, {
             "verified": True, "submitted": submitted, "reviewed": _review(submitted, row.staff),
             "funded": row.funded,
-        })
+        }, profile_id=row.profile_id)
 
 
 async def read_funnel(db, period):
