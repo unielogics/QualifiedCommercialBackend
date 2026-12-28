@@ -15,8 +15,16 @@ from sqlalchemy.orm import Session
 
 from app.enums import Role
 from app.models.bucket import BucketFile
-from app.models.loan_collection import LoanCollectionPolicy
+from app.models.coverage_closing import CoverageClosing
+from app.models.loan_collection import LoanCollectionPolicy, LoanLateFee
 from app.models.loan_economics import ServicingClientCredit
+from app.models.loan_portal_payments import (
+    LoanPaymentAllocation,
+    LoanPaymentPolicy,
+    LoanPortalPayment,
+    LoanScheduleRevision,
+    ServicingDebitHold,
+)
 from app.models.payments import (
     PaymentInstallment,
     PaymentRefund,
@@ -167,6 +175,13 @@ class LocalLedger:
         self.engine = create_engine("sqlite://")
         self.session = Session(self.engine, expire_on_commit=False)
         for model in (
+            CoverageClosing,
+            LoanLateFee,
+            LoanPaymentAllocation,
+            LoanPaymentPolicy,
+            LoanPortalPayment,
+            LoanScheduleRevision,
+            ServicingDebitHold,
             ServicingInstallment,
             LoanCollectionPolicy,
             ServicingClientCredit,
@@ -182,7 +197,7 @@ class LocalLedger:
                 kind = col.type.__class__.__name__.lower()
                 data_type = (
                     "INTEGER"
-                    if "integer" in kind
+                    if "integer" in kind or kind == "boolean"
                     else "DATETIME"
                     if "datetime" in kind
                     else "DATE"
@@ -202,6 +217,9 @@ class LocalLedger:
 
     async def execute(self, query):
         return self.session.execute(query)
+
+    async def get(self, model, identity, **kwargs):
+        return self.session.get(model, identity)
 
     async def flush(self):
         self.session.flush()

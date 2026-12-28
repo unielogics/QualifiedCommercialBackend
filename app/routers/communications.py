@@ -56,7 +56,7 @@ from app.schemas.communication import (
     UnifiedContactPage,
 )
 from app.scoping import scope_client_query, scope_loan_query
-from app.services import communication_images, file_events, inline_images
+from app.services import communication_images, file_events, inline_images, loan_portal_support
 from app.services.communication_events import HEARTBEAT_SECONDS, user_audience
 from app.services.communication_events import broker as communication_event_broker
 from app.services.dealer_partner_access import (
@@ -810,6 +810,7 @@ async def _all_threads(
     """
     parts = [
         await _loan_threads(db, user),
+        await loan_portal_support.staff_threads(db, user),
         await _dealer_threads(db, user),
         await _rep_threads(db, user),
         await _email_threads(db, user),
@@ -1266,7 +1267,9 @@ async def get_unified_communication_thread(
     thread = await _thread_summary(db, user, thread_id)
     messages: list[UnifiedCommunicationMessage] = []
     parts = thread_id.split(":")
-    if parts[0] == "loan":
+    if parts[0] == "servicing":
+        messages = await loan_portal_support.staff_messages(db, user, thread_id, UUID(parts[1]), UUID(parts[2]))
+    elif parts[0] == "loan":
         rows = list((await db.execute(select(Message).where(Message.loan_id == UUID(parts[1])).order_by(Message.sent_at.asc()))).scalars().all())
         messages = [
             UnifiedCommunicationMessage(
@@ -1450,7 +1453,9 @@ async def reply_unified_communication_thread(
     images = await _outbound_images(db, payload.image_ids, user) if parts[0] != "email" else []
     if images and parts[0] not in {"sms", "email", "rep"}:
         raise HTTPException(400, "Use the SMS or email conversation to send image attachments.")
-    if parts[0] == "loan":
+    if parts[0] == "servicing":
+        await loan_portal_support.reply(db, user, UUID(parts[1]), UUID(parts[2]), body)
+    elif parts[0] == "loan":
         role = MessageFrom.CLIENT if user.role == Role.CLIENT else MessageFrom.BROKER
         db.add(Message(loan_id=UUID(parts[1]), from_role=role, body=body))
         # File timeline: one line for the reply, never its body.
@@ -1635,7 +1640,9 @@ async def mark_unified_communication_seen(
         sms_source_ids,
     )
 
-    if parts[0] == "rep":
+    if parts[0] == "servicing":
+        await loan_portal_support.mark_seen(db, UUID(parts[1]), UUID(parts[2]), requested, staff=True)
+    elif parts[0] == "rep":
         thread = await db.get(DealerRepInboxThread, UUID(parts[1]))
         statement = select(DealerRepInboxMessage).where(DealerRepInboxMessage.thread_id == thread.id)
         if requested is not None:

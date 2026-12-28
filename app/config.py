@@ -184,6 +184,11 @@ class Settings(BaseSettings):
     # Refunds are a separate outgoing movement. Keep them dark until the
     # production return/refund simulation and reconciliation policy pass.
     payment_refunds_enabled: bool = False
+    # Customer access and new reports only. Staff can still resolve outstanding
+    # reports and the collection worker must always respect persisted holds.
+    loan_portal_enabled: bool = False
+    loan_portal_support_email: str = "support@qualifiedcommercial.com"
+    loan_portal_support_phone: str = "+18623841951"
     private_funding_payments_enabled: bool = False
     primary_super_admin_email: str = "franco@qualifiedcommercial.com"
     primary_super_admin_emails: str = ""

@@ -151,6 +151,8 @@ def notification_kind(settings: CollectionSettings, row: dict, now: datetime) ->
 async def activity(db: AsyncSession, loan_id: UUID, user: User, *, limit: int = 100,
                    fee_offset: int = 0, notification_offset: int = 0) -> dict:
     facility, _ = await load_servicing_file(db, loan_id, user)
+    from app.services.loan_portal_allocation import fee_credits
+    paid_fees = await fee_credits(db, loan_id)
     policy = await db.get(LoanCollectionPolicy, loan_id)
     installments = {row.id: row for row in (await db.scalars(
         select(ServicingInstallment).where(ServicingInstallment.facility_id == loan_id)
@@ -179,9 +181,11 @@ async def activity(db: AsyncSession, loan_id: UUID, user: User, *, limit: int = 
         "summary": {
             "assessed_fee_cents": fee_totals[1],
             "waived_fee_cents": fee_totals[2],
-            "outstanding_fee_cents": fee_totals[3],
+            "outstanding_fee_cents": max(0, fee_totals[3] - sum(paid_fees.values())),
         },
         "fees": [{"id": row.id, **installment_fields(row), "amount_cents": row.amount_cents,
+                  "paid_cents": paid_fees.get(row.installment_id, 0),
+                  "outstanding_cents": max(0, row.amount_cents - paid_fees.get(row.installment_id, 0)) if row.status == "assessed" else 0,
                   "basis_cents": row.basis_cents, "assessed_on": row.assessed_on, "status": row.status,
                   "waived_at": row.waived_at, "waiver_reason": row.waiver_reason,
                   "policy_revision": row.policy_revision} for row in fees],
@@ -198,6 +202,9 @@ async def waive_fee(db: AsyncSession, loan_id: UUID, fee_id: UUID, reason: str, 
     ).with_for_update())).one_or_none()
     if fee is None:
         raise HTTPException(404, "Late fee not found on this loan")
+    from app.services.loan_portal_allocation import fee_credits
+    if (await fee_credits(db, loan_id)).get(fee.installment_id):
+        raise HTTPException(409, "Reconcile the payment allocated to this fee before waiving it")
     if fee.status != "waived":
         fee.status = "waived"
         fee.waived_at = datetime.now(UTC)
@@ -378,7 +385,25 @@ async def _notice_context(db, facility, notice, now, *, lock=False):
         context["blocked_reason"] = context["blocked_reason"] or state.blocked_reason
     else:
         context["recipient"] = communications._email(recipient.get("email"))
+    # A preference may suppress the existing delivery route, never establish
+    # consent or change the recipient. This also runs after a queued retry.
+    if context["recipient"] and await _portal_opt_out(db, facility.id, notice.channel, context["recipient"]):
+        context["reason"] = "The recipient opted out of this loan reminder channel."
     return context
+
+
+async def _portal_opt_out(db, facility_id, channel, recipient):
+    from app.models.loan_portal import LoanReminderPreference as Preference
+
+    contact = User.phone if channel == "sms" else User.email
+    allowed = Preference.sms if channel == "sms" else Preference.email
+    values = await db.scalars(select(contact).join(Preference, Preference.user_id == User.id).where(
+        Preference.facility_id == facility_id, allowed.is_(False),
+    ))
+    if channel == "sms":
+        from app.services.servicing_communications import normalize_phone
+        return any(value and normalize_phone(value) == recipient for value in values)
+    return any(value and value.strip().casefold() == recipient.strip().casefold() for value in values)
 
 
 def _snapshot(facility, notice, context):
