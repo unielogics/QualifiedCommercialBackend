@@ -1,0 +1,30 @@
+name: Field Desk handoff boundaries
+on:
+  pull_request:
+    paths:
+      - app/dealer_os/field_desk_router.py
+      - app/models/field_desk_handoff.py
+      - app/routers/ultraflex_sessions.py
+      - app/routers/small_business_loans.py
+      - app/services/ultraflex_progress.py
+      - app/tests/test_field_desk*.py
+      - alembic/versions/0346_field_desk_handoffs.py
+      - .github/workflows/field-desk.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verified-handoff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.11.8"
+      - run: uv sync --frozen --extra dev
+      - name: Private PostgreSQL migration, competing requests and scoped applicant access
+        run: uv run pytest app/tests/test_field_desk_postgres.py app/tests/test_field_desk_handoff.py app/tests/test_ultraflex_sessions.py -q
+        env:
+          QC_TEST_PRIVATE_POSTGRES: "1"
+      - run: uv run ruff check app/dealer_os/field_desk_router.py app/models/field_desk_handoff.py app/tests/test_field_desk_handoff.py app/tests/test_field_desk_postgres.py
