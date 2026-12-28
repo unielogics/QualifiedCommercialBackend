@@ -2503,6 +2503,9 @@ async def materialize_due_installment_transfers(
     This function is safe to run repeatedly.  The installment row lock and the
     unique idempotency key ensure one intent per scheduled installment.
     """
+    from app.models.loan_portal_payments import ServicingDebitHold
+    from app.services.loan_portal_holds import active_hold, financial_lock
+    await financial_lock(db)
     today = _firm_today()
     due = min(through_date or today, today)
     installments = (
@@ -2513,6 +2516,9 @@ async def materialize_due_installment_transfers(
                 PaymentInstallment.status == "scheduled",
                 PaymentInstallment.due_date <= due,
                 PrivateFundingPaymentPlan.status == "active",
+                ~select(ServicingDebitHold.id).where(
+                    ServicingDebitHold.installment_id == PaymentInstallment.servicing_installment_id,
+                    ServicingDebitHold.status == "active").exists(),
             )
             .order_by(PaymentInstallment.due_date, PaymentInstallment.sequence)
             .limit(limit)
@@ -2521,6 +2527,8 @@ async def materialize_due_installment_transfers(
     ).scalars().all()
     created = 0
     for installment in installments:
+        if await active_hold(db, installment.servicing_installment_id):
+            continue
         plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id)
         if not plan or plan.status != "active":
             continue
@@ -2689,12 +2697,18 @@ async def claim_due_transfers(
     *,
     include_private: bool = True,
 ) -> list[TransferDispatch]:
+    from app.models.loan_portal_payments import ServicingDebitHold
+    from app.services.loan_portal_holds import active_hold, financial_lock
+    await financial_lock(db)
     stale_before = _now() - stale_after
     # A process can exit after committing the durable ``submitting`` claim but
     # before persisting the provider result. Reclaim only old, unresolved
     # intents. The dispatcher resolves a persisted authorization at Plaid
     # before it repeats transfer/create, whose authorization id is itself the
     # provider's idempotency boundary.
+    held_local_intent = select(ServicingDebitHold.id).join(PaymentInstallment,
+        PaymentInstallment.servicing_installment_id == ServicingDebitHold.installment_id).where(
+        PaymentInstallment.id == PaymentTransfer.installment_id, ServicingDebitHold.status == "active").exists()
     filters = [
         or_(
             PaymentTransfer.status == "authorizing",
@@ -2705,7 +2719,10 @@ async def claim_due_transfers(
                 PaymentTransfer.claimed_at.is_not(None),
                 PaymentTransfer.claimed_at <= stale_before,
             ),
-        )
+        ),
+        # Filter before LIMIT: held early rows must not starve unrelated work.
+        or_(PaymentTransfer.status != "authorizing", PaymentTransfer.plaid_transfer_id.is_not(None),
+            PaymentTransfer.submitted_at.is_not(None), ~held_local_intent),
     ]
     if not include_private:
         # Private installments remain queued while the phase-two feature is
@@ -2722,6 +2739,10 @@ async def claim_due_transfers(
     ).scalars().all()
     result: list[TransferDispatch] = []
     for transfer in rows:
+        if getattr(transfer, "installment_id", None) and _transfer_is_locally_cancellable(transfer):
+            held_installment = await db.get(PaymentInstallment, transfer.installment_id)
+            if held_installment and await active_hold(db, held_installment.servicing_installment_id):
+                continue
         source, _mandate, blocker = await transfer_dispatch_readiness(db, transfer)
         if blocker or source is None:
             # A stale claim with a provider authorization may already have
@@ -2981,6 +3002,8 @@ async def _refresh_fee_obligation_collection_status(
 
 
 async def apply_plaid_transfer_event(db: AsyncSession, event: dict[str, Any]) -> PaymentTransferEvent:
+    from app.services.loan_portal_holds import financial_lock
+    await financial_lock(db)
     event_id = str(event.get("event_id") or event.get("id") or "").strip()
     if not event_id:
         raise ValueError("Plaid transfer event has no event_id")
@@ -3084,7 +3107,16 @@ async def apply_plaid_transfer_event(db: AsyncSession, event: dict[str, Any]) ->
                     installment.completed_at = event_time or _now()
                     plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id, with_for_update=True, populate_existing=True)
                     if plan and getattr(plan, "servicing_facility_id", None):
+                        from app.models.coverage_closing import CoverageClosing
+                        from app.services.loan_portal_allocation import apply_external_receipt
                         from app.services.loan_servicing_payments import refresh_servicing_plan
+
+                        facility = await db.get(CoverageClosing, plan.servicing_facility_id)
+                        if facility:
+                            await apply_external_receipt(db, facility, source_kind="ach", source_id=transfer.id,
+                                amount_cents=transfer.amount_cents,
+                                received_on=transfer.funds_available_at.astimezone(FIRM_TIMEZONE).date(),
+                                reference=transfer.plaid_transfer_id or str(transfer.id))
 
                         await refresh_servicing_plan(db, plan)
                     elif plan:
@@ -3119,7 +3151,11 @@ async def apply_plaid_transfer_event(db: AsyncSession, event: dict[str, Any]) ->
                     installment.status = "returned"
                     plan = await db.get(PrivateFundingPaymentPlan, installment.plan_id, with_for_update=True, populate_existing=True)
                     if plan and getattr(plan, "servicing_facility_id", None):
+                        from app.services.loan_portal_allocation import reverse_external_receipt
                         from app.services.loan_servicing_payments import refresh_servicing_plan
+
+                        await reverse_external_receipt(db, source_kind="ach", source_id=transfer.id,
+                            reason=transfer.provider_failure_message or "ACH returned", reversed_at=transfer.returned_at)
 
                         await refresh_servicing_plan(db, plan, returned=True)
                     elif plan:
@@ -4008,7 +4044,7 @@ async def _supersede_private_plan(
                 select(PaymentTransfer.id)
                 .where(
                     PaymentTransfer.installment_id == installment.id,
-                    PaymentTransfer.status.in_({"submitting", "pending", "posted", "settled"}),
+                    PaymentTransfer.status.in_({"submitting", "submitted", "pending", "posted", "settled"}),
                 )
                 .limit(1)
             )

@@ -71,7 +71,7 @@ async def build_snapshot(db, facility, from_date=None, to_date=None):
     history = [row for row in ledger["history"] if _in_period(row["date"], period)]
     cash = [row for row in history if row["method"] != "client_credit"]
     credits = [row for row in history if row["method"] == "client_credit"]
-    settled = [row for row in cash if row["method"] == "manual" or row["status"] == payment_service.COLLECTED_TRANSFER_STATUS]
+    settled = [row for row in cash if (row["method"] in {"manual", "wire"} and row["status"] == "received") or row["status"] == payment_service.COLLECTED_TRANSFER_STATUS]
     pending_states = payment_service.PROCESSING_TRANSFER_STATUSES | {"action_required"}
     late_events = []
     undated_waivers = 0
@@ -91,7 +91,7 @@ async def build_snapshot(db, facility, from_date=None, to_date=None):
     waived = sum(row["amount_cents"] for row in late_events if row["activity_type"] == "waived")
     summary = {
         "gross_settled_cash_cents": sum(row["amount_cents"] for row in settled),
-        "net_cash_credited_cents": sum(row["credited_cents"] for row in cash),
+        "net_cash_credited_cents": sum(row.get("cash_credited_cents", row["credited_cents"]) for row in cash),
         "completed_refunds_cents": sum(row.get("refunded_cents", 0) for row in cash),
         "noncash_credits_cents": sum(row["credited_cents"] for row in credits),
         "pending_cents": sum(row["amount_cents"] for row in cash if row["status"] in pending_states),

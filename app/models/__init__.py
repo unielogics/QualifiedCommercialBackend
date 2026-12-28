@@ -279,7 +279,9 @@ from app.models.sms_message import SmsMessage  # noqa: F401
 from app.models.stored_signature import StoredSignature  # noqa: F401
 from app.models.sms_opt_out import SmsOptOut  # noqa: F401
 from app.models.user import User  # noqa: F401
-from app.models.user_access import UserAccessEvent, UserProductAccess  # noqa: F401
+from app.models.user_access import UserAccessEvent, UserLoanAccess, UserProductAccess  # noqa: F401
+from app.models import loan_portal_payments  # noqa: F401
+from app.models import loan_portal  # noqa: F401
 from app.models.vector_log import VectorLog  # noqa: F401
 
 from app.models.chatgpt_product_feed import ChatGPTFeedConfig, ChatGPTFeedRun  # noqa: F401
