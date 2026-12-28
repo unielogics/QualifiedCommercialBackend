@@ -130,9 +130,19 @@ async def unique_identity(db, draft, intake):
 
 
 async def blocked(db, row, draft, intake):
+    from app.services.concierge import response
+    from app.services.file_clients import NO_DIRECT_CONTACT
+
     return bool(
         (row and (row.recipient_key != key(draft.phone) or row.status == "suppressed"))
         or not await unique_identity(db, draft, intake)
+        or (
+            response.enabled()
+            and await db.scalar(
+                select(Client.contact_permission).where(Client.id == intake.client_id)
+            )
+            == NO_DIRECT_CONTACT
+        )
         or await is_opted_out(db, canonical_phone(draft.phone))
     )
 
@@ -166,6 +176,9 @@ async def cancel(db, row):
 
 async def stop(db, row, now, *, submitted=False):
     await cancel(db, row)
+    from app.services.concierge import response
+
+    await response.pause(db, row, now, revoked=not submitted)
     row.idle_at = row.due_at = None
     row.callback_requested, row.handoff = False, True
     if submitted:
@@ -218,6 +231,10 @@ async def preferences(db, row, payload, now, *, restricted=False):
         row.idle_at = row.due_at = None
         return
     if not (row.sms or row.whatsapp):
+        if not row.callback_requested:
+            from app.services.concierge import response
+
+            await response.pause(db, row, now, revoked=True)
         row.idle_at = None
         if not row.callback_requested:
             row.due_at = None
@@ -316,6 +333,26 @@ async def inbound(db, *, phone, to, client_id, provider, reference, intent, now)
     ):
         row.duplicates += 1
         return
+    from app.services.concierge import response, scoped_mcp
+
+    if intent == "stop":
+        from app.services.sms.optout import record_opt_out
+
+        await record_opt_out(db, phone_e164=canonical_phone(phone), source="sms_reply")
+        return
+    if intent not in ("callback", "handoff", "sensitive", "status", "next", "resume"):
+        intent = "handoff"
+
+    async def apply_intent():
+        await _record_inbound(db, row, intake, dedupe, now, intent)
+
+    if response.enabled():
+        await scoped_mcp.incoming(intent, apply_intent)
+    else:
+        await apply_intent()
+
+
+async def _record_inbound(db, row, intake, dedupe, now, intent):
     await cancel(db, row)
     row.reply_at, row.intent = now, intent
     row.due_at = row.due_at or await deadline(db, now)
@@ -325,6 +362,9 @@ async def inbound(db, *, phone, to, client_id, provider, reference, intent, now)
     if intent == "callback":
         row.callback_requested = True
     await enqueue(db, row, "inbound", now, dedupe=dedupe)
+    from app.services.concierge import response
+
+    await response.ingest(db, intake, kind="inbound", reference=dedupe, now=now, conversation=row)
     if row.handoff:
         row.status = "paused"
 

@@ -78,3 +78,87 @@ class Event(Base):
     provider: Mapped[str | None] = mapped_column(String(24))
     receipt: Mapped[str | None] = mapped_column(String(64))
     answered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ResponseLead(Base):
+    """One current internal response clock per canonical QC file. Never a consent grant."""
+
+    __tablename__ = "concierge_response_leads"
+    __table_args__ = (
+        Index("ix_response_open", "status", "started_at"),
+        Index("ix_response_wake", "next_at"),
+    )
+    intake_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("public_underwriting_intakes.id", ondelete="CASCADE"), primary_key=True
+    )
+    generation: Mapped[int] = mapped_column(default=1)
+    version: Mapped[int] = mapped_column(default=0)
+    source: Mapped[str] = mapped_column(String(40))
+    kind: Mapped[str] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16), default="open")
+    phase: Mapped[int] = mapped_column(default=0)
+    mode: Mapped[str] = mapped_column(String(16), default="review")
+    assistant_status: Mapped[str] = mapped_column(String(16), default="blocked")
+    assistant_event_id: Mapped[UUID | None] = mapped_column(Uuid)
+    assistant_eligible_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assistant_attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assistant_accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    assistant_delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    callback_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    callback_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    connected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_event: Mapped[str] = mapped_column(String(32))
+    last_event_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    __mapper_args__ = {"version_id_col": version, "version_id_generator": False}
+
+
+class ResponseEvent(Base):
+    __tablename__ = "concierge_response_events"
+    __table_args__ = (
+        UniqueConstraint("intake_id", "dedupe", name="uq_response_event"),
+        Index("ix_response_file_events", "intake_id", "at"),
+    )
+    id: Mapped[UUID] = mapped_column(Uuid, default=uuid4, primary_key=True)
+    intake_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("concierge_response_leads.intake_id", ondelete="CASCADE")
+    )
+    generation: Mapped[int]
+    kind: Mapped[str] = mapped_column(String(32))
+    dedupe: Mapped[str] = mapped_column(String(64))
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    actor_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class ResponseAlert(Base):
+    """Staff notification delivery, independent of applicant outreach and human SLAs."""
+
+    __tablename__ = "concierge_response_alerts"
+    __table_args__ = (
+        UniqueConstraint(
+            "intake_id", "generation", "phase", "recipient_id", name="uq_response_alert"
+        ),
+        Index("ix_response_dispatch", "state", "next_at"),
+    )
+    id: Mapped[UUID] = mapped_column(Uuid, default=uuid4, primary_key=True)
+    intake_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("concierge_response_leads.intake_id", ondelete="CASCADE")
+    )
+    generation: Mapped[int]
+    phase: Mapped[int]
+    recipient_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="CASCADE")
+    )
+    notification_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("notifications.id", ondelete="SET NULL")
+    )
+    state: Mapped[str] = mapped_column(String(24))
+    attempts: Mapped[int] = mapped_column(default=0)
+    next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

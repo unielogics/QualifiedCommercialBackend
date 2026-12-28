@@ -14,11 +14,16 @@ NotificationGroup = Literal["sms", "email", "general"]
 CONNECTION_ALERT_TARGET = "plaid_connection"
 WORKING_CAPITAL_ALERT_TARGET = "working_capital_alert"
 LEAD_ALERT_TARGET = "lead_activity"
+RESPONSE_TARGET = "lead_response"
 
 
 def recipient_scope(user: User):
     """Keep old privileged alerts private after a change of role or status."""
+    from app.services.concierge.alerts import can_view
+
     own = Notification.recipient_user_id == user.id
+    if not can_view(user):
+        own &= Notification.target_type.is_distinct_from(RESPONSE_TARGET)
     clerk_id = getattr(user, "clerk_id", None)
     if (
         user.role == Role.SUPER_ADMIN

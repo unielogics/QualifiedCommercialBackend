@@ -178,4 +178,7 @@ async def start_handoff(
             "variant": DEALER_VARIANT,
         },
     )
+    from app.services.concierge.response import ingest
+
+    await ingest(db, intake, kind="referral")
     return intake.id

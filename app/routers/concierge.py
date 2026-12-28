@@ -19,7 +19,9 @@ from app.schemas.quidity_submission import SafeValidationRoute
 from app.services import ultraflex_sessions as sessions
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
-from app.services.concierge import desk, state
+from app.services.concierge import alerts as routing
+from app.services.concierge import desk, response_desk, state
+from app.services.concierge import response as center
 
 
 def enabled(response: Response):
@@ -57,7 +59,16 @@ class Preferences(RequestHelp):
 
 
 class StaffAction(Revision):
-    action: Literal["claim", "release", "handoff", "escalate", "callback_done", "suggest", "retry", "sms_recorded"]
+    action: Literal[
+        "claim",
+        "release",
+        "handoff",
+        "escalate",
+        "callback_done",
+        "suggest",
+        "retry",
+        "sms_recorded",
+    ]
 
 
 async def portal(db, request, locale=None, payload=None):
@@ -112,6 +123,7 @@ async def portal(db, request, locale=None, payload=None):
             db.add(row)
             await db.flush()
         if row:
+            previous = row.version
             if isinstance(payload, Preferences):
                 await state.preferences(
                     db, row, payload, now, restricted=suppressed or progress.submitted
@@ -119,6 +131,18 @@ async def portal(db, request, locale=None, payload=None):
             else:
                 await state.request_callback(db, row, now)
             await db.flush()
+            if row.version != previous and not revoking:
+                is_callback = not isinstance(payload, Preferences)
+                lead = await center.ingest(
+                    db,
+                    intake,
+                    kind="callback" if is_callback else "preferences",
+                    reference=str(row.version),
+                    now=now,
+                    conversation=row,
+                )
+                if lead and (lead.owner_id or lead.status == "closed"):
+                    await center.sync_conversation(db, row, lead, now)
     rules = await agent_settings.load_firm_communication_rules(db)
     return {
         "scope": scope,
@@ -167,4 +191,54 @@ async def alerts(db: DB, user: Operator):
 async def action(intake_id: UUID, payload: StaffAction, db: DB, user: Operator):
     await desk.action(db, intake_id, user, payload, datetime.now(UTC))
     await db.flush()
+    return {"ok": True}
+
+
+RESPONSE = "/communications/lead-response"
+
+
+class ResponseAction(Revision):
+    action: Literal[
+        "claim",
+        "takeover",
+        "release",
+        "attempt",
+        "connected",
+        "callback_done",
+        "close",
+        "resume",
+        "manual",
+    ]
+
+
+async def duty(db: DB, user: Operator):
+    if not center.enabled():
+        raise HTTPException(404, "Unavailable.")
+    if not await routing.allowed(db, user):
+        raise HTTPException(403, "Duty access required.")
+    return user
+
+
+Responder = Annotated[User, Depends(duty)]
+
+
+@router.get(RESPONSE, dependencies=[Depends(require_funding_access)])
+async def response_queue(
+    db: DB,
+    user: Responder,
+    intake_id: UUID | None = None,
+    offset: Annotated[int, Query(ge=0)] = 0,
+    view: Literal["open", "closed", "all"] = "open",
+):
+    return await response_desk.inbox(db, user, intake_id, offset, view, datetime.now(UTC))
+
+
+@router.get(RESPONSE + "/alerts", dependencies=[Depends(require_funding_access)])
+async def response_alerts(db: DB, user: Responder):
+    return await response_desk.summary(db, datetime.now(UTC))
+
+
+@router.post(RESPONSE + "/{intake_id}", dependencies=[Depends(require_funding_access)])
+async def response_action(intake_id: UUID, payload: ResponseAction, db: DB, user: Responder):
+    await center.action(db, intake_id, user, payload, datetime.now(UTC))
     return {"ok": True}

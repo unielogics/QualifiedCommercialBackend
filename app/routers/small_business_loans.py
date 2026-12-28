@@ -608,6 +608,9 @@ async def receive(
                 },
             )
         )
+        from app.services.concierge.response import ingest
+
+        await ingest(db, intake, kind="submission")
         await db.commit()
     except IntegrityError:
         await db.rollback()

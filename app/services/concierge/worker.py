@@ -12,7 +12,7 @@ from app.models.concierge import Conversation, Event
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
 from app.services.communication_scope import canonical_phone
-from app.services.concierge import state
+from app.services.concierge import response, scoped_mcp, state
 from app.services.concierge.channels import Channels, Outcome
 
 log = logging.getLogger(__name__)
@@ -49,7 +49,15 @@ async def maintain(db, now):
             await state.stop(db, row, now)
             continue
         if row.due_at and state.utc(row.due_at) <= now and not row.escalated:
-            await escalate(db, row, now)
+            # The response center owns reassignment for enrolled requests.
+            if response.enabled() and await db.get(response.ResponseLead, row.intake_id):
+                row.escalated = True
+                row.handoff = True
+                await response.pause(db, row, now)
+                await state.cancel(db, row)
+                state.record(db, row, "escalate", now)
+            else:
+                await escalate(db, row, now)
         if row.idle_at and state.utc(row.idle_at) <= now:
             row.idle_at = None
             if (
@@ -100,6 +108,7 @@ async def reserve(db, now):
         row = await db.get(Conversation, event.intake_id, with_for_update=True)
         row.status, row.handoff = "review", True
         state.record(db, row, "uncertain", now)
+        await response.transition(db, event, "failed", now)
         return None
     event.state, event.next_at = "reserved", now + LEASE
     return event.id, event.intake_id
@@ -166,6 +175,7 @@ async def dispatch(db, reservation, now, *, channels=None):
     )
     if invalid:
         row.status = event.state = "draft"
+        await response.transition(db, event, "failed", now)
         return
     # One attempt per recipient per 30 seconds. Never send a stale replay in a burst.
     prior = await db.scalar(
@@ -177,17 +187,36 @@ async def dispatch(db, reservation, now, *, channels=None):
     if prior and state.utc(prior) + timedelta(seconds=30) > now:
         event.state, event.next_at = "pending", state.utc(prior) + timedelta(seconds=30)
         return
-    event.attempts += 1
+    mediated = response.enabled() and event.kind in ("welcome", "inbound")
+    outcome = Outcome("blocked")
+
+    async def send_reserved():
+        nonlocal outcome
+        if mediated:
+            if not await response.transition(db, event, "attempted", now):
+                return
+            text, ranked = await program.suggest(
+                progress, row.locale, row.intent, use_bedrock=get_settings().concierge_bedrock
+            )
+            if ranked:
+                state.record(db, row, "ranked", now)
+        else:
+            text = program.draft_text(progress, row.locale, row.intent)
+        if not text or (mediated and not response.enabled()):
+            return
+        event.attempts += 1
+        outcome = await channels.send(
+            db, channel=event.channel, draft=draft, intake=intake, text=text, key=event.id
+        )
+
     try:
         async with asyncio.timeout(18):
-            outcome = await channels.send(
-                db,
-                channel=event.channel,
-                draft=draft,
-                intake=intake,
-                text=program.draft_text(progress, row.locale, row.intent),
-                key=event.id,
-            )
+            if mediated:
+                await scoped_mcp.invoke(
+                    "send_step", send_reserved, progress=progress, locale=row.locale
+                )
+            else:
+                await send_reserved()
     except Exception:
         outcome = Outcome("unknown")
     if (
@@ -201,6 +230,7 @@ async def dispatch(db, reservation, now, *, channels=None):
         row.status, row.accepted_at = "accepted", row.accepted_at or accepted
         await answered(db, row, accepted)
         state.record(db, row, "accepted", accepted)
+        await response.transition(db, event, "accepted", accepted)
     elif outcome.status == "refused":
         if event.attempts >= MAX_ATTEMPTS:
             row.status = event.state = "dead_letter"
@@ -215,6 +245,8 @@ async def dispatch(db, reservation, now, *, channels=None):
     else:
         event.state, row.status, row.handoff = "uncertain", "review", True
         state.record(db, row, "uncertain", now)
+    if event.state in {"uncertain", "dead_letter", "draft"}:
+        await response.transition(db, event, "failed", now)
 
 
 async def receipt(db, provider, reference, status, now):
@@ -234,6 +266,8 @@ async def receipt(db, provider, reference, status, now):
     if not row or not event or event.state != "accepted":
         return
     event.state = status
+    if not await response.transition(db, event, status, now):
+        return
     if status == "delivered":
         row.delivered_at = row.delivered_at or now
         if row.status == "accepted":
