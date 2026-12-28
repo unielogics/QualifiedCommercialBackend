@@ -747,3 +747,25 @@ async def test_unknown_campaign_values_are_discarded_without_blocking_new_draft(
         intake = await db.scalar(select(PublicUnderwritingIntake))
         assert "signup_attribution" not in intake.intake_state
         deliveries.assert_not_called()
+
+
+async def test_field_reference_never_bypasses_applicant_verification(staged_app, monkeypatch):
+    from app.dealer_os import field_desk_router
+
+    app, _, _, deliveries = staged_app
+    linker = AsyncMock(return_value=True)
+    monkeypatch.setattr(field_desk_router, "link_verified_visit", linker)
+    body = {"handoff_id": str(uuid4()), "share_progress": True}
+    async with browser(app) as client:
+        assert (await client.post(f"{URL}/field-handoff", json=body)).status_code == 401
+        assert (await start(client)).status_code == 200
+        assert (await client.post(f"{URL}/field-handoff", json=body)).status_code == 403
+        await verify(client, deliveries, "email")
+        assert (await client.post(f"{URL}/field-handoff", json=body)).status_code == 403
+        await verify(client, deliveries, "sms")
+        assert (await client.post(f"{URL}/field-handoff", json={**body, "share_progress": False})).status_code == 422
+        linker.assert_not_called()
+        response = await client.post(f"{URL}/field-handoff", json=body)
+        assert response.status_code == 200 and response.json() == {"linked": True}
+        assert response.headers["cache-control"] == "no-store"
+        linker.assert_awaited_once()

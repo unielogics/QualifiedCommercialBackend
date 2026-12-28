@@ -287,6 +287,7 @@ from app.models.coverage_closing import CoverageClosing  # noqa: F401
 from app.models.financing_plan import FinancingPlanRevision  # noqa: F401
 from app.models.middesk_prefill_cache import MiddeskPrefillCacheEntry, MiddeskPrefillSnapshot  # noqa: F401
 from app.models.ez_term_draft import EzTermDraft  # noqa: F401
+from app.models.field_desk_handoff import FieldDeskHandoff  # noqa: F401
 from app.models.ultraflex_draft import UltraFlexDraft  # noqa: F401
 from app.models import concierge  # noqa: F401
 from app.models.ultraflex_owner_authorization import UltraFlexOwnerAuthorization  # noqa: F401
