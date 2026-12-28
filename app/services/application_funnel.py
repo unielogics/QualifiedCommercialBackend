@@ -236,7 +236,17 @@ def _review(submitted, *events):
     return None
 
 
-async def _ultraflex(db, period, groups):
+@dataclass
+class FileMilestones:
+    started: datetime
+    acquisition: dict
+    reached: dict
+    diverted: bool = False
+    unavailable: tuple = ()
+
+
+async def ultraflex_milestones(db, period):
+    """One normalized staged file for both drop-off and acquisition reporting."""
     stream = await db.stream(_staged_query(period, sqlite=db.get_bind().dialect.name == "sqlite"))
     async for batch in stream.partitions(400):
         active, statements, licenses = await _evidence(db, batch)
@@ -256,15 +266,13 @@ async def _ultraflex(db, period, groups):
             submitted = _first(row.submitted_at, row.receipt)
             saved = row.saved if isinstance(row.saved, list) else []
             cleared = row.outcome in ("prequalified", "review_needed") and "banking" in saved
-            cohort = groups["ultraflex", acquisition["source"]]
             sms, email = _utc(row.sms_verified_at), _utc(row.email_verified_at)
             if row.flow == "sms_first":
                 verification = email if row.fallback else sms
             else:
                 verification = max(sms, email) if sms and email else None
-            if not isinstance(row.saved, list):
-                cohort.unavailable.update(("business", "bank_check", "roster"))
-            cohort.record(_utc(row.started), {
+            history_missing = not isinstance(row.saved, list)
+            yield FileMilestones(_utc(row.started), acquisition, {
                 "verified": _first(sms, email), "verification": verification,
                 "access": row.pin_configured_at, "business": "business" in saved,
                 "bank": bool(plaid or manual or total),
@@ -273,10 +281,11 @@ async def _ultraflex(db, period, groups):
                 "roster": "owners" in saved, "owner_ids": current_ids, "submitted": submitted,
                 "reviewed": _review(submitted, row.staff, row.released, row.decision),
                 "funded": row.funded,
-            }, diverted=row.diverted or row.outcome == "not_matched" or not isinstance(row.saved, list))
+            }, diverted=row.diverted or row.outcome == "not_matched" or history_missing,
+                unavailable=("business", "bank_check", "roster") if history_missing else ())
 
 
-async def _ez(db, period, groups):
+async def ez_milestones(db, period):
     from app.models.ez_term_draft import EzTermDraft as Ez
 
     # A verification request by itself can be a resume attempt without a file.
@@ -288,7 +297,7 @@ async def _ez(db, period, groups):
     )
     async for row in rows:
         submitted = _utc(row.submitted_at)
-        groups["ez_term", "unknown"].record(_utc(row.saved_at), {
+        yield FileMilestones(_utc(row.saved_at), {"source": "unknown"}, {
             "verified": True, "submitted": submitted, "reviewed": _review(submitted, row.staff),
             "funded": row.funded,
         })
@@ -296,8 +305,11 @@ async def _ez(db, period, groups):
 
 async def read_funnel(db, period):
     groups = defaultdict(_Counts)
-    await _ultraflex(db, period, groups)
-    await _ez(db, period, groups)
+    for product, reader in (("ultraflex", ultraflex_milestones), ("ez_term", ez_milestones)):
+        async for event in reader(db, period):
+            cohort = groups[product, event.acquisition["source"]]
+            cohort.unavailable.update(event.unavailable)
+            cohort.record(event.started, event.reached, diverted=event.diverted)
     data = [counts.summary(*key) for key, counts in groups.items() if counts.starts >= MIN_GROUP]
     return FunnelReport(
         period=period, small_groups_hidden=len(data) < len(groups),

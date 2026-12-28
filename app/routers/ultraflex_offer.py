@@ -20,6 +20,14 @@ from app.db import get_db
 from app.deps import CurrentUser, FundingUser
 from app.enums import Role
 from app.request_context import client_ip
+from app.services.acquisition import (
+    AcquisitionReport,
+    Grain,
+    Product,
+    Selection,
+    periods,
+    read_acquisition,
+)
 from app.services.application_funnel import FunnelReport, read_funnel
 from app.services.file_overview import reporting_period
 from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
@@ -198,3 +206,21 @@ async def application_funnel(
         raise HTTPException(403, "Underwriter access required", headers=_NO_STORE)
     response.headers.update(_NO_STORE)
     return await read_funnel(db, reporting_period(date_from, date_to, timezone))
+
+
+@router.get("/admin/ai-underwriter-leads/acquisition", response_model=AcquisitionReport)
+async def acquisition(
+    user: FundingUser, db: Database, response: Response,
+    product: Product = "ultraflex", source: Selection = "all",
+    date_from: date | None = None, date_to: date | None = None,
+    timezone: Literal["America/New_York"] = "America/New_York",
+    compare: bool = True, grain: Grain | None = None,
+) -> AcquisitionReport:
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Underwriter access required", headers=_NO_STORE)
+    response.headers.update(_NO_STORE)
+    current, previous, combined, interval = periods(date_from, date_to, compare, grain)
+    spend = {}
+    if product == "offer":
+        spend = await run_in_threadpool(read_spend, get_settings().ultraflex_offer_spend_csv, combined)
+    return await read_acquisition(db, product, source, current, previous, combined, interval, spend)
