@@ -203,7 +203,7 @@ async def staff_progress(db, intakes):
                 details[flag] = progress[flag]
         if "submitted" in details.get("completed_steps", []):
             details["progress_stage"] = "submitted"
-        elif progress.get("stage") in ("started", "verification", "pin", "banking", "application", "enhanced", "submitted"):
+        elif progress.get("stage") in ("started", "verification", "pin", "business", "banking", "application", "enhanced", "submitted"):
             details["progress_stage"] = progress["stage"]
         try:
             details["last_saved_at"] = datetime.fromisoformat(progress["last_saved_at"]).isoformat()

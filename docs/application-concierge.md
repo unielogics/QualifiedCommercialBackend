@@ -2,7 +2,7 @@
 
 ## Scope and data flow
 
-Only the existing staged UltraFlex / 24-month EZ application is enrolled. A verified mobile and the protected draft with a PIN unlock read-only guidance. An explicit request starts a conversation. The migration creates two empty tables and never enrolls existing customers.
+Only staged 24-month UltraFlex applications can enroll. A verified mobile and the protected draft with a PIN unlock read-only guidance. An explicit request starts a conversation. Direct 3–5 year EZ Term recovery is a separate service. Its one-time email codes do not enroll a borrower in assistance.
 
 1. The public router uses the existing origin, protected cookie, PIN, verification and active room checks. The client echoes the contact scope and monotonic conversation version. Other tabs must reload on a conflict. Phone, intake and profile cannot be selected in the payload.
 2. `ai/concierge_progress.py` owns versioned program guidance. It checks current intake, profile, bucket, banking stage, saved milestones, distinct eligible uploads and current owner requirements. It returns allowlisted codes. No new bank retrieval, screening, document extraction, signing, consent or underwriting action occurs. The authenticated form alone explains the specific missing steps to the applicant.
@@ -38,9 +38,15 @@ Leave the existing handset gateway stopped until the separate QCRelay privacy re
 
 ## Staff and monitoring
 
+Messages shows the count of pending and overdue response deadlines to authorized funding staff. Open Application concierge for current permission, urgency, assignment and the exact file. A deadline alert alone gives no permission to contact anyone.
+
+One welcome event is created immediately on eligible opt-in. Its localized recovery link returns to normal authenticated access. It contains no applicant identifier, access token, private steps or marketing parameters. After authentication the applicant sees the current checklist and specific instructions in the secure form. A missing business confirmation appears before the banking step. Guidance refreshes after saved changes. No signed link or message bypasses OTP or the application PIN.
+
+For a first SMS already sent manually on the authorized business line, the assigned operator can record the completed action once. The control is available only for a verified, active, SMS-only request with a pending deadline and no ambiguous attempt, reply, callback or prior response. This action has no outbound connection. The staff timestamp records the time logged. It counts in first response metrics independently of provider acceptance and delivery. A draft, assignment, escalation or canceled confirmation never counts. Check the activity log before any manual action, including after an interrupted browser request.
+
 Open Messages → Application concierge. Verify the linked file and current contact permission before using the physical business line manually. Claim to pause automation. A request for a human remains assigned to staff until resolved or handed off. Confirm a completed callback only after it happened. Never count a draft, click or queue reservation as contact.
 
-The deadline counts 120 staffed seconds using firm working hours, initially weekdays 09:00–18:00 Eastern when unconfigured. Outside coverage only the portal is immediate. An unanswered request becomes urgent and returns to the staff pool. Queue age, errors, replay count, paused state and transport readiness appear alongside the cohort. Investigate stalled work or a disconnected provider before any activation. The desk uses wall-clock response times from the first eligible request per intake to the first acceptance or attested callback. Inbound metrics use each reply to the next response. Percentages include unanswered inquiries. Percentiles use answered inquiries. Submitted counts require an actual receipt and completions use submission after enrollment. Human review is a current queue count. No ad events or personal identifiers are exported.
+The deadline counts 120 staffed seconds using firm working hours, initially weekdays 09:00–18:00 Eastern when unconfigured. Outside coverage only the portal is immediate. An unanswered request becomes urgent and returns to the staff pool. Queue age, errors, replay count, paused state and transport readiness appear alongside the cohort. Investigate stalled work or a disconnected provider before any activation. The desk uses elapsed time from the first eligible request per intake to the first acceptance, recorded staff SMS or attested callback. Inbound metrics use each reply to the next response. Percentages include unanswered inquiries. Percentiles use answered inquiries. Submitted counts require an actual receipt and completions use submission after enrollment. Human review is a current queue count. No ad events or personal identifiers are exported.
 
 ## Release and rollback
 

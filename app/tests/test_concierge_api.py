@@ -82,6 +82,10 @@ async def test_public_scope_no_default_no_telemetry_and_kill_switch(room, monkey
         assert data["scope"] == secured["verification"]["scope"]
         assert not data["sms"] and not data["whatsapp"] and data["version"] == 0
         assert data["next_step"] == "banking"
+        steps = [item["step"] for item in data["checklist"]]
+        assert steps[0] == "banking" and "statements" not in steps
+        assert data["checklist"][0]["instruction"] == data["guidance"]
+        assert "verification" not in steps and "email" in steps
         assert ("three original" in data["guidance"]) == (lang == "en")
         for private in [
             CONTACT["email"],
@@ -112,6 +116,49 @@ async def test_public_scope_no_default_no_telemetry_and_kill_switch(room, monkey
     monkeypatch.setattr(get_settings(), "concierge_enabled", False)
     assert (await client.get(HELP)).status_code == (await client.get(STAFF)).status_code == 404
     assert (await client.get(URL)).status_code == 200
+
+
+async def test_quick_start_only_enrolls_after_pin_and_opt_in_updates_private_checklist(staged_app):  # noqa: F811
+    from app.tests.test_ultraflex_quick_start import BODY
+
+    app, db, _, otp = staged_app
+    app.include_router(concierge.router, prefix="/api/v1")
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=uuid4(), role=Role.LOAN_EXEC, account_status="active"
+    )
+    async with browser(app) as client, browser(app) as stranger:
+        start = await client.post(URL + "/start", json=BODY)
+        assert start.status_code == 200
+        verified = await verify(client, otp, "sms", code_length=4)
+        denied = await client.post(HELP + "/preferences", json=choices(verified, sms=True))
+        assert denied.status_code == 409
+        assert not await db.scalar(select(Conversation))
+        secure = (await client.post(URL + "/pin", json={"pin": PIN})).json()
+        assert (await client.get(HELP)).json()["next_step"] == "business"
+        assert (await stranger.get(HELP)).status_code == 401
+        assert not await db.scalar(select(Conversation))
+        consent = choices(secure, sms=True)
+        first = await client.post(HELP + "/preferences", json=consent)
+        assert first.status_code == 200 and first.json()["checklist"][0]["step"] == "business"
+        assert "negocio" in first.json()["checklist"][0]["instruction"]
+        assert (await client.post(HELP + "/preferences", json=consent)).status_code == 409
+        welcome = (await client.get(STAFF)).json()["items"][0]
+        assert welcome["status"] == "draft" and "/es/ultraflex?resume=1#apply" in welcome["draft"]
+        assert welcome["due_at"] and not welcome["accepted_at"] and not welcome["delivered_at"]
+        assert not any(term in welcome["draft"] for term in ("Ana", "Taller", "negocio", "87000", "banco"))
+        saved = await client.patch(URL, json={
+            "revision": secure["revision"], "business": BUSINESS, "business_confirmed": True,
+        })
+        assert saved.status_code == 200
+        current = (await client.get(HELP + "?locale=en")).json()
+        assert current["checklist"][0]["step"] == "banking"
+        assert "three original" in current["checklist"][0]["instruction"]
+        assert all(step["step"] != "business" for step in current["checklist"])
+        assert await db.scalar(select(func.count()).select_from(Event).where(Event.kind == "welcome")) == 1
+        assert (await client.post(HELP + "/preferences", json=choices(secure, current["version"]))).status_code == 200
+        assert not (await client.get(STAFF)).json()["items"][0]["draft"]
+        assert (await client.get(STAFF + "/alerts")).json()["waiting"] == 0
+        assert otp.await_count == 1
 
 
 async def test_consent_versions_suppression_and_replay(room, caplog):
@@ -150,6 +197,56 @@ async def test_consent_versions_suppression_and_replay(room, caplog):
         ).all()
     )
     assert "2025550104" not in caplog.text and otp.await_count == 1
+
+
+async def test_manual_first_sms_attested_once_without_delivery_claim_or_provider(room):
+    client, db, actor, secured, otp = room
+    alerts = STAFF + "/alerts"
+    assert (await client.get(alerts)).json() == {"waiting": 0, "overdue": 0}
+    actor.role = Role.CLIENT
+    assert (await client.get(alerts)).status_code == 403
+    actor.role = Role.LOAN_EXEC
+    assert (await client.post(HELP + "/preferences", json=choices(secured, sms=True))).status_code == 200
+    assert (await client.get(alerts)).json() == {"waiting": 1, "overdue": 0}
+    row = await db.scalar(select(Conversation))
+    assert await desk.alerts(db, state.utc(row.due_at)) == {"waiting": 1, "overdue": 1}
+    item = (await client.get(STAFF)).json()["items"][0]
+    assert item["draft"] and not item["can_record_sms"]
+    url = STAFF + "/" + item["intake_id"]
+    record = {"action": "sms_recorded", "version": item["version"]}
+    assert (await client.post(url, json=record)).status_code == 409
+    assert (await client.post(url, json={**record, "action": "claim"})).status_code == 200
+    claimed = (await client.get(STAFF)).json()["items"][0]
+    assert claimed["can_record_sms"]
+    record["version"] = claimed["version"]
+    assert (await client.post(url, json=record)).status_code == 200
+    assert (await client.post(url, json=record)).status_code == 409
+    after = (await client.get(STAFF)).json()
+    row = after["items"][0]
+    assert not row["can_record_sms"] and not row["draft"] and not row["due_at"]
+    assert not row["accepted_at"] and not row["delivered_at"] and not row["callback_at"]
+    assert after["metrics"]["staff_sms_recorded"] == after["metrics"]["contacted"] == 1
+    assert after["metrics"]["within_120_pct"] == 100
+    assert (await client.post(url, json={**record, "version": row["version"]})).status_code == 409
+    assert (await client.get(alerts)).json() == {"waiting": 0, "overdue": 0}
+    assert otp.await_count == 1
+
+
+@pytest.mark.parametrize("whatsapp", [True, False])
+async def test_no_manual_sms_for_whatsapp_or_revoked_permission(room, whatsapp):
+    client, db, _, secured, _ = room
+    payload = choices(secured, sms=not whatsapp, whatsapp=whatsapp)
+    await client.post(HELP + "/preferences", json=payload)
+    item = (await client.get(STAFF)).json()["items"][0]
+    url = STAFF + "/" + item["intake_id"]
+    await client.post(url, json={"action": "claim", "version": item["version"]})
+    if not whatsapp:
+        await record_opt_out(db, phone_e164="+12025550104")
+        await db.commit()
+    current = (await client.get(STAFF)).json()["items"][0]
+    assert not current["can_record_sms"]
+    assert (await client.post(url, json={"action": "sms_recorded", "version": current["version"]})).status_code == 409
+    assert not await db.scalar(select(Event).where(Event.kind == "sms_recorded"))
 
 
 async def test_staff_callback_takeover_stale_owner_metrics_and_scope(room):

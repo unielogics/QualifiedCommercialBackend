@@ -41,14 +41,17 @@ from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.program_display import ULTRAFLEX_PROGRAM_KEY, ULTRAFLEX_PROGRAM_NAME
 from app.routers import ultraflex_documents
+from app.routers.ez_term_drafts import router as ez_term_draft_router
 from app.routers.quidity_reviews import naics_codes
 from app.routers.ultraflex_application import router as ultraflex_application_router
 from app.routers.ultraflex_owners import router as ultraflex_owner_router
 from app.routers.ultraflex_sessions import router as ultraflex_session_router
+from app.schemas.ez_term_draft import Version as EzDraftVersion
 from app.schemas.quidity_review import ReviewRequest
 from app.schemas.quidity_submission import Purpose, QuidityCapture, SafeValidationRoute
 from app.services import (
     application_profiles,
+    ez_term_drafts,
     funding_programs,
     funding_requests,
     middesk_prefill,
@@ -86,6 +89,7 @@ class LoanReviewRequest(ReviewRequest):
     quidity_environment: Literal["sandbox", "live"] | None = None
     use_of_funds: list[Purpose] | None = Field(default=None, min_length=1, max_length=7)
     campaign_attribution: dict[str, str] = Field(default_factory=dict)
+    ez_draft: EzDraftVersion | None = Field(default=None, exclude=True)
 
     @field_validator("campaign_attribution", mode="before")
     @classmethod
@@ -94,6 +98,10 @@ class LoanReviewRequest(ReviewRequest):
 
     @model_validator(mode="after")
     def validate_selection(self):
+        if self.ez_draft is not None and (
+            self.program_key != "small_business_ez_term" or self.program_keys is not None
+        ):
+            raise ValueError("Saved EZ Term answers apply only to a direct EZ Term review.")
         if self.program_keys is not None:
             if self.program_keys[0] != self.program_key:
                 raise ValueError("The primary program must be the first selection.")
@@ -160,6 +168,7 @@ router.include_router(ultraflex_documents.router)
 router.include_router(ultraflex_session_router)
 router.include_router(ultraflex_application_router)
 router.include_router(ultraflex_owner_router)
+router.include_router(ez_term_draft_router)
 admin = APIRouter(prefix="/admin/small-business-loans", tags=["small-business-loans"])
 _STARTS: dict[str, float] = {}
 
@@ -434,6 +443,11 @@ async def receive(
     if previous is not None:
         return await _receipt_with_submission(db, previous, fingerprint)
 
+    direct_ez = payload.program_key == "small_business_ez_term" and payload.program_keys is None
+    ez_record = (
+        await ez_term_drafts.for_submission(db, request, payload)
+        if payload.ez_draft is not None else None
+    )
     if payload.quidity_application is not None and not (
         ULTRAFLEX_PUBLIC_MIN_AMOUNT <= payload.requested_amount <= ULTRAFLEX_PUBLIC_MAX_AMOUNT
     ):
@@ -530,6 +544,7 @@ async def receive(
             intake_state={
                 **(quidity_submissions.public_business_state(payload.quidity_application, payload.industry_description) if payload.quidity_application else {}),
                 "source": "small_business_loans",
+                **({"experience_mode": "ez_term_direct"} if direct_ez else {}),
                 "signup_attribution": {
                     "campaign": campaign,
                     **form_attribution("loan", payload.source_path, fallback=page),
@@ -555,6 +570,8 @@ async def receive(
             ultraflex_documents.provision(db, intake)
         await db.flush()
         profile = await application_profiles.provision_profile_for_intake(db, intake)
+        if ez_record is not None:
+            ez_term_drafts.submitted(ez_record, response, intake.id)
         profile.funding_category = payload.program_key
         profile.program_selection_mode = "manual"
         profile.industry = (industry or "")[:80] or None

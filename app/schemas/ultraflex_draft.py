@@ -140,6 +140,26 @@ class DraftOwner(StrictModel):
         return us_phone(value) if value else None
 
 
+class QuickStart(StrictModel):
+    """An initial point of contact, never an assertion of ownership or authorization."""
+    business_name: str = Field(min_length=2, max_length=180)
+    first_name: str = Field(min_length=1, max_length=40, pattern=APPLICANT_NAME_PATTERN)
+    last_name: str = Field(min_length=1, max_length=80, pattern=APPLICANT_NAME_PATTERN)
+
+    @field_validator("first_name", "last_name", "business_name")
+    @classmethod
+    def normalize_words(cls, value):
+        return " ".join(value.split())
+
+    @model_validator(mode="after")
+    def personal_contact(self):
+        if not is_person_name_pair(self.first_name, self.last_name):
+            raise ValueError("Enter a personal contact name.")
+        if not any(char.isalnum() for char in self.business_name):
+            raise ValueError("Enter the business name.")
+        return self
+
+
 class StartDraft(StrictModel):
     source_path: str | None = Field(default=None, max_length=256)
     guide_source: GuideSource | None = None
@@ -147,6 +167,7 @@ class StartDraft(StrictModel):
     guide_ad_metadata: dict[str, str] = Field(default_factory=dict)
     amount_requested: int | None = Field(default=None, strict=True, ge=50000, le=250000, multiple_of=1000)
     contact: DraftContact
+    quick_start: QuickStart | None = None
     locale: Literal["en", "es"] = "en"
     applicant_role: ApplicantRole | None = None
     privacy_acknowledged: Literal[True]
@@ -189,6 +210,11 @@ class StartDraft(StrictModel):
 
     @model_validator(mode="after")
     def identifiable_contact(self):
+        if self.quick_start and (
+            self.application_flow != "banking_first" or self.verification_flow != "sms_first"
+            or self.amount_requested is None
+        ):
+            raise ValueError("Quick starts require an amount and the protected banking-first flow.")
         if self.application_flow == "banking_first":
             if self.applicant_role is not None or self.contact.full_name:
                 raise ValueError("Confirm the applicant’s name and role after banking.")

@@ -839,6 +839,12 @@ def start_scheduler() -> None:
         id="tax_partner_payout_alerts", replace_existing=True, coalesce=True, max_instances=1,
     )
     from app.services.concierge.worker import run as concierge_tick
+    from app.services.ez_term_drafts import purge_expired
+
+    scheduler.add_job(
+        _wrap(purge_expired), "interval", hours=1,
+        id="ez_term_draft_expiry", replace_existing=True, coalesce=True, max_instances=1,
+    )
 
     scheduler.add_job(
         _wrap(concierge_tick), "interval", seconds=10, id="concierge_tick",

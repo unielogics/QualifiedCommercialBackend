@@ -30,7 +30,7 @@ from app.services.sms.optout import is_opt_out_keyword
 from app.services.ultraflex_progress import _statement_buckets, saved_steps
 from app.services.ultraflex_sessions import CASE_STATE_KEY
 
-GUIDANCE_VERSION = "ultraflex-concierge-v1"
+GUIDANCE_VERSION = "ultraflex-concierge-v2"
 
 Stage = Literal["started", "verification", "pin", "banking", "application", "review", "submitted", "inactive"]
 Step = Literal[
@@ -336,6 +336,20 @@ def explain(progress: Progress, locale: str, intent: str = "next") -> str:
     return answer
 
 
+def secure_checklist(progress: Progress, locale: str) -> list[dict[str, str]]:
+    """Return private instructions only for this authenticated file, in action order."""
+    if progress.review or progress.submitted:
+        return []
+    items = []
+    for step in progress.missing or [progress.next_step]:
+        # A pending import can also satisfy the statement step. Do not ask twice.
+        if step == "statements" and "banking" in progress.missing:
+            continue
+        scoped = progress.model_copy(update={"next_step": step})
+        items.append({"step": step, "instruction": explain(scoped, locale)})
+    return items
+
+
 def _actions(progress: Progress, intent: str) -> tuple[str, ...]:
     # Fixed safety branches cannot be changed by Bedrock.
     if intent == "stop":
@@ -366,7 +380,7 @@ _MESSAGES = {
               "Nuestro equipo puede ayudarle. Use el formulario seguro para datos privados."),
     "check": ("Check your application securely here.", "Consulte su solicitud de forma segura aquí."),
     "resume": ("Ready to continue your application?", "¿Desea continuar con su solicitud?"),
-    "guide": ("Find your next step in the secure application.", "Vea el próximo paso en la solicitud segura."),
+    "guide": ("Sign in to see your saved checklist and continue.", "Inicie sesión para ver su lista de pendientes y continuar."),
     "upload": ("Use only the secure form for uploads.", "Use solo el formulario seguro para subir archivos."),
     "verify": ("Verify privately in the form. Never share codes.",
                "Verifíquese en el formulario. Nunca comparta códigos."),
