@@ -83,6 +83,9 @@ async def test_default_idempotency_and_no_outreach(setup):
     assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 0
     changed = await client.post(ROOT, json={**body, "amount": 150000})
     assert changed.status_code == 409
+    await db.refresh(setup[3])
+    duplicate = await client.post(ROOT, json={**body, "request_id": str(uuid4())})
+    assert duplicate.status_code == 409
 
 
 async def test_new_intake_choices_are_strict_and_secondary_is_explicit(setup):
@@ -131,6 +134,13 @@ async def test_verified_link_preserves_source_and_single_canonical_intake(setup)
     args = dict(email="avery@example.com", phone="+12025550147", program_key=ULTRAFLEX_PROGRAM_KEY)
     assert not await routes.link_verified_visit(db, row.id, intake, **{**args, "email": "different@example.com"})
     assert row.intake_id is None
+    rep.dealer_prospect_pipeline_enabled = False
+    assert not await routes.link_verified_visit(db, row.id, intake, **args)
+    rep.dealer_prospect_pipeline_enabled = True
+    prospect = await db.get(DealerProspect, row.prospect_id)
+    prospect.owner_user_id = setup[4].id
+    assert not await routes.link_verified_visit(db, row.id, intake, **args)
+    prospect.owner_user_id = rep.id
     assert await routes.link_verified_visit(db, row.id, intake, **args)
     assert await routes.link_verified_visit(db, row.id, intake, **args)
     assert intake.source_detail == "Original ad"
