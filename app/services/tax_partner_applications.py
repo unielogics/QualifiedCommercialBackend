@@ -588,6 +588,9 @@ async def submit(db, user, draft_id, payload, request):
     touch(row)
     event(db, row, user, "application.submitted", **row.submission)
     await db.flush()
+    from app.services.concierge.response import ingest
+
+    await ingest(db, intake, kind="submission", now=submitted_at)
     return {**await read_row(db, row), "deduplicated": False}
 
 

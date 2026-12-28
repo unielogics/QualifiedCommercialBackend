@@ -215,6 +215,12 @@ class Settings(BaseSettings):
     quidity_public_enabled: bool = False
     ultraflex_staged_enabled: bool = False
     # The secure assistant and supervised queue are independent of carrier activation.
+    # Internal funding duty roster. Never activates applicant outreach or enrolls existing files.
+    lead_response_enabled: bool = False
+    lead_response_push_enabled: bool = False
+    lead_response_duty_ids: str = ""
+    lead_response_backup_ids: str = ""
+    lead_response_push_device_ids: str = ""
     concierge_enabled: bool = True
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False

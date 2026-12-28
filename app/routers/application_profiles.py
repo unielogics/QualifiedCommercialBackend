@@ -4426,6 +4426,10 @@ async def public_room_update_application(
         target_type="intake", target_id=intake.id,
         metadata={"changed_fields": sorted(changes)},
     )
+    if payload.submit and intake.bucket_upload_link_id == link.id:
+        from app.services.concierge.response import ingest
+
+        await ingest(db, intake, kind="submission")
     await db.commit()
     return read_application(intake, profile)
 

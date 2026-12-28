@@ -10261,6 +10261,9 @@ async def _start_rep_appointment_application(
             "profile_id": str(profile.id),
         },
     )
+    from app.services.concierge.response import ingest
+
+    await ingest(db, intake, kind="referral")
     if commit:
         await db.commit()
     else:
@@ -13456,6 +13459,10 @@ async def set_rep_appointment_outcome(
         appt.converted_intake_id = converted_intake_id or appt.converted_intake_id
         if converted_dealer:
             appt.dealer_id = converted_dealer.id
+        if converted_intake_id:
+            from app.services.concierge.sources import record_referral
+
+            await record_referral(db, converted_intake_id)
     _record_appointment_activity(
         db,
         appt,

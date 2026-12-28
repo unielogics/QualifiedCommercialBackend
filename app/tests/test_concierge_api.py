@@ -32,10 +32,12 @@ STAFF = "/api/v1/communications/concierge"
 
 
 @pytest.fixture
-async def room(staged_app):  # noqa: F811
+async def room(staged_app, monkeypatch):  # noqa: F811
     app, db, _, otp = staged_app
     app.include_router(concierge.router, prefix="/api/v1")
     operator = User(id=uuid4(), name="Staff", email="staff@example.test", role=Role.LOAN_EXEC)
+    operator.clerk_id = "user_eligible_staff"
+    monkeypatch.setattr(get_settings(), "lead_response_duty_ids", str(operator.id))
     db.add(operator)
     await db.commit()
     actor = SimpleNamespace(id=operator.id, role=Role.LOAN_EXEC, account_status="active")

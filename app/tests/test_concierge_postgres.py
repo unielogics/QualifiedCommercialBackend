@@ -76,7 +76,7 @@ def _prerequisites(connection):
         (state.Draft, None),
         (state.Intake, None),
         (DealerSmsConsent, None),
-        (state.Client, {"id", "phone"}),
+        (state.Client, {"id", "phone", "contact_permission"}),
         (state.Bucket, {"id", "archived_at"}),
         (state.DealerRepContact, {"id", "phone_e164"}),
         (

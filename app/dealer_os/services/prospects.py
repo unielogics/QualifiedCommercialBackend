@@ -3089,6 +3089,10 @@ async def complete_target_conversion(
         },
     )
     await db.flush()
+    if target == "dealer_ai_intake":
+        from app.services.concierge.sources import record_referral
+
+        await record_referral(db, destination_id)
 
 
 def random_room_pin() -> str:

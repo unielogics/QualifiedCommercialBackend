@@ -4472,6 +4472,8 @@ async def request_ai_chat(
         await db.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Invalid access code")
     bucket = await _load_bucket_or_404(db, link.bucket_id)
+    from app.services.concierge.sources import portal_inbound
+
     if engagement.is_paused(link):
         # A person from the desk is answering in this thread; record the message
         # and leave the reply to them.
@@ -4484,6 +4486,7 @@ async def request_ai_chat(
             upload_link=link,
             sender_kind="client",
         )
+        await portal_inbound(db, row, link=link)
         await db.commit()
         return BucketAIChatResponse(
             messages=[BucketAIMessageRead.model_validate(row)],
@@ -4498,6 +4501,8 @@ async def request_ai_chat(
         upload_link=link,
         sender_kind="client",
     )
+    if messages:
+        await portal_inbound(db, messages[0], link=link)
     assistant = next((message for message in reversed(messages) if message.role == "assistant"), None)
     if assistant:
         await author_actions_for_message(db, message=assistant, upload_link=link)

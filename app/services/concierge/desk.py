@@ -260,6 +260,8 @@ async def action(db, intake_id, user, payload, now):
     name = payload.action
     if name not in ("claim", "handoff", "escalate") and row.owner_id != user.id:
         raise HTTPException(409, "Claim this request first.")
+    from app.services.concierge import response
+    await response.legacy_action(db, row, user, name, now)
     if name == "escalate":
         await worker.escalate(db, row, now, user.id)
         return

@@ -31,7 +31,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from typing import Any
+from pathlib import Path
+from typing import Any, Literal
 from uuid import UUID
 
 import firebase_admin
@@ -78,7 +79,7 @@ def _ensure_fcm() -> bool:
                 cred = credentials.Certificate(path)
                 firebase_admin.initialize_app(cred)
             except Exception:  # noqa: BLE001
-                log.exception("push: firebase-admin init failed (path=%s)", path)
+                log.error("push: firebase-admin initialization failed")
                 _fcm_failed = True
                 return False
         _fcm_done = True
@@ -144,7 +145,7 @@ async def _ensure_apns() -> Any:
                 use_sandbox=s.apns_use_sandbox,
             )
         except Exception:  # noqa: BLE001
-            log.exception("push: aioapns init failed (key_path=%s)", key_path)
+            log.error("push: aioapns initialization failed")
             _apns_failed = True
             return None
         log.info(
@@ -164,6 +165,113 @@ def _string_data(data: dict[str, Any] | None) -> dict[str, str]:
             continue
         out[str(k)] = v if isinstance(v, str) else str(v)
     return out
+
+
+_response_apns_client: Any = None
+
+
+async def _ensure_response_apns() -> Any:
+    """Single-attempt staff pool. Do not activate or reconfigure legacy pushes.
+
+    aioapns passes the key directly to its signer, so supply the existing .p8
+    contents. Never log this key, its location or provider exception strings.
+    """
+    global _response_apns_client
+    async with _apns_lock:
+        if _response_apns_client is not None:
+            return _response_apns_client
+        cfg = get_settings()
+        path = cfg.apns_key_path.strip()
+        key_id = cfg.apns_key_id.strip()
+        team_id = cfg.apns_team_id.strip()
+        topic = cfg.apns_bundle_id.strip()
+        if not all((path, key_id, team_id, topic)):
+            return None
+        try:
+            from aioapns import APNs
+
+            key = await asyncio.to_thread(Path(path).read_text, encoding="ascii")
+            if not key.startswith("-----BEGIN PRIVATE KEY-----"):
+                return None
+            _response_apns_client = APNs(
+                key=key,
+                key_id=key_id,
+                team_id=team_id,
+                topic=topic,
+                use_sandbox=cfg.apns_use_sandbox,
+                max_connection_attempts=1,
+            )
+        except Exception:
+            return None
+        return _response_apns_client
+
+
+async def send_lead_response_alert(
+    *, platform: str, token: str, locale: str, ttl: int
+) -> Literal["accepted", "unavailable", "failed", "retry", "uncertain"]:
+    """One preverified device only. No file data or URLs cross the transport.
+
+    The caller reserves the attempt and verifies ownership immediately beforehand.
+    A provider response proves acceptance only. Never prune or fan out the device
+    registration from this workflow, and never log transport exception strings.
+    """
+    cfg = get_settings()
+    if (
+        not cfg.concierge_enabled
+        or not cfg.lead_response_enabled
+        or not cfg.lead_response_push_enabled
+        or ttl <= 0
+    ):
+        return "unavailable"
+    title = "Qualified Commercial"
+    body = (
+        "Abra QC para revisar una alerta del equipo."
+        if locale == "es"
+        else "Open QC to review a team alert."
+    )
+    data = {"kind": "lead_response"}
+    try:
+        if platform == "ios":
+            from aioapns import NotificationRequest, PushType
+
+            client = await _ensure_response_apns()
+            if not client:
+                return "unavailable"
+            result = await client.send_notification(
+                NotificationRequest(
+                    device_token=token,
+                    message={
+                        "aps": {"alert": {"title": title, "body": body}, "sound": "default"},
+                        **data,
+                    },
+                    push_type=PushType.ALERT,
+                    time_to_live=ttl,
+                )
+            )
+            if result.is_successful:
+                return "accepted"
+            return "retry" if str(result.status) == "429" else "failed"
+        if platform not in {"android", "device"} or not await asyncio.to_thread(_ensure_fcm):
+            return "unavailable"
+        message = messaging.Message(
+            token=token,
+            notification=messaging.Notification(title=title, body=body),
+            data=data,
+            android=messaging.AndroidConfig(
+                priority="high",
+                ttl=ttl,
+                notification=messaging.AndroidNotification(channel_id="default", sound="default"),
+            ),
+        )
+        reference = await asyncio.to_thread(messaging.send, message)
+        return "accepted" if reference else "uncertain"
+    except Exception as exc:
+        status = getattr(getattr(exc, "http_response", None), "status_code", None)
+        if status == 429:
+            return "retry"
+        if status in {400, 401, 403, 404, 410}:
+            return "failed"
+        return "uncertain"
 
 
 async def _send_fcm(
@@ -200,7 +308,7 @@ async def _send_fcm(
         return 0, []
     sent = 0
     dead: list[UUID] = []
-    for resp, (_tok, tok_id) in zip(batch.responses, rows):
+    for resp, (_tok, tok_id) in zip(batch.responses, rows, strict=False):
         if resp.success:
             sent += 1
             continue

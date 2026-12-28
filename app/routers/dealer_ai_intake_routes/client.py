@@ -227,6 +227,9 @@ async def start_my_dealer_intake(
     await core.capital_readiness_service.advisory_recompute_profiles(
         db, [profile], event_key=f"client-start:{intake.id}",
     )
+    from app.services.concierge.response import ingest
+
+    await ingest(db, intake, kind="verified_start")
     await db.commit()
     return ClientStartResponse(intake_id=intake.id, created=True)
 
@@ -527,6 +530,10 @@ async def my_dealer_intake_chat(
         chat_messages, assistant_message, _paused = await core._client_chat_turn(
             db, intake, payload.message.strip(), actor_name=user.name or intake.full_name, user=user
         )
+        if chat_messages:
+            from app.services.concierge.sources import portal_inbound
+
+            await portal_inbound(db, chat_messages[0], intake=intake, user=user)
         messages = chat_messages
     await db.commit()
     intake = await core._load_client_intake(db, user, intake_id, allow_pending_signing=True)

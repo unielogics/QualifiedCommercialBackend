@@ -283,7 +283,7 @@ async def _active_intake(db, draft, *, lock=False):
     return intake
 
 
-async def sync_progress(db, draft, *, intake=None):
+async def sync_progress(db, draft, *, intake=None, contact_confirmed=False):
     """Save the minimal progress projection visible to staff on the canonical intake."""
     intake = intake or await _active_intake(db, draft, lock=True)
     now = datetime.now(UTC)
@@ -307,6 +307,10 @@ async def sync_progress(db, draft, *, intake=None):
     from app.services.concierge.state import saved
 
     await saved(db, draft, intake, now)
+    if contact_confirmed and not draft.submitted_at:
+        from app.services.concierge.response import ingest
+
+        await ingest(db, intake, kind="verified_start", now=now)
 
 
 async def _claim_contact_pair(db, email, phone, *, exclude=None):
@@ -645,12 +649,13 @@ async def confirm_code(db, draft, channel, challenge, code):
     if outcome is not True:
         raise HTTPException(403, "That code could not be verified. Check the latest message or request a new code.")
     verification.consume(draft, channel)
+    first_contact = not (draft.email_verified_at or draft.sms_verified_at)
     if channel == "email":
         draft.email_verified_at = datetime.now(UTC)
     else:
         draft.sms_verified_at = datetime.now(UTC)
     draft.revision += 1
-    await sync_progress(db, draft)
+    await sync_progress(db, draft, contact_confirmed=first_contact)
     return draft
 
 
@@ -720,6 +725,7 @@ async def confirm_resume(db, request, response, challenge, code, pin):
             await verification.failed(db, draft, "resume")
             raise error
     resume_via_email = (draft.verification or {}).get("resume", {}).get("channel", "email") == "email"
+    first_contact = not (draft.email_verified_at or draft.sms_verified_at)
     if verification.is_sms_first(draft):
         if resume_via_email and (protected or verification.primary_channel(draft) == "email"):
             draft.email_verified_at = datetime.now(UTC)
@@ -733,7 +739,7 @@ async def confirm_resume(db, request, response, challenge, code, pin):
     resume_base_revision = draft.revision if protected else None
     draft.revision += 1
     _rotate_session(draft, response, protected=protected)
-    await sync_progress(db, draft, intake=intake)
+    await sync_progress(db, draft, intake=intake, contact_confirmed=first_contact and bool(draft.email_verified_at))
     return draft, resume_base_revision
 
 

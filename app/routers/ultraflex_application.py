@@ -818,6 +818,9 @@ async def submit_application(payload: FinalApplication, request: Request, respon
     draft.revision += 1
     intake.outcome_status = "submitted"
     await sync_progress(db, draft, intake=intake)
+    from app.services.concierge.response import ingest
+
+    await ingest(db, intake, kind="submission", now=now)
     await db.commit()
     return {"review": _display_review(case_data(intake), delivery, now), "bank_outcome": outcome}
 
