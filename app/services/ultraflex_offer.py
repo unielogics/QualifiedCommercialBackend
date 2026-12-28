@@ -1,7 +1,8 @@
 """QC-only landing cohorts, independent of the existing file-creation reports."""
 
 from collections import Counter, defaultdict
-from datetime import UTC, timedelta
+from dataclasses import dataclass
+from datetime import UTC, date, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import batched
 from typing import Literal
@@ -211,13 +212,19 @@ def _cost(total: Decimal | None, count: int) -> float | None:
     return float((total / count).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
-async def read_report(
-    db: AsyncSession, period: FileOverviewPeriod, spend: DailySpend
-) -> OfferReport:
+@dataclass(frozen=True)
+class Landing:
+    day: date
+    cohort: Cohort
+    metadata: tuple[tuple[str, str], ...]
+
+
+async def landing_counts(db: AsyncSession, period: FileOverviewPeriod) -> dict[Landing, Counter]:
+    """Visit-date facts shared with the cockpit. Identifiers stay exact strings."""
     zone = ZoneInfo(period.timezone)
     counts = defaultdict(Counter)
     landings = {}
-    files, observed = set(), set()
+    files = set()
     query = _query(period, sqlite=db.get_bind().dialect.name == "sqlite")
     data = await db.stream(query.execution_options(yield_per=500))
     async for row in data:
@@ -227,9 +234,11 @@ async def read_report(
         landed = row.landed.replace(tzinfo=row.landed.tzinfo or UTC)
         click_key = _click_key(row.visit)
         if click_key not in landings:
-            landings[click_key] = key, landed
-            observed.add((landed.astimezone(zone).date(), key))
-            counts[key]["landing_visits"] += 1
+            metadata = safe_ad_metadata(row.receipt["labels"], key[0])
+            bucket = Landing(landed.astimezone(zone).date(), key, tuple(metadata.items()))
+            landings[click_key] = bucket, landed
+            counts[bucket]["landing_visits"] += 1
+        bucket = landings[click_key][0]
         if not row.file or row.file in files or not isinstance(row.attribution, dict):
             continue
         elapsed = row.started.replace(tzinfo=row.started.tzinfo or UTC) - landed
@@ -238,14 +247,14 @@ async def read_report(
         ):
             continue
         files.add(row.file)
-        counts[key]["application_starts"] += 1
+        counts[bucket]["application_starts"] += 1
         if row.legacy_receipt or row.submitted:
-            counts[key]["application_submissions"] += 1
+            counts[bucket]["application_submissions"] += 1
             if row.legacy_receipt or row.bank_prequalified is None:
-                counts[key]["missing_bank_stage"] += 1
+                counts[bucket]["missing_bank_stage"] += 1
             elif row.bank_prequalified:
-                counts[key]["bank_prequalified_submissions"] += 1
-        counts[key]["funding_confirmations"] += int(row.funded)
+                counts[bucket]["bank_prequalified_submissions"] += 1
+        counts[bucket]["funding_confirmations"] += int(row.funded)
 
     # Look up only the selected visits' click keys. No join to an application
     # is required and multiple files from the same visit cannot multiply clicks.
@@ -256,10 +265,21 @@ async def read_report(
             )
         )
         for click_key, clicked in clicks:
-            key, landed = landings[click_key]
+            bucket, landed = landings[click_key]
             elapsed = clicked.replace(tzinfo=clicked.tzinfo or UTC) - landed
             if -RACE <= elapsed < WINDOW:
-                counts[key]["apply_clicks"] += 1
+                counts[bucket]["apply_clicks"] += 1
+    return counts
+
+
+async def read_report(
+    db: AsyncSession, period: FileOverviewPeriod, spend: DailySpend
+) -> OfferReport:
+    counts = defaultdict(Counter)
+    observed = set()
+    for bucket, values in (await landing_counts(db, period)).items():
+        observed.add((bucket.day, bucket.cohort))
+        counts[bucket.cohort].update(values)
 
     costs = complete_totals(spend, period, observed)
     rows = []
