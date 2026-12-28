@@ -90,6 +90,8 @@ class LoanReviewRequest(ReviewRequest):
     use_of_funds: list[Purpose] | None = Field(default=None, min_length=1, max_length=7)
     campaign_attribution: dict[str, str] = Field(default_factory=dict)
     ez_draft: EzDraftVersion | None = Field(default=None, exclude=True)
+    field_handoff_id: UUID | None = Field(default=None, exclude=True)
+    field_share_progress: Literal[True] | None = Field(default=None, exclude=True)
 
     @field_validator("campaign_attribution", mode="before")
     @classmethod
@@ -448,6 +450,8 @@ async def receive(
         await ez_term_drafts.for_submission(db, request, payload)
         if payload.ez_draft is not None else None
     )
+    if payload.field_handoff_id and (not ez_record or not payload.field_share_progress):
+        raise HTTPException(422, "Verify your email and agree to share progress with your field representative.")
     if payload.quidity_application is not None and not (
         ULTRAFLEX_PUBLIC_MIN_AMOUNT <= payload.requested_amount <= ULTRAFLEX_PUBLIC_MAX_AMOUNT
     ):
@@ -573,6 +577,11 @@ async def receive(
         if ez_record is not None:
             ez_term_drafts.submitted(ez_record, response, intake.id)
         profile.funding_category = payload.program_key
+        if payload.field_handoff_id:
+            from app.dealer_os.field_desk_router import link_verified_visit
+
+            await link_verified_visit(db, payload.field_handoff_id, intake,
+                email=payload.email, phone=payload.phone, program_key=payload.program_key)
         profile.program_selection_mode = "manual"
         profile.industry = (industry or "")[:80] or None
         profile.naics_code = payload.naics_code

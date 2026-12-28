@@ -2,10 +2,14 @@
 
 # ruff: noqa: B008
 
+from typing import Literal
+from uuid import UUID
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -57,6 +61,26 @@ class PrivateDraftRoute(APIRoute):
 
 
 router = APIRouter(prefix="/draft", tags=["ultraflex-draft"], route_class=PrivateDraftRoute)
+
+
+class FieldHandoffConsent(BaseModel):
+    handoff_id: UUID
+    share_progress: Literal[True]
+
+
+@router.post("/field-handoff")
+async def field_handoff(payload: FieldHandoffConsent, request: Request, db: AsyncSession = Depends(get_db)):
+    from app.dealer_os.field_desk_router import link_verified_visit
+    from app.program_display import ULTRAFLEX_PROGRAM_KEY
+
+    draft = await service.authorize(db, request, lock=True)
+    if not draft.email_verified_at or not draft.sms_verified_at:
+        raise HTTPException(403, "Verify your email and phone before sharing progress.")
+    intake = await service._active_intake(db, draft, lock=True)
+    linked = await link_verified_visit(db, payload.handoff_id, intake,
+        email=draft.email, phone=draft.phone, program_key=ULTRAFLEX_PROGRAM_KEY)
+    await db.commit()
+    return {"linked": linked}
 
 
 class SessionDiscoveryRoute(PrivateDraftRoute):

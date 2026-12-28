@@ -26,9 +26,9 @@ def without_staff_metadata(state):
         return state
     signup = state.get("signup_attribution")
     has_ad_metadata = isinstance(signup, dict) and "ad_metadata" in signup
-    if not (GUIDE_KEY in state or PROGRESS_KEY in state or has_ad_metadata):
+    if not (GUIDE_KEY in state or PROGRESS_KEY in state or has_ad_metadata or "field_desk_handoff" in state):
         return state
-    shared = {key: value for key, value in state.items() if key != GUIDE_KEY}
+    shared = {key: value for key, value in state.items() if key not in {GUIDE_KEY, "field_desk_handoff"}}
     if isinstance(signup, dict):
         # Keep the form path. Ad metadata on every funnel and guide-assisted
         # Search stay within the restricted first-party reporting surface.

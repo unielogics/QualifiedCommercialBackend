@@ -17,6 +17,7 @@ from app.capital_partners import router_public as capital_public_router
 from app.config import get_settings
 from app.db import SessionLocal, transient_conflict_code
 from app.dealer_os import crm_router as dealer_os_crm_router
+from app.dealer_os import field_desk_router
 from app.dealer_os import prospect_outreach_router as dealer_os_prospect_outreach_router
 from app.dealer_os import prospect_router as dealer_os_prospect_router
 from app.dealer_os import router as dealer_os_router
@@ -307,6 +308,7 @@ api_prefix = "/api/v1"
 for r in [
     dealer_os_router.router,
     dealer_os_crm_router.router,
+    field_desk_router.router,
     dealer_os_prospect_router.router,
     dealer_os_prospect_outreach_router.router,
     capital_public_router.router,
