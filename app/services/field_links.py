@@ -105,12 +105,35 @@ async def _receipt_status(db, row, prospect, contact, data, history):
     if data["channel"] == "sms":
         if not key:
             return original
-        query = select(SmsMessage.status).where(
+        from app.services.sms.field_android import EXPIRED, WAITING
+
+        receipt = await db.scalar(select(SmsMessage).where(
             SmsMessage.id == key,
             SmsMessage.direction == "outbound",
             SmsMessage.context == "field_application_link",
             SmsMessage.phone_e164 == prospect.phone_normalized,
-        )
+        ))
+        if not receipt:
+            return "needs_review" if original == "waiting" else original
+        if receipt.provider == "android" and (receipt.provider_message_id or "").startswith("fd"):
+            from datetime import UTC, datetime, timedelta
+
+            created = receipt.created_at
+            if receipt.status in {"sent", "queued"} and datetime.now(UTC) - (
+                created if created.tzinfo else created.replace(tzinfo=UTC)
+            ) >= timedelta(hours=24):
+                return "needs_review"
+            if receipt.status == "queued" and receipt.detail == WAITING:
+                return "waiting"
+            if receipt.status == "queued" and original == "waiting":
+                return "accepted" if receipt.detail == "Accepted by the handset gateway." else "needs_review"
+            if receipt.status == "blocked" and receipt.detail == EXPIRED:
+                return "expired"
+            if receipt.status == "sent":
+                return "sent"
+        if receipt.status in {"failed", "blocked", "undelivered", "rejected"}:
+            return "failed"
+        return "delivered" if receipt.status == "delivered" else original
     else:
         query = select(MessageSend.status).where(
             MessageSend.context == "field_application_link",
@@ -200,6 +223,14 @@ async def options(db, row, prospect, contact):
     }
 
 
+def link_text(agent, url, es):
+    phone = prospects.normalize_phone(agent.phone or "")
+    contact_line = " | ".join(v for v in (phone, agent.display_email) if v)
+    title = "Continúe su solicitud" if es else "Continue your application"
+    message = f"Qualified Commercial - {agent.display_name}\n{contact_line}\n{title} {url}\n"
+    return message + ("Responda STOP para cancelar." if es else "Reply STOP to opt out.")
+
+
 async def deliver(db, user, handoff_id, request, origin):
     row, prospect, contact = await load(db, user, handoff_id, lock=True)
     channel = request.channel
@@ -241,20 +272,15 @@ async def deliver(db, user, handoff_id, request, origin):
         },
     )
     es = row.locale == "es"
-    title = "Continúe su solicitud" if es else "Continue your application"
     await db.commit()
     # A lost provider response leaves a durable pending claim for staff review, never an automatic resend.
     try:
         if channel == "sms":
-            phone = prospects.normalize_phone(agent.phone or "")
-            contact_line = " | ".join(v for v in (phone, agent.display_email) if v)
-            message = f"Qualified Commercial - {agent.display_name}\n{contact_line}\n{title} {url}\n"
             result = await send_sms_checked(
                 db,
                 to_phone=prospect.phone_normalized,
                 context="field_application_link",
-                body=message
-                + ("Responda STOP para cancelar." if es else "Reply STOP to opt out."),
+                body=link_text(agent, url, es),
                 ledger_body="Qualified Commercial · Requested application [link removed]",
             )
         else:
@@ -286,6 +312,8 @@ async def deliver(db, user, handoff_id, request, origin):
         if receipt_id:
             evidence["ledger_id"] = str(receipt_id)
         status = "accepted" if result.ok else "needs_review"
+        if channel == "sms" and getattr(result, "detail", "") == "waiting_for_field_gateway":
+            status = "waiting"
         await prospects.add_activity(
             db, prospect, user, "field_link_result", metadata={**evidence, "result": status}
         )

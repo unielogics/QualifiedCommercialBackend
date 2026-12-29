@@ -163,8 +163,12 @@ def start_scheduler() -> None:
     from app.config import get_settings
 
     if getattr(get_settings(), "sms_provider", "") == "android":
-        from app.services.sms.field_android import check_field_receipts
+        from app.services.sms.field_android import check_field_receipts, service_waiting
 
+        scheduler.add_job(
+            _wrap(service_waiting), "interval", seconds=10,
+            id="field_sms_waiting", replace_existing=True, coalesce=True, max_instances=1,
+        )
         scheduler.add_job(
             _wrap(check_field_receipts), "interval", seconds=30,
             id="field_sms_receipts", replace_existing=True, coalesce=True, max_instances=1,
