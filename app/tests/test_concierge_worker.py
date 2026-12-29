@@ -292,7 +292,7 @@ async def test_inactivity_once_only_and_resume_cancels_reservation(case, approve
     await db.commit()
     await state.saved(db, case.draft, case.intake, idle + 2 * SECOND)
     await db.commit()
-    assert not row.inactive
+    assert not row.inactive and row.intent == "next"
     if reminder:
         await worker.dispatch(db, reminder, idle + 3 * SECOND, channels=case.fake)
     await worker.maintain(db, idle + state.INACTIVITY + 5 * SECOND)

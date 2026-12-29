@@ -151,7 +151,7 @@ async def _route(db, lead, row, now):
         lead.assistant_status, lead.assistant_event_id = "blocked", None
 
 
-async def pause(db, row, now, *, revoked=False):
+async def pause(db, row, now, *, revoked=False, deadline_elapsed=False):
     if not enabled():
         return
     lead = await _lock(db, row.intake_id)
@@ -160,6 +160,17 @@ async def pause(db, row, now, *, revoked=False):
         and lead.status == "open"
         and (revoked or (not satisfied(lead) and lead.mode in {"assistant", "callback"}))
     ):
+        # Missing the response target leaves the requested call outstanding.
+        # STOP and submission still retire it through the ordinary pause path.
+        if (
+            deadline_elapsed
+            and not revoked
+            and lead.mode == "callback"
+            and lead.callback_requested_at
+            and row.callback_requested
+            and not lead.submitted_at
+        ):
+            return
         if revoked:
             lead.status, lead.next_at = "closed", None
         lead.mode, lead.assistant_status, lead.assistant_event_id = "review", "blocked", None

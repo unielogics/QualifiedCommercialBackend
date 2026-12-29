@@ -53,7 +53,7 @@ async def maintain(db, now):
             if response.enabled() and await db.get(response.ResponseLead, row.intake_id):
                 row.escalated = True
                 row.handoff = True
-                await response.pause(db, row, now)
+                await response.pause(db, row, now, deadline_elapsed=True)
                 await state.cancel(db, row)
                 state.record(db, row, "escalate", now)
             else:

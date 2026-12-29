@@ -17,7 +17,7 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.models.concierge import ClaudeAttempt, Conversation, Event, ResponseLead
 from app.services.ai import concierge_progress as program
-from app.services.concierge import claude_api, claude_budget, response, state, wakeup
+from app.services.concierge import claude_api, claude_budget, lead_guidance, response, state, wakeup
 
 log = logging.getLogger(__name__)
 _task = None
@@ -169,7 +169,8 @@ async def finish(db, work, result, now):
         or current != work
         or result.text
         not in {
-            program._render(work.locale, a) for a in program._actions(work.progress, work.intent)
+            lead_guidance.render(work.locale, a)
+            for a in lead_guidance.options(work.progress, work.intent)
         }
     ):
         attempt.status = "stale"
@@ -259,14 +260,14 @@ async def stop():
 
 
 def display_draft(row, progress, locale):
-    allowed = program._actions(progress, row.intent)
+    allowed = lead_guidance.options(progress, row.intent)
     if (
         row.ai_assisted
         and enabled()
         and row.locale == locale
         and not row.handoff
         and not row.owner_id
-        and row.suggestion in {program._render(locale, a) for a in allowed}
+        and row.suggestion in {lead_guidance.render(locale, a) for a in allowed}
     ):
         return row.suggestion
-    return program.draft_text(progress, locale, row.intent)
+    return lead_guidance.draft(progress, locale, row.intent)
