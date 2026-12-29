@@ -173,13 +173,15 @@ async def submit(
     extra_to_principal,
     idempotency_key,
     proof,
+    transfer_method="wire",
 ):
     from app.services import loan_portal_holds as holds
+    from app.services import loan_transfer_instructions as instructions
 
     facility = await locked_loan(db, user, facility_id)
     reference = reference.strip()
     if not reference or not reference.isprintable() or sent_on > payments._firm_today():
-        raise HTTPException(422, "Enter a bank reference and the date the wire was sent.")
+        raise HTTPException(422, "Enter a bank reference and the date the transfer was sent.")
     report = await db.scalar(
         select(LoanWireReport).where(
             LoanWireReport.user_id == user.id, LoanWireReport.idempotency_key == idempotency_key
@@ -192,11 +194,22 @@ async def submit(
             report.sent_on,
             report.reference,
             report.extra_to_principal,
-        ) == (facility.id, amount_cents, sent_on, reference, extra_to_principal) and (
-            await file_for(db, report.id, "proof")
-        ).sha256 == proof["sha256"]:
+            report.transfer_method,
+        ) == (
+            facility.id,
+            amount_cents,
+            sent_on,
+            reference,
+            extra_to_principal,
+            transfer_method,
+        ) and (await file_for(db, report.id, "proof")).sha256 == proof["sha256"]:
             return report
-        raise HTTPException(409, "This submission key belongs to another wire.")
+        raise HTTPException(409, "This submission key belongs to another transfer.")
+    settings = instructions.flags(await instructions.latest(db, facility))
+    if not settings["reporting_enabled"]:
+        raise HTTPException(409, "Payment reporting is paused. Contact servicing.")
+    if transfer_method == "ach" and not settings["ach_available"]:
+        raise HTTPException(409, "Bank ACH reporting is unavailable. Contact servicing.")
     if facility.refinanced_by_id:
         raise HTTPException(409, "This loan has been refinanced.")
     rows = (await servicing._views(db, [facility], payments._firm_today()))[0][facility.id]
@@ -216,6 +229,7 @@ async def submit(
         reference=reference,
         extra_to_principal=extra_to_principal,
         idempotency_key=idempotency_key,
+        transfer_method=transfer_method,
     )
     db.add(report)
     await db.flush()
@@ -314,6 +328,7 @@ async def reports(db, facility, *, customer_id=None, report_id=None):
                 "amount_cents",
                 "sent_on",
                 "reference",
+                "transfer_method",
                 "extra_to_principal",
                 "status",
                 "submitted_at",
@@ -432,6 +447,7 @@ async def review(
                 received_on=received_on,
                 reference=reference,
                 extra_to_principal=report.extra_to_principal,
+                transfer_method=report.transfer_method,
                 actor_id=user.id,
             )
         except IntegrityError as exc:
