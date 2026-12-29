@@ -44,7 +44,7 @@ def sample(day=END):
 
 
 def test_migrate_and_remove_only_new_table():
-    path = Path(__file__).resolve().parents[2] / "alembic/versions/0351_meta_spend.py"
+    path = Path(__file__).resolve().parents[2] / "alembic/versions/0352_meta_spend.py"
     spec = importlib.util.spec_from_file_location("meta_migration", path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)

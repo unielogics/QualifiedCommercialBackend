@@ -259,6 +259,9 @@ async def startup() -> None:
     from app.services.scheduler import start_scheduler
 
     start_scheduler()
+    from app.services.concierge import claude_worker
+
+    claude_worker.start()
     from app.services.communication_events import broker as communication_event_broker
 
     await communication_event_broker.start()
@@ -274,6 +277,9 @@ async def startup() -> None:
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    from app.services.concierge import claude_worker
+
+    await claude_worker.stop()
     from app.services.worksheet_presence import sweeper as worksheet_presence_sweeper
 
     await worksheet_presence_sweeper.stop()

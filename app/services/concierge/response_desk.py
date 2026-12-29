@@ -12,7 +12,7 @@ from app.models.concierge import ResponseLead as Lead
 from app.models.user import User
 from app.services.ai import concierge_progress as program
 from app.services.communication_scope import canonical_phone
-from app.services.concierge import desk, response, scoped_mcp, state
+from app.services.concierge import claude_budget, claude_worker, desk, response, scoped_mcp, state
 from app.services.concierge.state import Draft, Intake, utc
 from app.services.sms import is_opted_out
 
@@ -134,6 +134,7 @@ async def metrics(db, now):
     connected = desk.distribution([(r.started, r.connected) for r in rows])
     return {
         **_cohort(rows),
+        "claude": await claude_budget.health(db, now) if claude_worker.enabled() else None,
         **{"connected_" + k: v for k, v in connected.items()},
         **{k: stats[k] for k in ("open", "unclaimed", "oldest_seconds")},
         "missed": sum(
@@ -201,7 +202,7 @@ async def item(db, lead, intake, user, now):
                         channel = "callback"
                     elif row.whatsapp or row.sms:
                         channel = "whatsapp" if row.whatsapp else "sms"
-                        draft_text = program.draft_text(progress, locale, row.intent)
+                        draft_text = claude_worker.display_draft(row, progress, locale)
     history = await db.execute(
         select(ResponseEvent.kind, ResponseEvent.at)
         .where(ResponseEvent.intake_id == lead.intake_id)
