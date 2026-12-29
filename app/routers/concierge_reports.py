@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db import get_db
 from app.services.concierge import owner_auth as auth
+from app.services.concierge import social_preview
 from app.services.concierge.channels import Channels
 from app.services.concierge.owner_briefing import owner_briefing
 
@@ -47,7 +48,9 @@ _TOOL = {
     },
 }
 _INSTRUCTIONS = (
-    "Present a written QC executive briefing in the owner's language. Start with pending callbacks "
+    "Use only the tool requested. For social tests use qc_social_preview only, if available. "
+    "Keep fictional examples separate from leads and never call qc_lead_briefing for a social test. "
+    "For qc_lead_briefing, write a QC executive briefing in the owner's language. Start with pending callbacks "
     "and overdue work now, then name the Eastern reporting period. Separate provider acceptance, "
     "delivery, human attempts and connections. The combined response measure is not a human SLA. "
     "Treat withheld and missing figures as unavailable. Never infer identities, eligibility or "
@@ -170,12 +173,26 @@ async def _dispatch(db, body, headers):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [_TOOL]}
+        tools = [_TOOL]
+        if get_settings().owner_briefing_mode == "live" and social_preview.receipts() is not None:
+            tools.append(social_preview.TOOL)
+        result = {"tools": tools}
     elif method == "prompts/list":
         result = {"prompts": [_PROMPT]}
     elif method == "prompts/get" and params.get("name") == _PROMPT["name"]:
         text = "Use qc_lead_briefing with period yesterday. " + _INSTRUCTIONS
         result = {"messages": [{"role": "user", "content": {"type": "text", "text": text}}]}
+    elif method == "tools/call" and params.get("name") == social_preview.TOOL["name"]:
+        args = params.get("arguments", {})
+        if (get_settings().owner_briefing_mode != "live"
+                or set(params) - {"name", "arguments"} or not social_preview.valid(args)):
+            return _rpc_error(-32602, "Invalid tool or selection", rid)
+        auth.reserve(auth._reports, 12)
+        counts = social_preview.receipts()
+        if counts is None:
+            return _rpc_error(-32602, "Test feed unavailable", rid)
+        report = social_preview.preview(counts, args)
+        result = {"content": [{"type": "text", "text": json.dumps(report, allow_nan=False)}]}
     elif method == "tools/call":
         args = params.get("arguments", {})
         if (
