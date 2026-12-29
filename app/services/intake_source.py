@@ -29,6 +29,15 @@ def safe_source_url(value: object, *, relative: bool = False) -> str | None:
         return None
 
 
+def field_assist(intake):
+    state = getattr(intake, "intake_state", None) or {}
+    assist = state.get("field_desk_handoff") if isinstance(state, dict) else None
+    if not isinstance(assist, dict) or not assist.get("rep_user_id"):
+        return None
+    return {key: assist[key][:120] for key in ("rep_name", "program_key", "campaign", "referral", "room_text")
+            if isinstance(assist.get(key), str)}
+
+
 def source_for_intake(intake, *, include_paid_campaign=False) -> dict | None:
     raw = getattr(intake, "intake_state", None)
     state = raw if isinstance(raw, dict) else {}
@@ -45,5 +54,6 @@ def source_for_intake(intake, *, include_paid_campaign=False) -> dict | None:
     return {"entry_url": entry, "marketing_url": marketing, "recorded": recorded,
             "campaign": str(attribution.get("campaign") or "")[:120] or None,
             "cta": str(attribution.get("cta") or "")[:120] or None,
+            **({"field_assist": assist} if include_paid_campaign and (assist := field_assist(intake)) else {}),
             **({"acquisition": intake_acquisition(intake)} if include_paid_campaign else {}),
             **({"paid_campaign": tags} if include_paid_campaign and (tags := intake_pilot_tags(state)) else {})}

@@ -36,6 +36,7 @@ from sqlalchemy.orm import selectinload, with_loader_criteria
 import app.routers.dealer_ai_intake as core
 from app.schemas.file_overview import FileOverviewRead
 from app.schemas.operator_file import AcquisitionSource, FileAcquisition
+from app.services.intake_source import field_assist
 from app.services.pilot_campaign_attribution import acquisition_filter, intake_acquisition
 
 AdId = Annotated[str | None, Query(pattern=r"^[1-9][0-9]{0,19}$")]
@@ -263,6 +264,7 @@ async def list_dealer_ai_leads(
     if user.role in STAFF:
         progress = await staff_progress(db, page)
         for item, intake in zip(items, page, strict=True):
+            item.field_assist = field_assist(intake)
             item.acquisition = FileAcquisition.model_validate(intake_acquisition(intake))
             fields = page_fields(intake)
             item.public_page = fields["public_page"]

@@ -173,6 +173,7 @@ class FileAcquisition(BaseModel):
 
 
 class PipelineLeadFields(BaseModel):
+    field_assist: dict[str, str] | None = None
     acquisition: FileAcquisition | None = None
     public_page: str | None = None
     public_page_inferred: bool = False
