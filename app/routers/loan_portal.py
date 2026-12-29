@@ -4,7 +4,7 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,16 +13,19 @@ from app.db import get_db
 from app.deps import CurrentUser
 from app.models.coverage_closing import CoverageClosing
 from app.models.loan_portal import LoanWireReport
+from app.routers import loan_document_release
 from app.schemas.loan_portal_payments import PaymentPolicyWrite
 from app.services import loan_portal_allocation as allocation
 from app.services import loan_portal_records as records
 from app.services import loan_portal_support as support
 from app.services import loan_portal_wires as wires
+from app.services import loan_transfer_instructions as instructions
 from app.services import payments
 from app.services.loan_portal_access import accessible_loans, require_loan_access
 from app.services.servicing_portfolio import _facilities, load_servicing_file
 
 router = APIRouter(prefix="/loan-portal", tags=["loan portal"])
+router.include_router(loan_document_release.router)
 DB = Annotated[AsyncSession, Depends(get_db)]
 MAX_CENTS = 9_007_199_254_740_991
 
@@ -53,7 +56,44 @@ async def loans(user: CurrentUser, db: DB):
 
 @router.get("/loans/{facility_id}")
 async def loan(facility_id: UUID, user: CurrentUser, db: DB):
-    return await records.detail(db, await require_loan_access(db, user, facility_id), user)
+    facility = await require_loan_access(db, user, facility_id)
+    result = await records.detail(db, facility, user)
+    result.update(instructions.flags(await instructions.latest(db, facility)))
+    result["can_report"] = result["can_report"] and result["reporting_enabled"]
+    return result
+
+
+@router.get("/loans/{facility_id}/instructions")
+async def customer_instructions(facility_id: UUID, user: CurrentUser, db: DB, response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
+    facility = await require_loan_access(db, user, facility_id)
+    if not (await records.ledger(db, facility))["can_report"]:
+        raise HTTPException(409, "Contact servicing about this loan before sending a transfer.")
+    return await instructions.read(db, facility)
+
+
+@router.get("/staff/{facility_id}/instructions")
+async def staff_instructions(facility_id: UUID, user: CurrentUser, db: DB, response: Response):
+    payments.require_super_admin(user)
+    response.headers["Cache-Control"] = "private, no-store"
+    facility, _ = await load_servicing_file(db, facility_id, user)
+    return {
+        **await instructions.read(db, facility, staff=True),
+        "customer_reference": records.customer_reference(facility),
+    }
+
+
+@router.put("/staff/{facility_id}/instructions")
+async def publish_instructions(
+    facility_id: UUID, payload: dict, user: CurrentUser, db: DB, response: Response
+):
+    payments.require_super_admin(user)
+    response.headers["Cache-Control"] = "private, no-store"
+    facility = await wires.locked_loan(db, user, facility_id, staff=True)
+    return {
+        **await instructions.publish(db, facility, user, payload),
+        "customer_reference": records.customer_reference(facility),
+    }
 
 
 @router.post("/loans/{facility_id}/preview")
@@ -93,6 +133,7 @@ async def submit_report(
     reference: Annotated[str, Form(min_length=1, max_length=200)],
     idempotency_key: Annotated[UUID, Form()],
     proof: Annotated[UploadFile, File()],
+    transfer_method: Annotated[Literal["wire", "ach"], Form()] = "wire",
     extra_to_principal: Annotated[bool, Form()] = False,
 ):
     facility = await require_loan_access(db, user, facility_id)
@@ -107,6 +148,7 @@ async def submit_report(
         extra_to_principal=extra_to_principal,
         idempotency_key=idempotency_key,
         proof=upload,
+        transfer_method=transfer_method,
     )
     return (await wires.reports(db, facility, customer_id=user.id, report_id=report.id))[0]
 

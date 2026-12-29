@@ -36,6 +36,7 @@ from app.lead_types import (
 from app.models.application_profile import ApplicationProfile
 from app.models.client import Client
 from app.models.coverage_closing import CoverageClosing
+from app.models.loan import Loan
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
 from app.models.user_access import UserAccessEvent, UserLoanAccess, UserProductAccess
@@ -147,6 +148,21 @@ class ClientAccessDetail(BaseModel):
     loan_facility_ids: list[UUID] = Field(default_factory=list)
     available_loan_facilities: list[LoanFacilityScope] = Field(default_factory=list)
     loan_portal_enabled: bool = False
+
+
+class LoanCustomerAccess(BaseModel):
+    subject: ClientAccessDirectoryRow
+    product_enabled: bool
+    facility_enabled: bool
+    can_open_loan: bool
+
+
+class LoanCustomerAccessResponse(BaseModel):
+    facility_id: UUID
+    loan_status: str
+    loan_portal_enabled: bool
+    customers: list[LoanCustomerAccess] = Field(default_factory=list)
+    guidance: str | None = None
 
 
 class ClientAccessInviteRequest(BaseModel):
@@ -901,9 +917,10 @@ async def _loan_scope_ids(db: AsyncSession, user_id: UUID) -> list[UUID]:
 async def _assign_loan_scopes(
     db: AsyncSession, *, target: User, client: Client | None,
     intake: PublicUnderwritingIntake | None, facility_ids: list[UUID], actor: User, reason: str,
+    allow_empty: bool = False,
 ) -> list[UUID]:
     selected = set(facility_ids)
-    if not selected:
+    if not selected and not allow_empty:
         raise HTTPException(422, "Select at least one closed loan to enable Loans")
     available = {row.id for row in await _loan_scope_options(db, client=client, intake=intake, user_id=target.id)}
     if not selected <= available:
@@ -923,6 +940,89 @@ async def _assign_loan_scopes(
         db.add(UserLoanAccess(user_id=target.id, facility_id=facility_id, enabled=True, granted_by_user_id=actor.id, reason=reason))
     await db.flush()
     return sorted(selected, key=str)
+
+
+@router.get("/loans/{facility_id}", response_model=LoanCustomerAccessResponse)
+async def get_loan_customer_access(
+    facility_id: UUID, user: CurrentUser, db: AsyncSession = Depends(get_db),
+) -> LoanCustomerAccessResponse:
+    """Resolve staff access controls using the same persisted lineage as the portal.
+
+    No email/name lookup, automatic claim, or mutation is performed here. Source
+    records identify candidates; the existing grant scope validates each one.
+    """
+    _require_super_admin(user)
+    facility = await db.get(CoverageClosing, facility_id)
+    if facility is None:
+        raise HTTPException(404, "Loan not found")
+    response = LoanCustomerAccessResponse(
+        facility_id=facility.id, loan_status=facility.status,
+        loan_portal_enabled=get_settings().loan_portal_enabled,
+    )
+    if facility.status != "closed":
+        response.guidance = "Customer access is available after this loan is closed."
+        return response
+    profile = await db.get(ApplicationProfile, facility.profile_id)
+    if profile is None:
+        response.guidance = "Link this loan to its application file before managing customer access."
+        return response
+    client_ids: set[UUID] = set()
+    orphan_intake_id: UUID | None = None
+    if profile.client_id:
+        client_ids.add(profile.client_id)
+    else:
+        if profile.intake_id:
+            intake = await db.get(PublicUnderwritingIntake, profile.intake_id)
+            if intake:
+                if intake.client_id:
+                    client_ids.add(intake.client_id)
+                else:
+                    orphan_intake_id = intake.id
+        if profile.loan_id:
+            loan = await db.get(Loan, profile.loan_id)
+            if loan and loan.client_id:
+                client_ids.add(loan.client_id)
+    clients = list((await db.scalars(select(Client).where(Client.id.in_(client_ids)))).all()) if client_ids else []
+    targets: list[tuple[str, UUID]] = [("client", client.id) for client in clients]
+    if orphan_intake_id:
+        targets.append(("intake", orphan_intake_id))
+    if profile.dealer_id:
+        dealer = await db.get(DealerBusiness, profile.dealer_id)
+        if dealer and dealer.dealer_user_id and dealer.archived_at is None and not dealer.is_training:
+            targets.append(("user", dealer.dealer_user_id))
+    seen: set[tuple[str, UUID]] = set()
+    for kind, subject_id in targets:
+        try:
+            detail = await _detail(db, kind, subject_id)
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue
+            raise
+        subject = detail.subject
+        # Deleted/staff accounts cannot be treated as unclaimed records and
+        # offered a new invitation. Never substitute a same-email login.
+        linked = next((client for client in clients if client.id == subject.client_id), None)
+        if linked and linked.user_id and subject.user_id != linked.user_id:
+            continue
+        identity = ("user", subject.user_id) if subject.user_id else (subject.subject_kind, subject.subject_id)
+        if identity in seen or facility.id not in {loan.id for loan in detail.available_loan_facilities}:
+            continue
+        seen.add(identity)
+        product = ProductAccountType.LOANS in subject.account_types
+        granted = facility.id in detail.loan_facility_ids
+        response.customers.append(LoanCustomerAccess(
+            subject=subject, product_enabled=product, facility_enabled=granted,
+            can_open_loan=bool(response.loan_portal_enabled and product and granted
+                               and subject.user_id and subject.account_status == "active"
+                               and subject.login_state == "active"),
+        ))
+    # A dealer login already owning the file takes precedence over an
+    # unclaimed bookkeeping Client. Inviting the latter would create a conflict.
+    if any(item.subject.user_id for item in response.customers):
+        response.customers = [item for item in response.customers if item.subject.user_id]
+    if not response.customers:
+        response.guidance = "No eligible customer account is explicitly linked. Review the file’s client or Capital OS business owner in account settings, then refresh. Matching email addresses do not grant access."
+    return response
 
 
 async def _detail(
@@ -1467,6 +1567,9 @@ async def update_client_access(
         loan_facility_ids = await _assign_loan_scopes(
             db, target=target, client=client, intake=None, actor=user, reason=body.reason,
             facility_ids=body.loan_facility_ids if "loan_facility_ids" in body.model_fields_set else loan_facility_ids,
+            # Removing the final facility must not suspend the login or remove
+            # its other workspaces. New Loans grants still require a facility.
+            allow_empty="loans" in assigned_product_values(target),
         )
     await _apply_access(db, target=target, products=products, actor=user, reason=body.reason)
     was_suspended = target.account_status == "suspended"

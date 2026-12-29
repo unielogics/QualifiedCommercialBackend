@@ -704,7 +704,7 @@ async def _require_no_inflight(db, facility, installment_ids):
     ).first()
     if in_flight:
         raise HTTPException(
-            409, "Reconcile the in-flight ACH transfer before changing this wire payment"
+            409, "Reconcile the in-flight ACH transfer before changing this payment"
         )
 
 
@@ -738,7 +738,7 @@ async def _cancel_covered_local_intents(db, estimate):
         )
         transfer.provider_failure_code = "wire_payment_credited"
         transfer.provider_failure_message = (
-            "A confirmed wire superseded this unsent scheduled debit"
+            "A confirmed bank transfer superseded this unsent scheduled debit"
         )
     await db.flush()
 
@@ -799,7 +799,9 @@ async def apply_confirmed_wire(
     reference,
     extra_to_principal=False,
     actor_id=None,
+    transfer_method="wire",
 ):
+    kind = "external_ach" if transfer_method == "ach" else "wire"
     facility = await lock_facility(db, facility)
     await db.scalars(
         select(ServicingInstallment)
@@ -820,7 +822,8 @@ async def apply_confirmed_wire(
             existing.received_on,
             existing.reference,
             existing.extra_to_principal,
-        ) != (facility.id, amount_cents, received_on, reference, extra_to_principal):
+            existing.source_kind,
+        ) != (facility.id, amount_cents, received_on, reference, extra_to_principal, kind):
             raise HTTPException(
                 409, "The confirmed report cannot be reused for a different payment"
             )
@@ -857,6 +860,7 @@ async def apply_confirmed_wire(
     payment = LoanPortalPayment(
         facility_id=facility.id,
         report_id=report_id,
+        source_kind=kind,
         duplicate_key=duplicate_key,
         amount_cents=amount_cents,
         unapplied_cents=amount_cents,
@@ -1014,7 +1018,9 @@ async def overview(db, facility):
         "payments": [
             {
                 **await _payment_view(db, p),
-                "report_id": str(p.report_id) if p.source_kind == "wire" else None,
+                "report_id": str(p.report_id)
+                if p.source_kind in {"wire", "external_ach"}
+                else None,
                 "source_kind": p.source_kind,
                 "received_on": str(p.received_on),
                 "reference": p.reference,
@@ -1137,9 +1143,12 @@ async def credit_entries(db, installment_ids):
                 "id": allocation.id,
                 "payment_id": payment.id,
                 "installment_id": allocation.installment_id,
-                "method": {"wire": "wire", "legacy_manual": "manual", "ach": "plaid_ach"}[
-                    payment.source_kind
-                ],
+                "method": {
+                    "wire": "wire",
+                    "external_ach": "external_ach",
+                    "legacy_manual": "manual",
+                    "ach": "plaid_ach",
+                }[payment.source_kind],
                 "allocation_managed": True,
                 "receipt_id": payment.source_id or payment.id,
                 "amount_cents": allocation.amount_cents,

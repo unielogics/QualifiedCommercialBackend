@@ -283,6 +283,7 @@ from app.models.user import User  # noqa: F401
 from app.models.user_access import UserAccessEvent, UserLoanAccess, UserProductAccess  # noqa: F401
 from app.models import loan_portal_payments  # noqa: F401
 from app.models import loan_portal  # noqa: F401
+from app.models import loan_document_release  # noqa: F401
 from app.models.vector_log import VectorLog  # noqa: F401
 
 from app.models.chatgpt_product_feed import ChatGPTFeedConfig, ChatGPTFeedRun  # noqa: F401
