@@ -250,7 +250,7 @@ def test_pdf_contains_company_support_and_dos_donts():
 
     doc = fitz.open(stream=render_preparation_guide("en"), filetype="pdf")
     text = "\n".join(page.get_text() for page in doc)
-    assert "1951" not in text and "WhatsApp" not in text
+    assert "+18623841951" in text and "WhatsApp" not in text
     assert "support@qualifiedcommercial.com" in text and "275 Huyler St" in text
     assert "Do's and don'ts" in text and "DON'T" in text
     assert "Don't count transfers" in text
@@ -259,7 +259,7 @@ def test_pdf_contains_company_support_and_dos_donts():
 @pytest.mark.parametrize("locale", ["en", "es"])
 @pytest.mark.parametrize(
     "phone, expected",
-    [("  (862) 384-1951  ", ""), ("+1 202 555 0155", "+1 202 555 0155")],
+    [("  (862) 384-1951  ", "(862) 384-1951"), ("+1 202 555 0155", "+1 202 555 0155"), ("", "")],
 )
 def test_preparation_guide_and_interactive_report_use_safe_contact(locale, phone, expected):
     from app.services.blueprint_pdf import render_preparation_guide
@@ -276,9 +276,11 @@ def test_preparation_guide_and_interactive_report_use_safe_contact(locale, phone
     with fitz.open(stream=render_preparation_guide(locale, branding), filetype="pdf") as doc:
         for page in doc:
             text = page.get_text()
-            assert "desk@example.com" in text and "1951" not in text
+            assert "desk@example.com" in text and "WhatsApp" not in text
             if expected:
                 assert expected in text
+            else:
+                assert "1951" not in text
     assert row.report["branding"]["support_phone"] == phone
 
 

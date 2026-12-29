@@ -170,19 +170,21 @@ async def test_report_versions_and_program_specific_results_are_returned(monkeyp
     assert "annual_rates_pct" not in report["assumptions"]
 
 
-def test_pdf_branding_accepts_email_only_support_and_filters_retired_numbers():
+def test_pdf_branding_accepts_email_only_support_and_filters_retired_numbers(monkeypatch):
     from app.schemas.settings import AppSettingsData, AppSettingsUpdate
+    from app.services import contact_safety
 
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
     branding = AppSettingsData().blueprint_branding
     assert branding.company_name == "Qualified Commercial LLC"
     assert branding.address_line1 == "275 Huyler St"
     assert branding.address_line2 == "Hackensack, NJ 07606"
     assert str(branding.support_email) == "support@qualifiedcommercial.com"
-    assert branding.support_phone == ""
-    for value in ["+18623841951", "(862) 384-1951", "tel:%2B18623841951", None]:
+    assert branding.support_phone == "+18623841951"
+    for value in ["+12025550147", "(202) 555-0147", "tel:%2B12025550147", None]:
         assert AppSettingsData(blueprint_branding={"support_phone": value}).blueprint_branding.support_phone == ""
     old = AppSettingsData(blueprint_branding={
-        "company_name": "QC | Tel. (862) 384-1951", "support_email": "18623841951@example.com",
+        "company_name": "QC | Tel. (202) 555-0147", "support_email": "12025550147@example.com",
         "support_phone": "+1 202 555 0155",
     }).blueprint_branding
     assert old.company_name == branding.company_name and old.support_email == branding.support_email
@@ -194,7 +196,7 @@ def test_pdf_branding_accepts_email_only_support_and_filters_retired_numbers():
     assert blueprint_branding_health({"support_email": "invalid"}, logo_available=True)["status"] == "fail"
 
 
-async def test_branding_api_filters_legacy_settings_without_rewriting_or_echoing(monkeypatch):
+async def test_branding_api_preserves_current_support_and_rejects_retired_numbers(monkeypatch):
     from unittest.mock import Mock
     from uuid import uuid4
 
@@ -205,7 +207,9 @@ async def test_branding_api_filters_legacy_settings_without_rewriting_or_echoing
     from app.deps import get_current_user
     from app.enums import Role
     from app.routers import settings
+    from app.services import contact_safety
 
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
     app = FastAPI()
     app.include_router(settings.router)
     user = SimpleNamespace(id=uuid4(), role=Role.SUPER_ADMIN)
@@ -218,28 +222,28 @@ async def test_branding_api_filters_legacy_settings_without_rewriting_or_echoing
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         read = await client.get("/settings")
         assert read.status_code == 200
-        assert read.json()["data"]["blueprint_branding"]["support_phone"] == ""
+        assert read.json()["data"]["blueprint_branding"]["support_phone"] == legacy["support_phone"]
         assert row.data["blueprint_branding"] == legacy
         unrelated = await client.patch("/settings", json={"auto_review": {"enabled": False}})
         assert unrelated.status_code == 200
-        assert unrelated.json()["data"]["blueprint_branding"]["support_phone"] == ""
+        assert unrelated.json()["data"]["blueprint_branding"]["support_phone"] == legacy["support_phone"]
         assert row.data["blueprint_branding"] == legacy
-        patch = {"blueprint_branding": {"support_phone": "+1 202 555 0155"}}
+        patch = {"blueprint_branding": {"support_phone": "+18623841951"}}
         user.role = Role.CLIENT
         assert (await client.patch("/settings", json=patch)).status_code == 403
         user.role = Role.SUPER_ADMIN
         valid = await client.patch("/settings", json=patch)
-        assert valid.json()["data"]["blueprint_branding"]["support_phone"] == "+1 202 555 0155"
+        assert valid.json()["data"]["blueprint_branding"]["support_phone"] == "+18623841951"
         assert valid.json()["data"]["blueprint_branding"]["support_email"] == "desk@example.com"
         email_patch = {"blueprint_branding": {"support_email": "newdesk@example.com"}}
         updated = await client.patch("/settings", json=email_patch)
-        assert updated.json()["data"]["blueprint_branding"]["support_phone"] == "+1 202 555 0155"
+        assert updated.json()["data"]["blueprint_branding"]["support_phone"] == "+18623841951"
         assert db.add.call_args.args[0].payload == email_patch
-        for retired in (legacy["support_phone"], "tel:%2B18623841951", "862.384.1951 x2",
-                        "https://api.whatsapp.com/send?phone=18623841951"):
+        for retired in ("+12025550147", "tel:%2B12025550147", "202.555.0147 x2",
+                        "https://api.whatsapp.com/send?phone=12025550147"):
             reject = await client.patch("/settings", json={"blueprint_branding": {"support_phone": retired}})
-            assert reject.status_code == 422 and "1951" not in reject.text
-            assert row.data["blueprint_branding"]["support_phone"] == "+1 202 555 0155"
+            assert reject.status_code == 422 and "0147" not in reject.text
+            assert row.data["blueprint_branding"]["support_phone"] == "+18623841951"
         cleared = await client.patch("/settings", json={"blueprint_branding": {"support_phone": ""}})
         assert cleared.json()["data"]["blueprint_branding"]["support_phone"] == ""
         assert cleared.json()["data"]["blueprint_branding"]["support_email"] == "newdesk@example.com"

@@ -115,6 +115,10 @@ async def _verify_clerk_jwt(token: str) -> dict:
         # raises ValueError/DecodeError BEFORE the guarded decode below —
         # that must be a 401 so clients re-authenticate, never a 500.
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Malformed bearer token") from exc
+    # The OAuth issuer shares signing keys with Clerk's session issuer.
+    # A connector's narrowly scoped access token must never become a QC session.
+    if str(headers.get("typ", "")).lower() in ("at+jwt", "application/at+jwt"):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "A QC session is required")
     kid = headers.get("kid")
     keys = jwks.get("keys", [])
     key_data = next((k for k in keys if k.get("kid") == kid), None)
@@ -122,7 +126,7 @@ async def _verify_clerk_jwt(token: str) -> dict:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unknown signing key")
     public_key = jwt.algorithms.RSAAlgorithm.from_jwk(key_data)
     try:
-        return jwt.decode(
+        payload = jwt.decode(
             token,
             public_key,
             algorithms=["RS256"],
@@ -131,6 +135,18 @@ async def _verify_clerk_jwt(token: str) -> dict:
         )
     except jwt.PyJWTError as exc:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, f"JWT invalid: {exc}") from exc
+    # Defense in depth for the dedicated remote connector if a token ever
+    # arrives without an OAuth media type. Dashboard sessions stay separate.
+    from app.services.concierge.owner_auth import CLIENT, resource
+
+    audience = payload.get("aud")
+    if (
+        payload.get("client_id") == CLIENT
+        or audience == resource()
+        or (isinstance(audience, list) and resource() in audience)
+    ):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "A QC session is required")
+    return payload
 
 
 async def _fetch_clerk_user(clerk_id: str) -> dict | None:

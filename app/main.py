@@ -60,6 +60,7 @@ from app.routers import (
     communications,
     communications_audit,
     concierge,
+    concierge_reports,
     connection_activity,
     contracts,
     coverage_closing,
@@ -309,6 +310,10 @@ async def ready() -> dict[str, str]:
         await db.execute(text("SELECT 1"))
     return {"status": "ready", "service": "qcbackend", "database": "ok"}
 
+
+# MCP protected-resource discovery is rooted at /.well-known, independent of
+# session-authenticated dashboard endpoints and the in-process concierge tools.
+app.include_router(concierge_reports.router)
 
 # Mount all routers under /api/v1
 api_prefix = "/api/v1"

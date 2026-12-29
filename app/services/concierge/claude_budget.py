@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.models.concierge import ClaudeCycle
-from app.services.concierge import claude_alerts
+from app.services.concierge import claude_alerts, claude_identity
 from app.services.concierge.claude_api import RESERVE_MICROS, Status
 
 CAP_MICROS = 100_000_000
@@ -37,12 +37,7 @@ def _grant():
         return None
     if type(opening) is not int or not 0 <= opening * _CENT <= CAP_MICROS:
         return None
-    key = getattr(cfg, "concierge_claude_api_key", None)
-    value = key.get_secret_value() if hasattr(key, "get_secret_value") else ""
-    configured = (
-        isinstance(value, str) and 0 < len(value) <= 512 and all("!" <= ch <= "~" for ch in value)
-    )
-    return end.astimezone(UTC), opening * _CENT, configured
+    return end.astimezone(UTC), opening * _CENT, claude_identity.configured(cfg)
 
 
 async def _locked(db, grant, *, create):

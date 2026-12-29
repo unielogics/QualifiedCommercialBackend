@@ -25,7 +25,7 @@ def test_default_marketing_contact_is_support_email_with_unsubscribe_intact(loca
     "https://api.whatsapp.com/send?text=private&phone=%2B18623841951",
     "https://web.whatsapp.com/send?phone=8623841951&text=private",
 ])
-def test_existing_campaign_replaces_retired_contact_only_at_render_time(link):
+def test_existing_campaign_replaces_unsafe_prefilled_link_only_at_render_time(link):
     active = "https://wa.me/12025551951"
     source = (f'<p>News</p><a href="{link}"><strong>WhatsApp</strong></a>'
               f'<a href="{active}">Second contact</a>')
@@ -44,7 +44,8 @@ def test_existing_campaign_replaces_retired_contact_only_at_render_time(link):
 @pytest.mark.parametrize("value", [
     "whatsapp://send?phone=18623841951&text=private",
     "wa.me/18623841951?text=private",
-    "(862) 384‑1951",
+    "https://wa.me/18623841951#private",
+    "https://wa.me/12025550147?text=private",
 ])
 def test_marketing_replaces_direct_contact_syntax(value):
     result = render_message(subject="News", body=f"Contact {value}", **ENVELOPE)
@@ -59,8 +60,20 @@ def test_marketing_keeps_unrelated_numbers_recipient_values_and_other_urls():
         body_html='<a href="https://example.test/item/18623841951">Item</a>',
         values={"business_name": value}, **ENVELOPE,
     )
-    assert result.body_text.startswith("Contact support@qualifiedcommercial.com or +1 (202) 555-1951.")
+    assert result.body_text.startswith("Contact +1 (862) 384-1951 or +1 (202) 555-1951.")
     assert value in result.body_text and "https://example.test/item/18623841951" in result.body_html
+
+
+def test_clean_qc_chat_and_synthetic_retirement_are_independent(monkeypatch):
+    from app.services import contact_safety
+
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
+    chat = "https://wa.me/18623841951"
+    result = render_message(subject="News", body=f"Contact {chat} or (202) 555‑0147",
+                            body_html=f'<a href="{chat}">QC</a><a href="https://wa.me/12025550147">Old</a>',
+                            **ENVELOPE)
+    for content in (result.body_text, result.body_html):
+        assert chat in content and "0147" not in content and "support@qualifiedcommercial.com" in content
 
 
 def test_html_only_generates_matching_accessible_text_and_localized_shared_footer():
