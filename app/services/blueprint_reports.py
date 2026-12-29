@@ -18,7 +18,7 @@ from app.models.blueprint import BlueprintDelivery, BlueprintSnapshot
 from app.models.bucket import BucketFile, BucketFileAnalysis, BucketShare, BucketUploadLink
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.services import working_capital_alerts
-from app.services.blueprint_pdf import DEFAULT_BRANDING, PDF_TEMPLATE_VERSION, render_blueprint_pdf
+from app.services.blueprint_pdf import PDF_TEMPLATE_VERSION, public_branding, render_blueprint_pdf
 
 
 def fingerprint(value: dict) -> str:
@@ -344,26 +344,11 @@ async def snapshot_for(db: AsyncSession, intake, profile) -> tuple[BlueprintSnap
                 if intake.preferred_language != "es" else "Revise los supuestos del pronóstico en su plan privado.",
             })
         report["goal_comparison"] = {"requested_amount": answers.get("requested_amount"), "state": "per_program"}
-    from pydantic import ValidationError
-
     from app.models.app_settings import AppSettings
-    from app.schemas.settings import BlueprintBrandingSettings
 
     settings_row = (await db.execute(select(AppSettings.data).limit(1))).scalar_one_or_none()
     raw_brand = settings_row.get("blueprint_branding") if isinstance(settings_row, dict) else None
-    raw_brand = raw_brand if isinstance(raw_brand, dict) else {}
-    known_brand = {
-        key: value
-        for key, value in raw_brand.items()
-        if key in BlueprintBrandingSettings.model_fields
-    }
-    try:
-        brand = BlueprintBrandingSettings.model_validate(
-            {**DEFAULT_BRANDING, **BlueprintBrandingSettings().model_dump(), **known_brand}
-        )
-    except ValidationError:
-        brand = BlueprintBrandingSettings()
-    report["branding"] = brand.model_dump(mode="json")
+    report["branding"] = public_branding(raw_brand)
     # New renderer releases create a new immutable PDF even when inputs match.
     report["pdf_template_version"] = PDF_TEMPLATE_VERSION
     # Evidence changes invalidate the snapshot even before the owner accepts suggested values.
@@ -437,6 +422,8 @@ def snapshot_read(row: BlueprintSnapshot) -> dict:
         key: value for key, value in row.report.items()
         if key not in {"current", "prospective", "program_results", "goal_comparison", "missing_information", "status", "forecast", "cpa_what_if", "post_funding"}
     }
+    if "branding" in report:
+        report["branding"] = public_branding(report["branding"])
     report["headline"] = "Su plan personalizado está listo" if es else "Your funding playbook"
     report["summary"] = (
         "Revise sus cifras y próximos pasos. Su PDF reúne el plan para conversar con su contador."

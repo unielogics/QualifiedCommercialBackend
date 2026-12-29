@@ -6,9 +6,10 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
+from pydantic import BaseModel, EmailStr, Field, ValidationInfo, field_validator, model_validator
 
 from app.qc_address import QC_CITY, QC_STREET, is_retired_qc_address
+from app.services.contact_safety import SUPPORT_EMAIL, contains_retired_contact, is_retired_phone
 
 # --- Section: doc checklists ---------------------------------------------
 
@@ -433,19 +434,33 @@ class AutoReviewSettings(BaseModel):
     daily_total_limit: int = Field(default=100, ge=1, le=5000)
 
 
+def _retired_brand_contact(field: str, value: object) -> bool:
+    if field == "support_phone" and is_retired_phone(value):
+        return True
+    return isinstance(value, str) and contains_retired_contact(value)
+
+
 class BlueprintBrandingSettings(BaseModel):
     """Public firm contact details snapshotted into each personalized blueprint."""
 
     company_name: str = Field(default="Qualified Commercial LLC", min_length=2, max_length=160)
     address_line1: str = Field(default=QC_STREET, min_length=2, max_length=180)
     address_line2: str = Field(default=QC_CITY, min_length=2, max_length=180)
-    support_email: EmailStr = "support@qualifiedcommercial.com"
-    support_phone: str = Field(default="+18623841951", max_length=50)
+    support_email: EmailStr = SUPPORT_EMAIL
+    support_phone: str = Field(default="", max_length=50)
 
-    @field_validator("company_name", "address_line1", "address_line2", "support_phone", mode="before")
+    @field_validator(
+        "support_phone", "support_email", "company_name", "address_line1", "address_line2", mode="before"
+    )
     @classmethod
-    def trim_branding_text(cls, value):
-        return value.strip() if isinstance(value, str) else value
+    def current_contact(cls, value, info: ValidationInfo):
+        field = info.field_name
+        value = value.strip() if isinstance(value, str) else value
+        if _retired_brand_contact(field, value) or (
+            field in ("support_phone", "support_email") and value in (None, "")
+        ):
+            return cls.model_fields[field].default
+        return value
 
     @model_validator(mode="after")
     def current_office_address(self):
@@ -520,6 +535,21 @@ class AppSettingsUpdate(BaseModel):
     file_updates: FileUpdatesSettings | None = None
     credit_linking: CreditLinkingSettings | None = None
     auto_review: AutoReviewSettings | None = None
+
+    @field_validator("blueprint_branding", mode="before")
+    @classmethod
+    def reject_retired_support_phone(cls, value):
+        # A saved legacy value can be omitted on reads. Refuse new writes before
+        # normalization so that a stale editor cannot clear a replacement phone.
+        if isinstance(value, dict) and any(
+            _retired_brand_contact(field, value.get(field))
+            for field in BlueprintBrandingSettings.model_fields
+        ):
+            from fastapi import HTTPException
+
+            # Avoid reflecting the submitted phone or the rest of the brand in a validation error.
+            raise HTTPException(422, "This support number is retired. Clear it or use an active number.")
+        return value
 
 
 # --- Signature image upload ---------------------------------------------

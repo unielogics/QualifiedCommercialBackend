@@ -566,5 +566,5 @@ def blueprint_branding_health(raw: dict | None, *, logo_available: bool | None =
     if not logo_available:
         return {**result, "status": "fail", "detail": "The QC logo asset is unavailable to the PDF renderer."}
     if not branding.support_phone.strip():
-        return {**result, "status": "warn", "detail": "Set the public support phone number. No placeholder phone is printed in client PDFs."}
+        return {**result, "status": "ok", "detail": "New blueprint PDFs include the company address and support email. A phone number is optional."}
     return {**result, "status": "ok", "detail": "QC logo and company contact details are configured for new blueprint versions."}

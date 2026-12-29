@@ -1,9 +1,66 @@
 import pytest
 
+from app.services.email import design
 from app.services.email.social_footer import FACEBOOK_URL, INSTAGRAM_URL
 from app.services.marketing_content import render_message, validate_template
 
 ENVELOPE = {"mailing_address": "123 Example Ave", "unsubscribe_url": "https://example.test/u/demo"}
+
+
+@pytest.mark.parametrize("locale", ["en", "es"])
+def test_default_marketing_contact_is_support_email_with_unsubscribe_intact(locale):
+    result = render_message(subject="News", body="Updates", locale=locale, **ENVELOPE)
+    for content in (result.body_text, result.body_html):
+        assert "support@qualifiedcommercial.com" in content and "wa.me" not in content
+        assert design.support_label(locale) in content
+        assert ENVELOPE["unsubscribe_url"] in content
+    for content in (result.body_html, design.render("News", "", locale=locale, whatsapp=True)):
+        assert 'href="mailto:support@qualifiedcommercial.com"' in content
+        assert "WhatsApp" not in content and "1951" not in content
+
+
+@pytest.mark.parametrize("link", [
+    "https://wa.me/18623841951?text=private",
+    "https://wa.me/%2B18623841951/?text=private",
+    "https://api.whatsapp.com/send?text=private&phone=%2B18623841951",
+    "https://web.whatsapp.com/send?phone=8623841951&text=private",
+])
+def test_existing_campaign_replaces_retired_contact_only_at_render_time(link):
+    active = "https://wa.me/12025551951"
+    source = (f'<p>News</p><a href="{link}"><strong>WhatsApp</strong></a>'
+              f'<a href="{active}">Second contact</a>')
+    validate_template("News", "", source)
+    result = render_message(subject="News", body="", body_html=source, **ENVELOPE)
+    assert 'href="mailto:support@qualifiedcommercial.com"' in result.body_html
+    for content in (result.body_text, result.body_html):
+        assert "support@qualifiedcommercial.com" in content and active in content
+        assert "private" not in content and "WhatsApp" not in content and "8623841951" not in content
+        assert ENVELOPE["unsubscribe_url"] in content
+    plain = render_message(subject="News", body=f"Contact {link}", **ENVELOPE)
+    assert plain.body_text.startswith("Contact support@qualifiedcommercial.com")
+    assert "private" not in plain.body_text and "private" not in plain.body_html
+
+
+@pytest.mark.parametrize("value", [
+    "whatsapp://send?phone=18623841951&text=private",
+    "wa.me/18623841951?text=private",
+    "(862) 384‑1951",
+])
+def test_marketing_replaces_direct_contact_syntax(value):
+    result = render_message(subject="News", body=f"Contact {value}", **ENVELOPE)
+    assert result.body_text.startswith("Contact support@qualifiedcommercial.com\n")
+    assert "private" not in result.body_html
+
+
+def test_marketing_keeps_unrelated_numbers_recipient_values_and_other_urls():
+    value = "Example 8623841951"
+    result = render_message(
+        subject="News", body="Contact +1 (862) 384-1951 or +1 (202) 555-1951.\n{{business_name}}",
+        body_html='<a href="https://example.test/item/18623841951">Item</a>',
+        values={"business_name": value}, **ENVELOPE,
+    )
+    assert result.body_text.startswith("Contact support@qualifiedcommercial.com or +1 (202) 555-1951.")
+    assert value in result.body_text and "https://example.test/item/18623841951" in result.body_html
 
 
 def test_html_only_generates_matching_accessible_text_and_localized_shared_footer():

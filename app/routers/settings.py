@@ -95,7 +95,11 @@ async def update_settings(
     # endpoints survive a normal public-settings update, then overlay the
     # fully-defaulted public schema.
     current = dict(row.data or {})
-    current.update(_coerce(row.data).model_dump(mode="json"))
+    public = _coerce(row.data).model_dump(mode="json")
+    if payload.blueprint_branding is None and "blueprint_branding" in current:
+        # Read-time contact filtering must not rewrite saved branding during an unrelated edit.
+        public.pop("blueprint_branding")
+    current.update(public)
     patch = payload.model_dump(mode="json", exclude_none=True)
     if not patch:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "No settings sections supplied.")
@@ -111,6 +115,12 @@ async def update_settings(
                 "Only franco@qualifiedcommercial.com can change the AI master switch.",
             )
     current.update(patch)
+    if payload.blueprint_branding is not None:
+        # A phone-only edit must not replace a configured support email, or
+        # vice versa. Only include explicitly submitted branding in the audit.
+        brand_patch = payload.blueprint_branding.model_dump(mode="json", exclude_unset=True)
+        current["blueprint_branding"] = {**public["blueprint_branding"], **brand_patch}
+        patch["blueprint_branding"] = brand_patch
 
     row.data = current
 

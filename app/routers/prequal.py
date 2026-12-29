@@ -58,6 +58,7 @@ from app.schemas.prequal import (
 from app.services import calendar_emitter, prequal_pdf
 from app.services import stored_signatures as stored_sigs
 from app.services.activity_log import mark_loan_dirty
+from app.services.contact_safety import is_retired_phone
 
 router = APIRouter(tags=["prequal"])
 log = logging.getLogger(__name__)
@@ -170,7 +171,7 @@ def _signer_from_account(
             else signing_user.title
         ),
         email=signing_user.email,
-        phone=signing_user.phone,
+        phone=None if is_retired_phone(signing_user.phone) else signing_user.phone,
         signature_s3_key=(
             stored_signature.signature_s3_key
             if stored_signature is not None

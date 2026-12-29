@@ -9,7 +9,7 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -45,6 +45,7 @@ from app.services import (
     working_capital_alerts,
 )
 from app.services.blueprint_pdf import DEFAULT_BRANDING
+from app.services.contact_safety import is_retired_phone
 from app.services.email import ses_client
 from app.services.messaging import outbox
 from app.services.pipeline_intake import PROGRAM
@@ -418,8 +419,7 @@ async def reason(db, case, seq=None):
 
 def file_label(case):
     raw = " ".join((case.intake.business_name or "").split())
-    # Never include applicant names, document names, private IDs or contact
-    # details from free text in the external WhatsApp URL.
+    # This label belongs in the email body only, never in a contact link.
     if (
         raw
         and len(raw) <= 80
@@ -439,6 +439,8 @@ async def phone(db):
     data = await db.scalar(select(AppSettings.data).limit(1))
     brand = (data or {}).get("blueprint_branding") or {}
     value = brand.get("support_phone", DEFAULT_BRANDING["support_phone"])
+    if not value or not str(value).strip() or is_retired_phone(value):
+        return None
     number = re.sub(r"[ .()-]", "", str(value))
     if not re.fullmatch(r"\+[1-9][0-9]{6,14}", number):
         raise ValueError("Invalid WhatsApp destination")
@@ -459,11 +461,6 @@ def compose(case, step, number, *, seq=None, kind=None):
     ):
         raise ValueError("Invalid unsubscribe origin")
     label = file_label(case)
-    message = (
-        f"Hola, quisiera hablar con Qualified Commercial sobre mi expediente {label} ({case.reference})."
-        if case.locale == "es"
-        else f"Hi, I'd like to talk to Qualified Commercial about my file {label} ({case.reference})."
-    )
     token = stop_token(seq.id) if seq else "preview"
     return pipeline_email.compose(
         kind=kind or case.kind,
@@ -473,7 +470,7 @@ def compose(case, step, number, *, seq=None, kind=None):
         reference=case.reference,
         to_email=case.email if seq else "preview@example.com",
         reply_to=cfg.primary_super_admin_email.strip(),
-        whatsapp_url=f"https://wa.me/{number}?text={quote(message, safe='')}",
+        whatsapp_url=f"https://wa.me/{number}" if number else None,
         stop_url=f"{base}/api/v1/public/pipeline-follow-up/stop?token={token}",
         address=cfg.prospect_mailing_address,
     )
@@ -542,7 +539,7 @@ async def describe(db, intake_id, *, stop_by=None):
                 )
             )
     except ValueError:
-        status, note = "attention", "Please check the email and WhatsApp settings."
+        status, note = "attention", "Please check the email and contact settings."
     return dict(
         status=status,
         reason=note,

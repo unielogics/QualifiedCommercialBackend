@@ -7,6 +7,7 @@ from html import escape
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
+from app.services.contact_safety import SUPPORT_EMAIL, is_retired_phone
 from app.services.email import design
 from app.services.messaging import outbox
 
@@ -196,7 +197,7 @@ def compose(
     locale: str,
     file_label: str,
     reference: str,
-    whatsapp_url: str,
+    whatsapp_url: str | None,
     reply_to: str,
     stop_url: str,
     address: str,
@@ -214,9 +215,15 @@ def compose(
         raise ValueError("Use a public file label")
     address = _line(" ".join(address.splitlines()), 400)
     to_email, reply_to = _mailbox(to_email), _mailbox(reply_to)
-    chat = _https(whatsapp_url)
-    if chat.hostname != "wa.me" or not re.fullmatch(r"/[1-9][0-9]{6,14}/?", chat.path):
-        raise ValueError("Expected a WhatsApp contact link")
+    chat_url = None
+    if whatsapp_url:
+        chat = _https(whatsapp_url)
+        if chat.hostname != "wa.me" or not re.fullmatch(r"/[1-9][0-9]{6,14}/?", chat.path):
+            raise ValueError("Expected a WhatsApp contact link")
+        number = chat.path.strip("/")
+        if not is_retired_phone(number):
+            # Never forward prefilled subjects, references or applicant details.
+            chat_url = f"https://wa.me/{number}"
     stop = _https(stop_url)
     token = re.fullmatch(r"token=([a-zA-Z0-9._~-]+)", stop.query)
     if not token:
@@ -229,17 +236,20 @@ def compose(
     if kind == "working_capital":
         product = "Capital de trabajo" if es else "Working capital"
     email_cta = "Responder por correo" if es else "Reply by email"
-    chat_cta = "Escríbanos por WhatsApp" if es else "Message us on WhatsApp"
+    contact_cta = design.support_label(locale)
+    if chat_url:
+        contact_cta = "Escríbanos por WhatsApp" if es else "Message us on WhatsApp"
+    show_reply = bool(chat_url) or reply_to.casefold() != SUPPORT_EMAIL
     privacy = (
-        "Por su seguridad, no envíe documentos, datos bancarios, contraseñas ni códigos por correo o WhatsApp."
+        "Por su seguridad, use solo el portal seguro para enviar documentos o datos bancarios. Nunca comparta contraseñas ni códigos."
         if es
-        else "For your privacy, keep documents, bank details, passwords and codes out of email and WhatsApp."
+        else "For your privacy, use only the secure portal for documents or bank details. Never share passwords or codes."
     )
     opt_out = (
         "Dejar de recibir estos correos de seguimiento" if es else "Stop these follow-up emails"
     )
     reference_line = ("Referencia" if es else "Reference") + " " + reference
-    mailto = f"mailto:{quote(reply_to, safe='@')}?subject={quote('Re: ' + subject, safe='')}"
+    mailto = f"mailto:{quote(reply_to, safe='@')}"
     plain = "\n\n".join(
         part
         for part in (
@@ -247,8 +257,8 @@ def compose(
             copy.heading,
             copy.introduction,
             copy.prompt,
-            f"{chat_cta}\n{whatsapp_url}",
-            f"{email_cta}\n{reply_to}",
+            f"{contact_cta}\n{chat_url or SUPPORT_EMAIL}",
+            f"{email_cta}\n{reply_to}" if show_reply else "",
             privacy,
             f"{file_label}\n{reference_line}",
             f"Qualified Commercial\n{address}",
@@ -263,8 +273,8 @@ def compose(
         + 'background-color:#edf8f6;color:#143d41;font:16px/24px Arial,Helvetica,sans-serif">'
         + escape(copy.prompt)
         + "</div>"
-        + design.button(chat_cta, whatsapp_url)
-        + design.button(email_cta, mailto, secondary=True)
+        + design.button(contact_cta, chat_url or design.SUPPORT_URL)
+        + (design.button(email_cta, mailto, secondary=True) if show_reply else "")
         + design.facts(
             [
                 ("Expediente" if es else "File", file_label),

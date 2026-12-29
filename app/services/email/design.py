@@ -9,10 +9,12 @@ from __future__ import annotations
 from html import escape
 from urllib.parse import urlsplit
 
+from app.services.contact_safety import SUPPORT_EMAIL
+
 ASSETS = "https://api.qualifiedcommercial.com/api/v1/public/mail-assets/v1"
 INSTAGRAM_URL = "https://www.instagram.com/qualifiedcommercial/"
 FACEBOOK_URL = "https://www.facebook.com/profile.php?id=61596339571230"
-WHATSAPP_URL = "https://wa.me/18623841951"
+SUPPORT_URL = f"mailto:{SUPPORT_EMAIL}"
 MARKER = 'data-qc-mail="v1"'
 _TABLE = 'role="presentation" border="0" cellpadding="0" cellspacing="0"'
 _FONT = "Arial,Helvetica,sans-serif"
@@ -21,6 +23,10 @@ _INVITATIONS = {
     "en": "Follow Qualified Commercial for financing guides and lending updates.",
     "es": "Siga a Qualified Commercial para recibir guías de financiamiento y novedades sobre préstamos.",
 }
+
+
+def support_label(locale: str) -> str:
+    return "Contactar con soporte por correo" if locale == "es" else "Email support"
 
 
 def icon(name: str, size: int, alt: str = "", *, inline=False) -> str:
@@ -161,10 +167,9 @@ def render(
             + escape(preheader[:150])
             + "</div>"
         )
+    # Legacy callers may still request the former default contact button.
     if whatsapp:
-        content += button(
-            "Escríbanos por WhatsApp" if locale == "es" else "Chat on WhatsApp", WHATSAPP_URL
-        )
+        content += button(support_label(locale), SUPPORT_URL)
     footer = social_icons(locale) if social else ""
     return f"""<!doctype html>
 <html lang="{locale}" {MARKER}><head>

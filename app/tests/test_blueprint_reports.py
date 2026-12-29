@@ -250,10 +250,36 @@ def test_pdf_contains_company_support_and_dos_donts():
 
     doc = fitz.open(stream=render_preparation_guide("en"), filetype="pdf")
     text = "\n".join(page.get_text() for page in doc)
-    assert "(862) 384-1951" in text and "WhatsApp" in text
+    assert "1951" not in text and "WhatsApp" not in text
     assert "support@qualifiedcommercial.com" in text and "275 Huyler St" in text
     assert "Do's and don'ts" in text and "DON'T" in text
     assert "Don't count transfers" in text
+
+
+@pytest.mark.parametrize("locale", ["en", "es"])
+@pytest.mark.parametrize(
+    "phone, expected",
+    [("  (862) 384-1951  ", ""), ("+1 202 555 0155", "+1 202 555 0155")],
+)
+def test_preparation_guide_and_interactive_report_use_safe_contact(locale, phone, expected):
+    from app.services.blueprint_pdf import render_preparation_guide
+
+    branding = {"support_phone": phone, "support_email": "desk@example.com"}
+    row = SimpleNamespace(
+        id=uuid4(), report={"branding": branding}, locale=locale, pdf_file_id=uuid4(),
+        pdf_status="ready",
+    )
+    result = service.snapshot_read(row)
+    assert result["report"]["branding"]["support_phone"] == expected
+    assert result["report"]["branding"]["support_email"] == "desk@example.com"
+    assert result["pdf_file_id"] == str(row.pdf_file_id)
+    with fitz.open(stream=render_preparation_guide(locale, branding), filetype="pdf") as doc:
+        for page in doc:
+            text = page.get_text()
+            assert "desk@example.com" in text and "1951" not in text
+            if expected:
+                assert expected in text
+    assert row.report["branding"]["support_phone"] == phone
 
 
 def test_future_earnings_target_does_not_imply_overriding_a_lender_amount_limit():

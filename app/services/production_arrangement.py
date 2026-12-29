@@ -32,6 +32,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from app.services.contact_safety import is_retired_phone
+
 STAGE_ONE_TITLE = "Production Commitment and Capital Engagement Agreement"
 STAGE_TWO_TITLE = "Program Activation and Production Agreement"
 STAGE_ONE_DOCUMENT_KEY = "production_commitment_v1"
@@ -540,6 +542,8 @@ def _blank_num(value: Any, *, non_zero: bool) -> bool:
 
 
 def is_blank(rule: FieldRule, value: Any) -> bool:
+    if rule.key == "rm_phone" and is_retired_phone(value):
+        return True
     if rule.kind == "number":
         return _blank_num(value, non_zero=rule.non_zero)
     if rule.kind == "rows":

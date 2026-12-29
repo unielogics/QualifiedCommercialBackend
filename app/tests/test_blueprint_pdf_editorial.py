@@ -47,7 +47,7 @@ def test_editorial_report_preserves_actual_figures_links_and_page_bounds(locale,
         text = "\n".join(page.get_text() for page in doc)
         assert 6 <= len(doc) <= 8
         assert "María Example" in text and "Example Business LLC" in text
-        assert "(862) 384-1951" in text and "WhatsApp" in text
+        assert "1951" not in text and "WhatsApp" not in text
         assert "275 Huyler St" in text and "Hackensack" in text and "support@qualifiedcommercial.com" in text
         assert ("FICTITIOUS FIGURES" if locale == "en" else "CIFRAS FICTICIAS") in text
         assert ("EZ Term" in text) is configured
@@ -65,6 +65,20 @@ def test_editorial_report_preserves_actual_figures_links_and_page_bounds(locale,
             for block in page.get_text("blocks"):
                 assert block[0] >= 40 and block[2] <= 574, block
                 assert block[1] >= 20 and block[3] <= 760, block
+
+
+@pytest.mark.parametrize("locale", ["en", "es"])
+def test_queued_snapshot_uses_current_support_without_modifying_saved_branding(locale):
+    report = editorial_sample(locale)
+    legacy = {"support_phone": "tel:+1-862-384-1951;ext=4", "support_email": "",
+              "address_line1": "Contact 1 (862) 384-1951"}
+    report["branding"] = legacy.copy()
+    with fitz.open(stream=render_blueprint_pdf(report, {}, locale, STAMP), filetype="pdf") as doc:
+        for page in doc:
+            text = page.get_text()
+            assert "support@qualifiedcommercial.com" in text
+            assert "1951" not in text and "WhatsApp" not in text
+    assert report["branding"] == legacy
 
 
 def test_observed_bank_comparison_draws_from_confirmed_months_only():

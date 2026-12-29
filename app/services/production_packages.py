@@ -67,6 +67,7 @@ from app.services import production_prefill as prefill_svc
 from app.services import production_term_sheets as sheets_svc
 from app.services import production_term_structure as term_structure
 from app.services.accounting_firm_agreements import signed_company_scope
+from app.services.contact_safety import is_retired_phone
 from app.services.dealer_partner_access import REFERRAL_PARTNER_ROLES
 from app.services.payment_authorization import client_ip, presign_private_s3_object
 
@@ -1570,7 +1571,7 @@ async def signatures_on_file_status(db: AsyncSession, access: PackageAccess) -> 
     rm_name = arrangement.get("rm_name") or "the relationship manager"
     # The phone travels with the person: say when the named manager has none on file.
     rm_phone = (await db.execute(select(User.phone).where(User.id == rm_id))).scalar_one_or_none() if rm_id else None
-    phone_present = bool((rm_phone or "").strip())
+    phone_present = bool((rm_phone or "").strip()) and not is_retired_phone(rm_phone)
     out["rm"] = {"present": rm is not None, "user_id": str(rm_id) if rm_id else None, "typed_name": getattr(rm, "typed_name", None),
                  "adopted_at": (rm.adopted_at.isoformat() if rm is not None and rm.adopted_at else None),
                  "how_to_fix": None if rm else (f"Ask {rm_name} to adopt their signature (Profile → My signature)." if rm_id else "Pick the relationship manager from the team list so their signature on file can be used."),

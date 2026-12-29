@@ -371,7 +371,10 @@ async def test_agent_branding_uses_canonical_user_identity_not_self_service_prof
     assert "Another Agent" not in branding.signature
     assert "victim@qualifiedcommercial.com" not in branding.signature
     assert branding.title == "Automotive Specialist"
-    assert branding.phone == "+18623841951"
+    assert branding.phone is None
+    assert "1951" not in branding.signature
+    profile.phone = "+12025550123"
+    assert (await outreach.load_agent_branding(db, actor)).phone == profile.phone
     assert branding.envelope_from_email == "no-reply@qualifiedcommercial.com"
     assert branding.reply_contact_email == "support@qualifiedcommercial.com"
 
@@ -1186,6 +1189,32 @@ async def test_sending_claim_is_never_retried(monkeypatch):
     assert result is row
     suppression_check.assert_not_awaited()
     db.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["locked_footer_text", "body_text", "body_html"])
+@pytest.mark.parametrize("closing", ["Best,", "Atentamente,"])
+async def test_retired_qc_signature_blocks_saved_draft_without_rewriting(monkeypatch, field, closing):
+    row = _draft()
+    stale = f"{closing}\nQC\n(862) 384-1951\n\n---\nQualified Commercial"
+    if field == "body_html":
+        stale = "<p>" + stale.replace("\n", "<br>") + "</p>"
+    setattr(row, field, stale)
+    db = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(archived_at=None)), commit=AsyncMock())
+    monkeypatch.setattr(outreach, "load_draft", AsyncMock(return_value=row))
+    monkeypatch.setattr(outreach, "sync_draft_notifications", AsyncMock())
+    monkeypatch.setattr(outreach, "get_settings", lambda: SimpleNamespace(dealer_prospect_pipeline_enabled=True))
+    result = await outreach.dispatch_draft(db, row.id, automatic=True)
+    assert result.status == "blocked" and result.failure_code == "compliance_contact_retired"
+    assert result.auto_send_at is None
+    assert getattr(result, field) == stale
+    db.commit.assert_awaited_once()
+
+
+def test_retired_line_check_excludes_prospect_copy_and_other_numbers():
+    row = _draft()
+    row.body_text = "Prospect reference 8623841951\nBest,\nQC\n(202) 555-1951\n---\nQualified Commercial"
+    outreach._validate_qc_footer(row)
 
 
 @pytest.mark.asyncio
