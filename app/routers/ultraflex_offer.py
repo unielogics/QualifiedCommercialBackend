@@ -32,6 +32,7 @@ from app.services.acquisition import (
 from app.services.acquisition_spend import read_snapshot
 from app.services.application_funnel import FunnelReport, read_funnel
 from app.services.file_overview import reporting_period
+from app.services.meta_spend import MetaReport, read_meta
 from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
 from app.services.ultraflex_offer_labels import FIELDS, offer_labels, visit_key
 from app.services.ultraflex_offer_spend import read_spend
@@ -208,6 +209,15 @@ async def application_funnel(
         raise HTTPException(403, "Underwriter access required", headers=_NO_STORE)
     response.headers.update(_NO_STORE)
     return await read_funnel(db, reporting_period(date_from, date_to, timezone))
+
+
+@router.get("/admin/ai-underwriter-leads/meta-spend", response_model=MetaReport)
+async def meta_spend(user: FundingUser, db: Database, response: Response) -> MetaReport:
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Funding management access required", headers=_NO_STORE)
+    response.headers.update(_NO_STORE)
+    response.headers["Vary"] = "Authorization"
+    return await read_meta(db, get_settings())
 
 
 @router.get("/admin/ai-underwriter-leads/acquisition", response_model=FinancialAcquisition | AcquisitionReport)
