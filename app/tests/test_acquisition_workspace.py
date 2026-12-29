@@ -38,7 +38,14 @@ async def test_start_retry_and_read_ad_in_both_workspaces(staged_app, role):  # 
         retry = await client.post(URL + "/start", json={**START, "campaign_attribution": {**initial, "ad_id": "708"}})
         assert first.json() == retry.json()
     intake = (await session.scalars(select(PublicUnderwritingIntake))).one()
+    assist = {"rep_name": "Taylor Reed", "campaign": "field-north", "program_key": "small_business_fast_working_capital"}
+    intake.intake_state = {
+        **intake.intake_state,
+        "field_desk_handoff": {**assist, "rep_user_id": str(uuid4()), "id": str(uuid4())},
+    }
+    await session.flush()
     row, = await operator_files._intake_rows(SimpleNamespace(id=uuid4(), role=role), session)
+    assert row.field_assist == assist
     assert row.acquisition.ad_id == AD and row.acquisition.source == "google_search"
     assert "acquisition" not in source_for_intake(intake)
     day = intake.created_at.replace(tzinfo=UTC).date()
@@ -47,12 +54,14 @@ async def test_start_retry_and_read_ad_in_both_workspaces(staged_app, role):  # 
         scope = {"acquisition_source": "google_search", "ad_id": AD}
         listed = await client.get(DIRECTORY, params=scope)
         assert listed.status_code == 200 and listed.json()["total"] == 1
+        assert listed.json()["items"][0]["field_assist"] == assist
         evidence = listed.json()["items"][0]["acquisition"]
         assert evidence["ad_id"] == AD and evidence["acquired_at"]
         assert evidence["ad_group_id"] == "610" and evidence["campaign_id"] == "510"
         assert evidence["evidence"] == "url_tagged" and evidence["funnel"] == "ultraflex"
         detail = await client.get(f"{DIRECTORY}/{intake.id}?include_derived=false")
         assert detail.status_code == 200
+        assert detail.json()["application_source"]["field_assist"] == assist
         assert detail.json()["application_source"]["acquisition"]["ad_id"] == AD
         for invalid in ({"ad_id": "708"}, {"acquisition_source": "google_pmax"}):
             assert (await client.get(DIRECTORY, params=invalid)).json()["total"] == 0
