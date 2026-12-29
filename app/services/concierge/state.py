@@ -294,6 +294,8 @@ async def saved(db, draft, intake, now):
     if row.inactive:
         await cancel(db, row)
         row.inactive = False
+        if row.intent == "resume" and not row.handoff:
+            row.intent = "next"
         row.status = "paused" if row.handoff else "draft"
         record(db, row, "resumed", now)
     row.suggestion, row.ai_assisted = None, False

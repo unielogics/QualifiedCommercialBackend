@@ -221,15 +221,29 @@ async def project(
 
 # Local classification is deliberately one way. Unrecognized text, attachments
 # and sensitive questions never need a model to decide how to handle them.
+# "Alto" and "baja" can describe rates. Cancellation may refer to the
+# application itself. Require a complete command or an explicit contact phrase.
+_STOP_COMMAND = re.compile(
+    r"(?:(?:por favor|favor de|please) )?"
+    r"(?:alto|baja|basta|cancelar|cancela|cancelen?|cancel|end|quit|no)"
+    r"(?: por favor| please| gracias| thanks)?"
+)
 _STOP = re.compile(
-    r"\b(?:stop(?:all)?|unsubscribe|opt\s*out|revoke|remove me|take me off|leave me alone|"
+    r"\b(?:stopall|stop(?! (?:my |the |this )?(?:application|loan|payments?|paying|making payments)\b)|"
+    r"(?:stop|cancel) (?:my |the |this )?(?:application |loan |payment |text )?"
+    r"(?:alerts?|updates?|notifications?|messages?|reminders?|texts?|calls?)|"
+    r"unsubscribe|opt\s*out|revoke|remove me|take me off|leave me alone|"
+    r"(?:take (?:my|this) number off|remove (?:my|this) number)|"
     r"(?:do not|dont|don t|never|quit|no more|end|cancel) (?:send|call|text|messag|contact|reach|sms|whatsapp)\w*|"
     r"(?:no longer|don t|dont|do not) want (?:any |to receive )?(?:more )?(?:texts|messages|calls|sms)|"
-    r"wrong number|not interested|dnc|baja|alto|para de|pare de|cancelar|cancele[n]?|basta|"
-    r"(?:deja|deje|dejen)(?:me)? de (?:enviar|manda|escrib|llama|contact)\w*|"
-    r"(?:borra|elimina|quita)(?:me| mi numero)|numero equivocado|no me interesa|"
-    r"no (?:me )?(?:quiero (?:recibir )?|mas )?(?:mas )?"
-    r"(?:envi|mand|escrib|llam|contact|mensaj|texto|sms|whatsapp)\w*)\b"
+    r"wrong number|not interested|dnc|basta|"
+    r"(?:dame|deme|denme|darme|darse|dar) de baja(?! (?:de )?(?:mi |la |esta )?(?:solicitud|aplicacion|prestamo)\b)|"
+    r"(?:alto|baja|cancelar|cancela|cancelen?) (?:a |de )?(?:los |las |mis |la |mi )?"
+    r"(?:mensajes?|textos?|llamadas?|sms|whatsapp|suscripcion|notificaciones)|"
+    r"(?:para|pare|paren|deja|deje|dejen)(?:me)? de (?:enviar|manda|escrib|llama|contact)\w*|"
+    r"(?:borra|elimina|quita|borren|eliminen|quiten)(?:me| mi numero)|numero equivocado|no me interesa|"
+    r"no (?:me )?(?:(?:quiero|deseo) (?:recibir |que (?:me )?)?|mas )?"
+    r"(?:vuelv(?:as?|an) a )?(?:mas )?(?:envi|mand|escrib|llam|contact|mensaj|texto|sms|whatsapp)\w*)\b"
 )
 _PRIVATE = re.compile(
     r"[\d@$€£]|https?://|\b(?:ssn|ein|social security|seguro social|dob|fecha de nacimiento|"
@@ -245,12 +259,16 @@ def classify_inbound(text: str) -> Intent:
         if not unicodedata.combining(char) and unicodedata.category(char) != "Cf"
     )
     message = re.sub(r"[\W_]+", " ", folded).strip()
-    if is_opt_out_keyword(folded) or _STOP.search(message) or message in {"no", "no thanks", "no gracias"}:
+    if is_opt_out_keyword(folded) or _STOP_COMMAND.fullmatch(message) or _STOP.search(message):
         return "stop"
     if _PRIVATE.search(folded):
         return "sensitive"
-    if message in {"call", "callback", "call me", "please call me", "call me please", "llamame",
-                   "llamenme", "llameme", "quiero una llamada", "por favor llameme"}:
+    if message in {
+        "call", "callback", "call me", "please call me", "call me please",
+        "can someone call me", "could someone call me", "can you call me", "could you call me",
+        "llamame", "llamenme", "llameme", "quiero una llamada", "por favor llameme",
+        "me pueden llamar", "me puede llamar", "pueden llamarme", "puede llamarme",
+    }:
         return "callback"
     if message in {"status", "application status", "what is my status", "estado", "como va mi solicitud"}:
         return "status"
@@ -389,13 +407,17 @@ _MESSAGES = {
 
 
 def _render(locale: str, action: str) -> str:
+    return render_draft(locale, _MESSAGES[action])
+
+
+def render_draft(locale: str, copy: tuple[str, str]) -> str:
     # This is a public switch for the normal resume UX, never a challenge,
     # session token, customer identifier, campaign parameter or private room link.
     es = int(locale == "es")
     url = "https://qualifiedcommercial.com" + ("/es" if es else "") + "/ultraflex?resume=1#apply"
     intro = ("Qualified Commercial AI", "IA de Qualified Commercial")[es]
     footer = ("HUMAN for staff. STOP to opt out.", "PERSONA para ayuda. STOP para cancelar.")[es]
-    return f"{intro}. {_MESSAGES[action][es]} {url} {footer}"
+    return f"{intro}. {copy[es]} {url} {footer}"
 
 
 def draft_text(progress: Progress, locale: str, intent: str = "next") -> str:

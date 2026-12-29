@@ -8,6 +8,7 @@ from typing import Literal
 import httpx
 
 from app.services.ai import concierge_progress as program
+from app.services.concierge import lead_guidance
 
 MODEL = "claude-haiku-4-5-20251001"
 _URL = "https://api.anthropic.com/v1/messages"
@@ -17,14 +18,20 @@ _MAX_TOKENS = 12
 # Reserve one cent before dispatch. Even the entire ASCII wire payload is capped
 # at 1 KiB, leaving ample headroom for message framing. No tools or prompt cache.
 RESERVE_MICROS = 10_000
-_SYSTEM = (
-    "Select the best application assistance option. guide shows next steps, check opens "
-    "status, resume invites continuation, upload and verify direct private actions into "
-    "the secure form, help offers assistance. Return one exact option and nothing else."
-)
+_SYSTEM = lead_guidance.INSTRUCTIONS
 _INTENTS = ("next", "status", "resume", "welcome", "inactive", "missing")
 _STATES = ("missing", "incomplete", "in_progress", "needs_attention", "found")
-_ACTIONS = ("guide", "check", "resume", "upload", "verify")
+_ACTIONS = (
+    "guide",
+    "check",
+    "resume",
+    "upload",
+    "verify",
+    "confirm",
+    "repair",
+    "continue",
+    "finish",
+)
 Status = Literal[
     "ok", "fallback", "unavailable", "exhausted", "invalid_auth", "limited", "uncertain"
 ]
@@ -54,7 +61,7 @@ def _request(progress: program.Progress, locale: str, intent: str):
         return None
     if snapshot.next_step in ("review", "submitted"):
         return None
-    actions = program._actions(snapshot, intent)
+    actions = lead_guidance.options(snapshot, intent)
     if len(actions) != 2 or actions[0] not in _ACTIONS or actions[1] != "help":
         return None
     current = snapshot.status.get(snapshot.next_step)
@@ -124,7 +131,7 @@ def _decision(data: dict, locale: str, actions: tuple[str, ...]) -> Decision:
         and blocks[0].get("type") == "text"
         and blocks[0].get("text") in actions
     ):
-        return Decision(program._render(locale, blocks[0]["text"]), cost, "ok")
+        return Decision(lead_guidance.render(locale, blocks[0]["text"]), cost, "ok")
     return Decision("", cost, "fallback")
 
 
