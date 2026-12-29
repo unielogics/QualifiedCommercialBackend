@@ -159,6 +159,9 @@ async def item(db, row, draft, intake, now):
         else row.status
     )
     awaiting = not closed and not progress.review and bool(row.due_at)
+    # Unclaimed suggestions belong exclusively to the duty-scoped response
+    # queue. A manual suggestion here still requires a staff claim.
+    manual = row.suggestion if row.owner_id else None
     return {
         "intake_id": intake.id,
         "can_record_sms": bool(awaiting and await _manual_welcome(db, row, draft, progress, now)),
@@ -195,9 +198,9 @@ async def item(db, row, draft, intake, now):
         "status": status,
         "draft": ""
         if closed or not preferred or progress.review or (not awaiting and not row.inactive) or utc(draft.expires_at) <= now
-        else row.suggestion or program.draft_text(progress, row.locale, row.intent),
+        else manual or program.draft_text(progress, row.locale, row.intent),
         "guidance": program.explain(progress, row.locale),
-        "ai_assisted": row.ai_assisted and not closed,
+        "ai_assisted": bool(manual and row.ai_assisted and not closed),
         "priority": "closed" if closed else "urgent" if row.escalated else "waiting",
         "timeline": [{"event": kind, "at": utc(at)} for kind, at in history],
         "version": row.version,

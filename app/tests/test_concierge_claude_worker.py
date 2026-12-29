@@ -13,7 +13,7 @@ from app.models.concierge import ClaudeAttempt, ClaudeCycle, Conversation, Event
 from app.services.ai import concierge_progress as program
 from app.services.concierge import claude_api, claude_worker, wakeup, worker
 from app.services.sms.optout import record_opt_out
-from app.tests.test_concierge_api import HELP, choices
+from app.tests.test_concierge_api import HELP, STAFF, choices
 from app.tests.test_concierge_api import room as room
 from app.tests.test_lead_response import URL
 from app.tests.test_lead_response import duty as duty
@@ -82,6 +82,13 @@ async def test_real_entry_signal_and_restart_show_staff_only(fixture):
     assert row["draft"] == program._render("es", "help")
     assert not row["assistant_accepted_at"] and not row["attempted_at"]
     assert data["metrics"]["claude"]["used_micros"] == 235
+    legacy = (await x.client.get(STAFF)).json()["items"][0]
+    assert not legacy["ai_assisted"] and legacy["draft"] != row["draft"]
+    x.cfg.concierge_claude_enabled = False
+    disabled = (await x.client.get(URL)).json()
+    assert disabled["metrics"]["claude"] is None
+    assert disabled["items"][0]["draft"] != row["draft"]
+    x.cfg.concierge_claude_enabled = True
     assert "mock-only" not in result.text
     assert await x.db.scalar(select(Event.state).where(Event.kind == "welcome")) == "draft"
     assert await worker.reserve(x.db, datetime.now(UTC)) is None
