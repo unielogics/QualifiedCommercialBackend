@@ -63,8 +63,8 @@ from app.services.dealer_partner_access import (
     REFERRAL_PARTNER_ROLES,
     require_dealer_partner_standing,
 )
+from app.services.field_notifications import NotificationScope, bell_filter, personal_bell
 from app.services.internal_notes import is_internal_note
-from app.services.notification_groups import recipient_scope
 from app.services.user_access import is_audit_client
 
 log = logging.getLogger(__name__)
@@ -205,12 +205,12 @@ async def stream_communication_events(
 async def communication_sync_state(
     user: CurrentUser,
     db: AsyncSession = Depends(get_db),
+    scope: NotificationScope | None = None,
 ) -> dict[str, object]:
     """Cheap recovery cursor used only while the event stream is unavailable."""
     thread_scope = []
-    if user.role == Role.FIELD_REP:
-        thread_scope.append(DealerRepInboxThread.owner_user_id == user.id)
-    elif user.role not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
+    visible = bell_filter(user, scope)
+    if personal_bell(user, scope) or user.role not in (Role.SUPER_ADMIN, Role.LOAN_EXEC):
         thread_scope.append(DealerRepInboxThread.owner_user_id == user.id)
 
     latest_thread = (
@@ -225,7 +225,7 @@ async def communication_sync_state(
     ).scalar_one_or_none()
     latest_notification = (
         await db.execute(
-            select(func.max(Notification.updated_at)).where(recipient_scope(user))
+            select(func.max(Notification.updated_at)).where(visible)
         )
     ).scalar_one_or_none()
     unread_messages = int(
@@ -240,7 +240,7 @@ async def communication_sync_state(
         (
             await db.execute(
                 select(func.count(Notification.id)).where(
-                    recipient_scope(user),
+                    visible,
                     Notification.read_at.is_(None),
                 )
             )
