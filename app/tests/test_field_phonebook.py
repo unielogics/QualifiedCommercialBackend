@@ -282,6 +282,8 @@ async def test_application_links_are_independent_scoped_and_once(setup, monkeypa
     from app.services import field_links
 
     client, db, actor, rep, other, _ = setup
+    rep.phone = "+12025550119"
+    await db.commit()
     sms = AsyncMock(return_value=SimpleNamespace(ok=True))
     mail = AsyncMock(return_value=SimpleNamespace(ok=True))
     monkeypatch.setattr(field_links, "send_sms_checked", sms)
@@ -322,7 +324,10 @@ async def test_application_links_are_independent_scoped_and_once(setup, monkeypa
             assert result.json() == {"status": "accepted"}, result.text
     sms.assert_awaited_once()
     mail.assert_awaited_once()
-    assert row["application_url"] in sms.await_args.kwargs["body"]
+    message = sms.await_args.kwargs["body"]
+    assert row["application_url"] in message.splitlines()[-2]
+    assert "Taylor Reed" in message and "rep@example.com" in message and "+12025550119" in message
+    assert "other@example.com" not in message and "STOP" in message
     assert "https:" not in sms.await_args.kwargs["ledger_body"]
     assert row["application_url"] in mail.await_args.args[1].body_text
     draft = mail.await_args.args[1]
@@ -351,7 +356,7 @@ async def test_spanish_link_outbox_and_clock(setup, monkeypatch):  # noqa: F811
 
     client, db, _, rep, *_ = setup
     fake = SimpleNamespace(ok=True, provider="test", message_id="fake-msg", detail="accepted")
-    text_provider = Mock(return_value=fake)
+    text_provider = Mock(return_value=sms.SmsResult(True, "test", "sms-fixture-id"))
     email_provider = Mock(return_value=fake)
     monkeypatch.setattr(sms, "send_sms", text_provider)
     monkeypatch.setattr(sms._provider(), "selected_provider", lambda: "test")
@@ -389,6 +394,27 @@ async def test_spanish_link_outbox_and_clock(setup, monkeypatch):  # noqa: F811
     assert text.status == "sent" and "http" not in text.body and row["id"] not in text.body
     assert mail.status == "sent" and mail.secrets_masked and row["id"] not in mail.body_text_enc
     assert mail.owner_user_id == rep.id and str(mail.prospect_id) == row["prospect_id"]
+
+    async def states():
+        resp = await client.get(url)
+        return [item["status"] for item in resp.json()["channels"]]
+
+    assert await states() == ["accepted", "accepted"]
+    text.status, mail.status = "failed", "delivered"
+    await db.commit()
+    assert await states() == ["failed", "delivered"]
+    text.status, mail.status = "delivered", "bounced"
+    await db.commit()
+    assert await states() == ["delivered", "failed"]
+    assert not (await client.get(ROOT + "/" + row["id"])).json()["linked"]
+    # Older handoffs have no ledger IDs. Only one scoped email is unambiguous.
+    for event in (await db.scalars(select(DealerProspectActivity).where(
+        DealerProspectActivity.kind == "field_link_result"
+    ))).all():
+        assert event.metadata_json.get("ledger_id")
+        event.metadata_json = {k: v for k, v in event.metadata_json.items() if k != "ledger_id"}
+    await db.commit()
+    assert await states() == ["accepted", "failed"]
     requests = (
         await db.scalars(
             select(DealerProspectActivity).where(
