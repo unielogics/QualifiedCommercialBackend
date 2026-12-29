@@ -94,6 +94,11 @@ class Settings(BaseSettings):
     ultraflex_offer_spend_csv: str = ""
     # Optional reviewed platform aggregates. Empty preserves the offer-only reader.
     acquisition_spend_csv: str = ""
+    # Independent, read-only Meta account reporting. No link to advertising writes.
+    meta_ads_enabled: bool = False
+    meta_ads_account_id: str = ""
+    meta_ads_api_version: str = ""
+    meta_ads_access_token: SecretStr = SecretStr("")
     blueprint_mobile_enabled: bool = False
     blueprint_plaid_redirect_uri: str = ""
     blueprint_waf_proxy_secret: SecretStr = SecretStr("")

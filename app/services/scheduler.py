@@ -164,6 +164,15 @@ def start_scheduler() -> None:
 
     gmail_push_configured = bool(get_settings().gmail_pubsub_topic)
 
+    if getattr(get_settings(), "meta_ads_enabled", False):
+        from app.services.meta_spend import refresh_meta
+
+        scheduler.add_job(
+            _wrap(refresh_meta), "interval", hours=1,
+            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=45),
+            id="meta_account_spend", replace_existing=True, coalesce=True, max_instances=1,
+        )
+
     from app.services.lead_alerts import queue_lead_alerts
     from app.services.lead_alert_mail import drain_lead_alert_mail
 
