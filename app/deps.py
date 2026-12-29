@@ -738,6 +738,10 @@ def _enforce_external_product_boundary(user: User, request: Request) -> None:
     path = request.url.path.rstrip("/") or "/"
     if path.endswith("/auth/me"):
         return
+    if path == "/api/v1/loan-portal" or path.startswith("/api/v1/loan-portal/"):
+        if get_settings().loan_portal_enabled and has_product_access(user, ProductAccountType.LOANS):
+            return
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Loans access is not enabled")
     if has_product_access(user, ProductAccountType.FUNDING):
         return
     if has_product_access(user, ProductAccountType.AUDIT) and any(

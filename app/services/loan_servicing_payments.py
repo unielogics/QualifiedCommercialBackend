@@ -362,6 +362,9 @@ async def _entries(db, ids):
 
     for installment_id, credits in (await credit_entries(db, ids)).items():
         result[installment_id].extend(credits)
+    from app.services.loan_portal_allocation import credit_entries as portal_credit_entries
+    for installment_id, credits in (await portal_credit_entries(db, ids)).items():
+        result[installment_id].extend(credits)
     manual = (
         await db.execute(
             select(ServicingManualPayment, BucketFile.bucket_id)
@@ -369,7 +372,11 @@ async def _entries(db, ids):
             .where(ServicingManualPayment.installment_id.in_(ids))
         )
     ).all()
+    from app.services.loan_portal_allocation import managed_source_ids
+    managed_manual = await managed_source_ids(db, "legacy_manual", [r.id for r, _bucket in manual])
     for receipt, bucket_id in manual:
+        if receipt.id in managed_manual:
+            continue
         result[receipt.installment_id].append(
             dict(
                 id=receipt.id,
@@ -404,7 +411,10 @@ async def _entries(db, ids):
             .where(PaymentInstallment.servicing_installment_id.in_(ids))
         )
     ).all()
+    managed_ach = await managed_source_ids(db, "ach", [transfer.id for _row, transfer, _refund in transfers])
     for row_id, transfer, refunded in transfers:
+        if transfer.id in managed_ach:
+            continue
         credited = (
             max(0, transfer.amount_cents - int(refunded or 0))
             if transfer.status == pay.COLLECTED_TRANSFER_STATUS
@@ -438,6 +448,11 @@ async def servicing_collection_blocker(db, installment, *, ignore_transfer_id=No
     row_id = getattr(installment, "servicing_installment_id", None)
     if not row_id:
         return None
+    from app.services.loan_portal_holds import active_hold
+    if await active_hold(db, row_id):
+        transfer = await db.get(PaymentTransfer, ignore_transfer_id) if ignore_transfer_id else None
+        if transfer is None or pay._transfer_is_locally_cancellable(transfer):
+            return "A customer wire report holds this scheduled debit until staff resolves it"
     # Callers lock the ACH installment; manual reports and refinance lock the same row before posting.
     records = (await _entries(db, [row_id]))[row_id]
     paid, pending = _credits([e for e in records if e["id"] != ignore_transfer_id])
@@ -480,6 +495,9 @@ def _installment_view(row, entries, as_of, refinanced):
         due_date=row.due_date,
         amount_cents=row.amount_cents,
         principal_cents=row.principal_cents,
+        allocated_principal_cents=sum(e.get("principal_credit_cents", 0) for e in entries),
+        allocated_regular_cents=sum(e["credited_cents"] for e in entries if e.get("allocation_managed")),
+        extra_principal_cents=sum(e.get("extra_principal_cents", 0) for e in entries),
         paid_cents=paid,
         remaining_cents=remaining,
         refinanced_cents=unpaid if refinanced else 0,
@@ -496,6 +514,9 @@ def _summary(rows, today, facility):
     principal = _cents(facility.terms["amount"]) if rows else None
     for row in rows:
         received, scheduled = row["paid_cents"], row["principal_cents"]
+        if row.get("allocated_principal_cents") or row.get("allocated_regular_cents"):
+            principal -= row.get("allocated_principal_cents", 0)
+            received -= row.get("allocated_regular_cents", 0)
         if not received or scheduled == 0:
             continue
         if scheduled is None or (row["remaining_cents"] and scheduled != row["amount_cents"]):
@@ -505,7 +526,7 @@ def _summary(rows, today, facility):
         principal -= min(received, scheduled)
     return dict(
         scheduled_cents=sum(r["amount_cents"] for r in rows),
-        paid_cents=sum(r["paid_cents"] for r in rows),
+        paid_cents=sum(r["paid_cents"] + r.get("extra_principal_cents", 0) for r in rows),
         remaining_scheduled_cents=sum(r["remaining_cents"] for r in open_rows),
         refinanced_cents=sum(r["refinanced_cents"] for r in rows),
         past_due_cents=sum(r["remaining_cents"] for r in late),
@@ -715,6 +736,11 @@ async def record_manual(db, facility, profile, installment_id, payload, user):
         raise HTTPException(409, view["manual_blocker"])
     if payload.amount_cents > view["remaining_cents"]:
         raise HTTPException(422, "Payment exceeds the outstanding installment amount")
+    from app.models.loan_portal_payments import LoanPortalPayment
+    portal_receipts = (await db.scalars(select(LoanPortalPayment).where(
+        LoanPortalPayment.facility_id == facility.id))).all()
+    if any("".join(p.reference.casefold().split()) == "".join(payload.reference.casefold().split()) for p in portal_receipts):
+        raise HTTPException(409, "This bank transfer is already recorded through the customer portal")
     file = (
         await db.scalars(
             select(BucketFile)
@@ -760,6 +786,9 @@ async def record_manual(db, facility, profile, installment_id, payload, user):
                 else "manual_partial"
             )
     await db.flush()
+    from app.services.loan_portal_allocation import apply_external_receipt
+    await apply_external_receipt(db, facility, source_kind="legacy_manual", source_id=receipt.id,
+        amount_cents=receipt.amount_cents, received_on=receipt.received_on, reference=receipt.reference, actor_id=user.id)
     if linked:
         plans = (
             await db.scalars(
@@ -970,7 +999,7 @@ async def payment_detail(db, facility, profile, user):
     for item in history:
         if item["method"] == "manual":
             item["proof_path"] = (
-                f"/servicing/loans/{facility.id}/manual-payments/{item['id']}/proof"
+                f"/servicing/loans/{facility.id}/manual-payments/{item.get('receipt_id', item['id'])}/proof"
             )
     history.sort(key=lambda e: (e["date"], str(e["id"])), reverse=True)
     production = facility.term_kind == "production_term_sheet"

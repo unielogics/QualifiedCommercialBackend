@@ -136,7 +136,10 @@ def enterable_console_keys(user: Any) -> set[str]:
     if role == Role.CAPITAL_PARTNER:
         return {"capital"}
     if role in _EXTERNAL_PRODUCT_ROLES:
-        return set(enabled_product_values(user)) & CONSOLE_KEYS
+        keys = set(enabled_product_values(user)) & CONSOLE_KEYS
+        if has_product_access(user, ProductAccountType.LOANS) and get_settings().loan_portal_enabled:
+            keys.add("funding")  # The same app/login; this does not grant Funding APIs.
+        return keys
     return {"funding"}
 
 
@@ -248,8 +251,7 @@ async def ensure_legacy_product_access(db: AsyncSession, user: User) -> bool:
         await db.execute(
             select(UserProductAccess).where(
                 UserProductAccess.user_id == user.id,
-                UserProductAccess.product == product.value,
-            )
+            ).limit(1)
         )
     ).scalar_one_or_none()
     if row is not None:
@@ -348,6 +350,8 @@ def synchronize_external_compatibility_role(user: User, products: Iterable[str])
         user.role = Role.CLIENT
     elif ProductAccountType.AUDIT.value in values:
         user.role = Role.DEALER
+    elif ProductAccountType.LOANS.value in values:
+        user.role = Role.CLIENT
 
 
 def access_state(user: User) -> dict[str, Any]:

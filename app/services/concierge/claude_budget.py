@@ -63,7 +63,7 @@ async def _locked(db, grant, *, create):
         if dialect == "postgresql":
             # Two workers could start with different configuration. The second
             # must check for an existing grant after acquiring the initial lock.
-            await db.execute(select(func.pg_advisory_xact_lock(348, 1)))
+            await db.execute(select(func.pg_advisory_xact_lock(351, 1)))
         if not await db.scalar(select(ClaudeCycle.ends_at).limit(1)):
             await db.execute(
                 insert(ClaudeCycle)

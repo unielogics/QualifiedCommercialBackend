@@ -492,6 +492,8 @@ async def _sync_payment_transfer_events_serial(*, max_pages: int = 20) -> int:
             return applied
         highest = after_id
         async with SessionLocal() as db:
+            from app.services.loan_portal_holds import financial_lock
+            await financial_lock(db)
             for event in events:
                 local_id = _event_transfer_id(event)
                 if local_id and event.get("transfer_id"):

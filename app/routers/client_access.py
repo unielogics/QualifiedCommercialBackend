@@ -35,12 +35,14 @@ from app.lead_types import (
 )
 from app.models.application_profile import ApplicationProfile
 from app.models.client import Client
+from app.models.coverage_closing import CoverageClosing
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
 from app.models.user import User
-from app.models.user_access import UserAccessEvent, UserProductAccess
+from app.models.user_access import UserAccessEvent, UserLoanAccess, UserProductAccess
 from app.services import clerk as clerk_service
 from app.services import client_signins
 from app.services.application_profiles import resolve_profile
+from app.services.loan_portal_access import profile_ownership
 from app.services.user_access import (
     access_state,
     assigned_product_values,
@@ -128,6 +130,13 @@ class AccessHistoryItem(BaseModel):
     created_at: datetime
 
 
+class LoanFacilityScope(BaseModel):
+    id: UUID
+    label: str
+    profile_id: UUID
+    status: str
+
+
 class ClientAccessDetail(BaseModel):
     subject: ClientAccessDirectoryRow
     entitlements: list[ProductEntitlement]
@@ -135,6 +144,9 @@ class ClientAccessDetail(BaseModel):
     invitation_status: str | None = None
     invitation_error: str | None = None
     access_history: list[AccessHistoryItem]
+    loan_facility_ids: list[UUID] = Field(default_factory=list)
+    available_loan_facilities: list[LoanFacilityScope] = Field(default_factory=list)
+    loan_portal_enabled: bool = False
 
 
 class ClientAccessInviteRequest(BaseModel):
@@ -144,6 +156,7 @@ class ClientAccessInviteRequest(BaseModel):
     name: str | None = None
     account_types: list[ProductAccountType]
     audit_profile_ids: list[UUID] = Field(default_factory=list)
+    loan_facility_ids: list[UUID] = Field(default_factory=list)
     reason: str = Field(min_length=3, max_length=500)
 
     @field_validator("email")
@@ -159,7 +172,7 @@ class ClientAccessInviteRequest(BaseModel):
     def require_product(cls, value: list[ProductAccountType]) -> list[ProductAccountType]:
         unique = list(dict.fromkeys(value))
         if not unique:
-            raise ValueError("Select Funding, Audit, or both")
+            raise ValueError("Select at least one of Funding, Audit, or Loans")
         return unique
 
 
@@ -168,6 +181,7 @@ class ClientAccessUpdateRequest(BaseModel):
     account_status: Literal["active", "suspended"] = "active"
     audit_profile_ids: list[UUID] = Field(default_factory=list)
     audit_dealer_ids: list[UUID] = Field(default_factory=list)
+    loan_facility_ids: list[UUID] = Field(default_factory=list)
     reason: str = Field(min_length=3, max_length=500)
 
     @field_validator("account_types")
@@ -185,6 +199,7 @@ class AccessMutationResult(BaseModel):
     clerk_synced: bool = False
     sessions_revoked: bool = False
     audit_scope_ids: list[UUID] = Field(default_factory=list)
+    loan_facility_ids: list[UUID] = Field(default_factory=list)
     audit_dealer_ids: list[UUID] = Field(default_factory=list)
 
 
@@ -622,6 +637,8 @@ def _matches_filters(
         return False
     if account_type == "none" and values:
         return False
+    if account_type == "loans" and "loans" not in values:
+        return False
     return True
 
 
@@ -857,6 +874,57 @@ async def _profile_scope_options(
     return sorted(result, key=lambda option: (option.business_name.casefold(), str(option.profile_id or option.dealer_id)))
 
 
+async def _loan_scope_options(
+    db: AsyncSession, *, client: Client | None, intake: PublicUnderwritingIntake | None,
+    user_id: UUID | None,
+) -> list[LoanFacilityScope]:
+    if not (client or intake or user_id):
+        return []
+    facilities = (await db.scalars(select(CoverageClosing).join(
+        ApplicationProfile, ApplicationProfile.id == CoverageClosing.profile_id,
+    ).where(
+        CoverageClosing.status == "closed",
+        profile_ownership(user_id=user_id, client_id=client.id if client else None, intake_id=intake.id if intake else None),
+    ).order_by(CoverageClosing.closed_at.desc(), CoverageClosing.id))).all()
+    return [LoanFacilityScope(
+        id=row.id, profile_id=row.profile_id, status=row.status,
+        label=f"{row.creditor_name or 'Loan'} · {str(row.id)[:8]}" + (f" · closed {row.closing_date}" if row.closing_date else ""),
+    ) for row in facilities]
+
+
+async def _loan_scope_ids(db: AsyncSession, user_id: UUID) -> list[UUID]:
+    return list((await db.scalars(select(UserLoanAccess.facility_id).where(
+        UserLoanAccess.user_id == user_id, UserLoanAccess.enabled.is_(True),
+    ).order_by(UserLoanAccess.facility_id))).all())
+
+
+async def _assign_loan_scopes(
+    db: AsyncSession, *, target: User, client: Client | None,
+    intake: PublicUnderwritingIntake | None, facility_ids: list[UUID], actor: User, reason: str,
+) -> list[UUID]:
+    selected = set(facility_ids)
+    if not selected:
+        raise HTTPException(422, "Select at least one closed loan to enable Loans")
+    available = {row.id for row in await _loan_scope_options(db, client=client, intake=intake, user_id=target.id)}
+    if not selected <= available:
+        raise HTTPException(404, "Loan access scope not found for this customer")
+    rows = list((await db.scalars(select(UserLoanAccess).where(UserLoanAccess.user_id == target.id).with_for_update())).all())
+    now = datetime.now(UTC)
+    for row in rows:
+        if row.enabled == (row.facility_id in selected):
+            continue
+        row.enabled = row.facility_id in selected
+        row.reason = reason
+        row.granted_by_user_id = actor.id if row.enabled else row.granted_by_user_id
+        row.revoked_by_user_id = None if row.enabled else actor.id
+        row.revoked_at = None if row.enabled else now
+    existing = {row.facility_id for row in rows}
+    for facility_id in selected - existing:
+        db.add(UserLoanAccess(user_id=target.id, facility_id=facility_id, enabled=True, granted_by_user_id=actor.id, reason=reason))
+    await db.flush()
+    return sorted(selected, key=str)
+
+
 async def _detail(
     db: AsyncSession, subject_kind: str, subject_id: UUID
 ) -> ClientAccessDetail:
@@ -928,6 +996,9 @@ async def _detail(
         invitation_status=user.last_invite_status if user else None,
         invitation_error=user.last_invite_error if user else None,
         access_history=history,
+        loan_facility_ids=await _loan_scope_ids(db, user.id) if user else [],
+        available_loan_facilities=await _loan_scope_options(db, client=client, intake=intake, user_id=user.id if user else None),
+        loan_portal_enabled=get_settings().loan_portal_enabled,
     )
 
 
@@ -1029,7 +1100,7 @@ async def _create_external_user(
         )
     target = User(
         email=email, name=name[:160], product_accesses=[],
-        role=Role.CLIENT if "funding" in products else Role.DEALER,
+        role=Role.DEALER if "audit" in products and "funding" not in products else Role.CLIENT,
         account_status="active",
     )
     db.add(target)
@@ -1262,6 +1333,12 @@ async def invite_client_access(
     )
     before = access_state(target)
     audit_scope_ids: list[UUID] = []
+    loan_facility_ids: list[UUID] = []
+    if "loans" in products:
+        loan_facility_ids = await _assign_loan_scopes(
+            db, target=target, client=client, intake=intake, facility_ids=body.loan_facility_ids,
+            actor=user, reason=body.reason,
+        )
     if ProductAccountType.AUDIT.value in products:
         audit_scope_ids = await _assign_audit_scopes(
             db,
@@ -1303,7 +1380,7 @@ async def invite_client_access(
         action="client_access.invited" if target.clerk_id is None else "client_access.granted",
         reason=body.reason,
         before_state=before,
-        after_state={**after, "audit_profile_ids": [str(value) for value in audit_scope_ids]},
+        after_state={**after, "audit_profile_ids": [str(value) for value in audit_scope_ids], "loan_facility_ids": [str(value) for value in loan_facility_ids]},
         metadata=request_metadata(
             ip_address=_client_ip(request), user_agent=request.headers.get("user-agent")
         ),
@@ -1317,6 +1394,7 @@ async def invite_client_access(
         invitation_sent=invitation_sent,
         clerk_synced=clerk_synced,
         audit_scope_ids=audit_scope_ids,
+        loan_facility_ids=loan_facility_ids,
     )
 
 
@@ -1344,7 +1422,7 @@ async def update_client_access(
     if account_status == "active" and not products:
         raise HTTPException(
             422,
-            "An active client login must have Funding, Audit, or both.",
+            "An active client login must have Funding, Audit, or Loans.",
         )
     before = access_state(target)
     client = target.client
@@ -1353,6 +1431,8 @@ async def update_client_access(
     current_dealers = [s.dealer_id for s in scopes if s.enabled_for_user and s.dealer_id and not s.profile_id]
     before["audit_profile_ids"] = [str(value) for value in current_profiles]
     before["audit_dealer_ids"] = [str(value) for value in current_dealers]
+    loan_facility_ids = await _loan_scope_ids(db, target.id)
+    before["loan_facility_ids"] = [str(value) for value in loan_facility_ids]
     if "funding" in products and client is None:
         client = Client(
             user_id=target.id,
@@ -1383,6 +1463,11 @@ async def update_client_access(
             dealer_ids=audit_dealer_ids,
             actor=user,
         )
+    if "loans" in products and account_status == "active":
+        loan_facility_ids = await _assign_loan_scopes(
+            db, target=target, client=client, intake=None, actor=user, reason=body.reason,
+            facility_ids=body.loan_facility_ids if "loan_facility_ids" in body.model_fields_set else loan_facility_ids,
+        )
     await _apply_access(db, target=target, products=products, actor=user, reason=body.reason)
     was_suspended = target.account_status == "suspended"
     target.account_status = account_status
@@ -1411,6 +1496,7 @@ async def update_client_access(
         after_state={
             **after, "audit_profile_ids": [str(value) for value in audit_scope_ids],
             "audit_dealer_ids": [str(value) for value in audit_dealer_ids],
+            "loan_facility_ids": [str(value) for value in loan_facility_ids],
         },
         metadata=request_metadata(
             ip_address=_client_ip(request), user_agent=request.headers.get("user-agent")
@@ -1426,6 +1512,7 @@ async def update_client_access(
         sessions_revoked=sessions_revoked,
         audit_scope_ids=audit_scope_ids,
         audit_dealer_ids=audit_dealer_ids,
+        loan_facility_ids=loan_facility_ids,
     )
 
 

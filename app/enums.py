@@ -46,6 +46,7 @@ class ProductAccountType(StrEnum):
 
     FUNDING = "funding"
     AUDIT = "audit"
+    LOANS = "loans"
 
 
 class Language(StrEnum):

@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import get_settings
 from app.db import get_db
 from app.deps import CurrentUser
 from app.enums import ProductAccountType, Role
@@ -107,6 +108,8 @@ class MeResponse(ORMModel):
     needs_acknowledgment: bool = False
     can_access_funding: bool
     can_access_audit: bool
+    can_access_loans: bool = False
+    loan_portal_enabled: bool = False
     # Stored pilot assignment and effective access after the global master
     # switch, account state, role, and Field Desk eligibility are applied.
     dealer_prospect_pipeline_assigned: bool = False
@@ -152,6 +155,8 @@ async def me(user: CurrentUser, db: AsyncSession = Depends(get_db)) -> MeRespons
         needs_acknowledgment=ack.needs_acknowledgment(user, latest),
         can_access_funding=has_product_access(user, ProductAccountType.FUNDING),
         can_access_audit=has_product_access(user, ProductAccountType.AUDIT),
+        can_access_loans=get_settings().loan_portal_enabled and has_product_access(user, ProductAccountType.LOANS),
+        loan_portal_enabled=get_settings().loan_portal_enabled,
         dealer_prospect_pipeline_assigned=bool(
             getattr(user, "dealer_prospect_pipeline_enabled", False)
         ),

@@ -1,4 +1,4 @@
-"""Reversible 0348 schema and competing holds on a disposable socket-only cluster."""
+"""Reversible 0351 schema and competing holds on a disposable socket-only cluster."""
 
 import asyncio
 import os
@@ -26,9 +26,9 @@ def _migrate(connection):
     events.create(connection)
     existing = uuid4()
     connection.execute(events.insert().values(id=existing))
-    path = Path(__file__).resolve().parents[2] / "alembic/versions/0348_concierge_claude.py"
+    path = Path(__file__).resolve().parents[2] / "alembic/versions/0351_concierge_claude.py"
     migration = runpy.run_path(str(path))
-    assert migration["down_revision"] == "0347_field_desk_handoffs"
+    assert migration["down_revision"] == "0350_loan_wire_reports"
     tables = {ClaudeCycle.__tablename__, ClaudeAttempt.__tablename__}
     with Operations.context(MigrationContext.configure(connection)):
         migration["upgrade"]()
