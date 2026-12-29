@@ -155,6 +155,13 @@ async def send_sms_checked(
                 f"No {require_consent_kind} SMS consent on file for this number.", phone
             )
 
+    if context == "field_application_link" and provider_name == "android":
+        from .field_android import send_link
+
+        if images or not ledger_body:
+            return await _blocked("Field links require a redacted ledger and text only.", phone)
+        return await send_link(db, phone, body)
+
     shares = []
     media_urls = None
     if images:
