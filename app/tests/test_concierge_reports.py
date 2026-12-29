@@ -22,7 +22,8 @@ from app.models.user import User
 from app.routers import concierge_reports as route
 from app.services.concierge import owner_auth as auth
 from app.services.concierge import response
-from app.tests.test_lead_response import database, duty, room, staged_app  # noqa: F401
+from app.tests.test_concierge_api import HELP, choices
+from app.tests.test_lead_response import URL, database, duty, room, staged_app  # noqa: F401
 
 WIRE = {"accept": "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25"}
 PRIVATE = "private.sender@example.test"
@@ -329,6 +330,40 @@ async def test_report_rate_limit(mcp):
         assert (await mcp.api.post(auth.PATH, json=rpc())).status_code == 200
     limited = await mcp.api.post(auth.PATH, json=rpc())
     assert limited.status_code == 429 and limited.headers["retry-after"] == "60"
+
+
+async def test_verified_applicant_to_operator_to_owner_report(mcp, monkeypatch):
+    """Trace actual public consent, authorized staff handoff and read-only owner counts."""
+    d = mcp.d
+    monkeypatch.setattr(d.cfg, "owner_briefing_mode", "live")
+    monkeypatch.setattr(d.cfg, "concierge_automation", False)
+    monkeypatch.setattr(d.cfg, "concierge_claude_enabled", False)
+
+    async def snapshot():
+        payload = rpc(params={"name": CALL["name"], "arguments": {"period": "last_24_hours"}})
+        reply = await mcp.api.post(auth.PATH, json=payload)
+        assert reply.status_code == 200
+        return json.loads(reply.json()["result"]["content"][0]["text"])
+
+    assert (await snapshot())["first_response"]["new"] == 0
+    result = await d.client.post(HELP + "/preferences", json=choices(d.verified, sms=True))
+    assert result.status_code == 200
+    current = await snapshot()
+    assert current["queue_now"]["open"] == current["first_response"]["new"] == 1
+    assert current["activity"]["assistant_delivered"] == 0
+    assert current["activity"]["assistant_accepted"] == 0
+    for action in ("claim", "attempt", "connected"):
+        row = (await d.client.get(URL)).json()["items"][0]
+        done = await d.client.post(
+            URL + "/" + str(d.intake.id), json={"action": action, "version": row["version"]}
+        )
+        assert done.status_code == 200
+        report = await snapshot()
+        assert report["first_response"]["new"] == 1
+        assert report["activity"]["human_attempted"] == int(action != "claim")
+        assert report["activity"]["human_connected"] == int(action == "connected")
+        assert report["first_response"]["responded"] == int(action == "connected")
+        assert report["queue_now"]["open"] == int(action != "connected")
 
 
 async def test_modern_discovery_and_header_binding(mcp):
