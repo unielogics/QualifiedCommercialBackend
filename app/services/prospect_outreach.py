@@ -93,7 +93,7 @@ from app.schemas.prospect_outreach import (
 )
 from app.schemas.settings import ProspectOutreachAISettings
 from app.services.app_settings_lock import lock_app_settings
-from app.services.contact_safety import is_retired_phone
+from app.services.contact_safety import contains_retired_contact, is_retired_phone
 
 log = logging.getLogger(__name__)
 
@@ -571,6 +571,17 @@ def _validate_qc_footer(row: DealerProspectEmailDraft) -> None:
     locked = row.locked_footer_text or ""
     plain = row.body_text or ""
     markup = html.unescape(re.sub(r"<[^>]+>", " ", row.body_html or ""))
+    # Old snapshots can retain an earlier staff signature even after re-editing.
+    # Keep prospect-supplied details outside the company signature out of scope.
+    if contains_retired_contact(locked) or any(
+        contains_retired_contact(signature)
+        for copy in (plain, markup)
+        for signature in re.findall(r"(?:Best|Atentamente),\s+(.{1,2000}?)\s+---", copy, re.S)
+    ):
+        raise OutreachBlocked(
+            "compliance_contact_retired",
+            "The locked email signature contains a retired company phone number. Create a new draft.",
+        )
     if current_qc_footer(locked) != locked or has_retired_qc_footer(plain) or has_retired_qc_footer(markup):
         raise OutreachBlocked(
             "compliance_footer_retired",

@@ -1193,6 +1193,32 @@ async def test_sending_claim_is_never_retried(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("field", ["locked_footer_text", "body_text", "body_html"])
+@pytest.mark.parametrize("closing", ["Best,", "Atentamente,"])
+async def test_retired_qc_signature_blocks_saved_draft_without_rewriting(monkeypatch, field, closing):
+    row = _draft()
+    stale = f"{closing}\nQC\n(862) 384-1951\n\n---\nQualified Commercial"
+    if field == "body_html":
+        stale = "<p>" + stale.replace("\n", "<br>") + "</p>"
+    setattr(row, field, stale)
+    db = SimpleNamespace(get=AsyncMock(return_value=SimpleNamespace(archived_at=None)), commit=AsyncMock())
+    monkeypatch.setattr(outreach, "load_draft", AsyncMock(return_value=row))
+    monkeypatch.setattr(outreach, "sync_draft_notifications", AsyncMock())
+    monkeypatch.setattr(outreach, "get_settings", lambda: SimpleNamespace(dealer_prospect_pipeline_enabled=True))
+    result = await outreach.dispatch_draft(db, row.id, automatic=True)
+    assert result.status == "blocked" and result.failure_code == "compliance_contact_retired"
+    assert result.auto_send_at is None
+    assert getattr(result, field) == stale
+    db.commit.assert_awaited_once()
+
+
+def test_retired_line_check_excludes_prospect_copy_and_other_numbers():
+    row = _draft()
+    row.body_text = "Prospect reference 8623841951\nBest,\nQC\n(202) 555-1951\n---\nQualified Commercial"
+    outreach._validate_qc_footer(row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["locked_footer_text", "body_text", "body_html"])
 @pytest.mark.parametrize("wrapped", [False, True])
 async def test_retired_company_footer_blocks_dispatch_without_rewriting_copy(monkeypatch, field, wrapped):
     from app.qc_address import LEGACY_QC_CITY, LEGACY_QC_STREET
