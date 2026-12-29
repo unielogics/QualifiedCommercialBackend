@@ -33,6 +33,7 @@ from app.services.acquisition import (
 from app.services.acquisition_spend import read_snapshot
 from app.services.application_funnel import FunnelReport, read_funnel
 from app.services.file_overview import reporting_period
+from app.services.google_spend import GoogleReport, google_snapshot, read_google
 from app.services.meta_spend import MetaReport, read_meta
 from app.services.ultraflex_offer import OfferReport, read_report, record_apply_click, record_visit
 from app.services.ultraflex_offer_labels import FIELDS, offer_labels, visit_key
@@ -280,6 +281,15 @@ async def meta_spend(user: FundingUser, db: Database, response: Response) -> Met
     return await read_meta(db, get_settings())
 
 
+@router.get("/admin/ai-underwriter-leads/google-spend", response_model=GoogleReport)
+async def google_spend(user: FundingUser, db: Database, response: Response) -> GoogleReport:
+    if user.role not in {Role.SUPER_ADMIN, Role.LOAN_EXEC}:
+        raise HTTPException(403, "Funding management access required", headers=_NO_STORE)
+    response.headers.update(_NO_STORE)
+    response.headers["Vary"] = "Authorization"
+    return await read_google(db, configured=bool(get_settings().acquisition_spend_csv))
+
+
 @router.get("/admin/ai-underwriter-leads/acquisition", response_model=FinancialAcquisition | AcquisitionReport)
 async def acquisition(
     user: FundingUser, db: Database, response: Response,
@@ -298,6 +308,10 @@ async def acquisition(
         snapshot = await run_in_threadpool(
             read_snapshot, get_settings().acquisition_spend_csv if product != "ez_term" else ""
         )
+        # Never replace an existing shared import, even an invalid one. Keep the
+        # Google source-specific cache out of all-source totals and offer reports.
+        if product == "ultraflex" and source == "google_search" and snapshot.status == "unconfigured":
+            snapshot = await google_snapshot(db)
     if product == "offer" and (snapshot is None or snapshot.status == "unconfigured"):
         spend = await run_in_threadpool(read_spend, get_settings().ultraflex_offer_spend_csv, combined)
     return await read_acquisition(db, product, source, current, previous, combined, interval, spend, snapshot)

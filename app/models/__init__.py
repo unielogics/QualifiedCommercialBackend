@@ -58,6 +58,7 @@ from app.models.ai_token_usage import AITokenUsage  # noqa: F401
 from app.models.ai_usage_event import AIUsageEvent  # noqa: F401
 from app.models.analysis_run import AnalysisRun  # noqa: F401
 from app.models.app_settings import AppSettings  # noqa: F401
+from app.models.google_spend import GoogleSpendCache  # noqa: F401
 from app.models.meta_spend import MetaAdsManagerDay, MetaSpendCache  # noqa: F401
 from app.models.ultraflex_search import SearchDay, SearchWindow  # noqa: F401
 from app.models.application_profile import (  # noqa: F401
