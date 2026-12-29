@@ -1,8 +1,8 @@
-"""Singleton for the internal Meta spend report. No customer or provider secrets."""
+"""Aggregate Meta reporting only. No customer or provider secrets."""
 
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import JSON, CheckConstraint, DateTime, String
+from sqlalchemy import JSON, CheckConstraint, Date, DateTime, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -19,3 +19,14 @@ class MetaSpendCache(Base):
     attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempt_id: Mapped[str | None] = mapped_column(String(32))
     error: Mapped[str | None] = mapped_column(String(32))
+
+
+class MetaAdsManagerDay(Base):
+    """One closed account day from independently reconciled Ads Manager tables."""
+
+    __tablename__ = "meta_ads_manager_days"
+
+    account_id: Mapped[str] = mapped_column(String(20), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evidence: Mapped[dict] = mapped_column(JSON, nullable=False)

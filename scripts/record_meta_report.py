@@ -1,10 +1,11 @@
 """Record one operator-reviewed aggregate from UTF-8 JSON on standard input.
 
-python -I -B scripts/record_meta_report.py (--reported | --verified-csv) [--apply]
+python -I -B scripts/record_meta_report.py (--reported | --verified-csv | --ads-manager) [--apply]
 
 Dry runs validate without opening a database session. Reported amounts are
 historical account context only. Verified CSV input must already have passed
-private native-export reconciliation. This command never reads a CSV or URL.
+private native-export reconciliation. Ads Manager mode accepts one closed day's
+campaign controls from the signed-in tables. This command never reads a CSV or URL.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
+    from app.services.meta_ads_manager import AdsManagerInput
     from app.services.meta_spend import SpendReport
 
 _LIMIT = 8_000_000
@@ -41,7 +43,7 @@ _LABELS = {
     "retarget": "UltraFlex Retarget",
     "social_growth": "Social Growth",
 }
-_USAGE = "Usage: record_meta_report (--reported | --verified-csv) [--apply] < JSON"
+_USAGE = "Usage: record_meta_report (--reported | --verified-csv | --ads-manager) [--apply] < JSON"
 
 
 def _require(valid: object) -> None:
@@ -110,7 +112,9 @@ def _verified_rows(data: dict, start: date, end: date, total: int) -> list[dict]
     return rows
 
 
-def _validate(stream: BinaryIO, *, reported: bool, now: datetime) -> tuple[str, SpendReport]:
+def _validate(
+    stream: BinaryIO, *, reported: bool, now: datetime, ads_manager: bool = False
+) -> tuple[str, SpendReport | AdsManagerInput]:
     raw = stream.read(_LIMIT + 1)
     _require(isinstance(raw, bytes) and 0 < len(raw) <= _LIMIT)
     data = json.loads(
@@ -120,6 +124,12 @@ def _validate(stream: BinaryIO, *, reported: bool, now: datetime) -> tuple[str, 
         parse_float=_not_integer,
         parse_constant=_not_integer,
     )
+    if ads_manager:
+        from app.services.meta_ads_manager import AdsManagerInput
+
+        observation = AdsManagerInput.model_validate(data)
+        _require(not reported and observation.observed_at_utc <= now)
+        return observation.account_id, observation
     fields = _BASE | ({"amounts", "daily_total_cents"} if reported else {"rows"})
     _require(isinstance(data, dict) and data.keys() == fields)
     account = _id(data["account_id"])
@@ -160,13 +170,15 @@ def _validate(stream: BinaryIO, *, reported: bool, now: datetime) -> tuple[str, 
     return account, report
 
 
-async def _record(account: str, report: SpendReport) -> bool:
+async def _record(account: str, report: SpendReport | AdsManagerInput) -> bool:
     from app.db import SessionLocal
+    from app.services.meta_ads_manager import AdsManagerInput, save_day
     from app.services.meta_spend import save_import
 
     async with SessionLocal() as db:
         try:
-            changed = await save_import(db, account_id=account, report=report)
+            save = save_day if isinstance(report, AdsManagerInput) else save_import
+            changed = await save(db, account_id=account, report=report)
             if changed is True:
                 await db.commit()
             elif changed is not False:
@@ -189,13 +201,17 @@ def main(argv: list[str] | None = None, *, stream: BinaryIO | None = None) -> in
     if len(flags) != len(options) or flags - {"--apply"} not in (
         {"--reported"},
         {"--verified-csv"},
+        {"--ads-manager"},
     ):
         print(_USAGE, file=sys.stderr)
         return 2
     try:
         source = sys.stdin.buffer if stream is None else stream
         _require(not source.isatty())
-        account, report = _validate(source, reported="--reported" in flags, now=datetime.now(UTC))
+        account, report = _validate(
+            source, reported="--reported" in flags, ads_manager="--ads-manager" in flags,
+            now=datetime.now(UTC),
+        )
     except (ValueError, TypeError, OverflowError, RecursionError):
         print(
             "Rejected. Check JSON fields, dates, coverage, IDs and integer totals.", file=sys.stderr
