@@ -1,6 +1,7 @@
 """Exercise the mounted MCP endpoint with fictional local signatures and a fake Clerk."""
 
 import json
+import os
 import time
 from collections import deque
 from datetime import UTC, datetime, timedelta
@@ -22,6 +23,7 @@ from app.models.user import User
 from app.routers import concierge_reports as route
 from app.services.concierge import owner_auth as auth
 from app.services.concierge import response
+from app.services.concierge import social_preview as social
 from app.tests.test_concierge_api import HELP, choices
 from app.tests.test_lead_response import URL, database, duty, room, staged_app  # noqa: F401
 
@@ -158,6 +160,7 @@ async def test_initialize_discover_call_preview_and_prompt(mcp, monkeypatch):
     for version in ("2025-03-26", "2025-06-18", "2025-11-25"):
         init = await api.post(auth.PATH, json=rpc("initialize", {"protocolVersion": version}))
         assert init.json()["result"]["protocolVersion"] == version
+        assert "never call qc_lead_briefing for a social test" in init.json()["result"]["instructions"]
     notice = await api.post(
         auth.PATH, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
     )
@@ -393,3 +396,103 @@ async def test_modern_discovery_and_header_binding(mcp):
     assert "FICTIONAL" in good.text
     request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] = "2025-11-25"
     assert (await api.post(auth.PATH, json=request, headers=headers)).status_code == 400
+
+
+@pytest.fixture
+def social_file(tmp_path, monkeypatch):
+    path = tmp_path / "preview.json"
+    monkeypatch.setattr(social, "_FILE", path)
+    path.write_text(json.dumps({
+        "version": 1,
+        "messenger": {"sample": 2, "duplicate": 1, "last_new_at": 1_740_000_000},
+        "instagram": {"sample": 1, "duplicate": 0, "last_new_at": 0},
+    }))
+    return path
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="deployment is Linux")
+def test_unsafe_file_type_rejected(social_file):
+    target = social_file.rename(social_file.with_suffix(".real"))
+    social_file.symlink_to(target)
+    assert social.receipts() is None
+    social_file.unlink()
+    os.mkfifo(social_file)
+    assert social.receipts() is None
+
+
+def test_reject_arbitrary_or_unsafe_data(social_file):
+    data = json.loads(social_file.read_text())
+    for bad in (
+        b"", b"0" * 1025, b"{", b"\xff",
+        json.dumps(data).replace('"version": 1', '"version": 0, "version": 1').encode(),
+        json.dumps({**data, "version": True}).encode(),
+        json.dumps({**data, "whatsapp": {}}).encode(),
+        json.dumps({**data, "payload": PRIVATE}).encode(),
+    ):
+        social_file.write_bytes(bad)
+        assert social.receipts() is None
+    for values in (
+        {"sample": "1"}, {"duplicate": True}, {"sample": -1}, {"duplicate": 1e30},
+        {"sample": 0, "duplicate": 1}, {"last_new_at": -1},
+        {"last_new_at": int(time.time()) + 3600}, {"text": PRIVATE},
+    ):
+        social_file.write_text(json.dumps({**data, "instagram": {**data["instagram"], **values}}))
+        assert social.receipts() is None
+
+
+async def test_social_requires_owner_live_mode_and_receiver(mcp, monkeypatch, social_file):
+    api = mcp.api
+    req = rpc(params={"name": social.TOOL["name"]})
+    assert "error" in (await api.post(auth.PATH, json=req)).json()
+    monkeypatch.setattr(mcp.d.cfg, "owner_briefing_mode", "live")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(mcp.d.cfg, "lead_response_duty_ids", str(mcp.d.backup.id))
+        assert (await api.post(auth.PATH, json=req)).status_code == 403
+    with monkeypatch.context() as ctx:
+        ctx.setitem(mcp.grant, "revoked", True)
+        assert (await api.post(auth.PATH, json=req)).status_code == 401
+    social_file.unlink()
+    assert "error" in (await api.post(auth.PATH, json=req)).json()
+    assert social.TOOL["name"] not in (await api.post(auth.PATH, json=rpc("tools/list", {}))).text
+
+
+async def test_signed_sample_preview_no_contact_or_history(mcp, monkeypatch, social_file, caplog):
+    api = mcp.api
+    monkeypatch.setattr(mcp.d.cfg, "owner_briefing_mode", "live")
+    read = AsyncMock(side_effect=AssertionError("must never read leads"))
+    monkeypatch.setattr(route, "owner_briefing", read)
+    listed = (await api.post(auth.PATH, json=rpc("tools/list", {}))).json()["result"]["tools"]
+    assert listed[1] == social.TOOL and listed[1]["annotations"]["readOnlyHint"] is True
+    for bad in ({"channel": "whatsapp"}, {"channel": "page-id"}, {"language": "fr"},
+                {"message": PRIVATE}, {"send": False}, {"history": True}, None, []):
+        req = rpc(params={"name": social.TOOL["name"], "arguments": bad})
+        response = await api.post(auth.PATH, json=req)
+        assert response.json()["error"]["code"] == -32602
+        assert PRIVATE not in response.text
+    assert PRIVATE not in caplog.text
+    for channel, locale in (("both", "en"), ("instagram", "es"), ("messenger", "es")):
+        args = {"channel": channel, "language": locale}
+        req = rpc(params={"name": social.TOOL["name"], "arguments": args})
+        reply = await api.post(auth.PATH, json=req)
+        assert "no-store" in reply.headers["cache-control"]
+        report = json.loads(reply.json()["result"]["content"][0]["text"])
+        assert report["mode"] == "dashboard_test_only" and "FICTIONAL" in report["notice"]
+        expected = {"messenger", "instagram"} if channel == "both" else {channel}
+        assert set(report["channels"]) == expected
+        for name, item in report["channels"].items():
+            assert item["signed_dashboard_samples"] == (2 if name == "messenger" else 1)
+            assert item["suppressed_replays"] == (1 if name == "messenger" else 0)
+            assert (item["last_new_sample_utc"] is None) == (name == "instagram")
+            options = item["fictional_example"]["options"]
+            assert set(options) == {"confirm" if name == "messenger" else "continue", "help"}
+            assert all("STOP" in t and ("PERSONA" if locale == "es" else "HUMAN") in t
+                       for t in options.values())
+    read.assert_not_called()
+
+
+def test_no_fictional_actions_without_receipt(social_file):
+    data = json.loads(social_file.read_text())
+    data["instagram"]["sample"] = 0
+    social_file.write_text(json.dumps(data))
+    result = social.preview(social.receipts(), {})
+    assert "fictional_example" not in result["channels"]["instagram"]
