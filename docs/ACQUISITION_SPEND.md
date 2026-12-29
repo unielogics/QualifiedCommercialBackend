@@ -4,7 +4,7 @@ QC can reconcile reviewed Google Ads and Meta Ads Manager exports with its own f
 
 ## What the operator must establish
 
-- Obtain aggregate reporting access from the existing advertiser account owner. The existing [Google account connection](../app/services/google/google_oauth_client.py) has no Ads scope. This build has no Meta Marketing API reader. Signing into QC or verifying an advertiser account does not populate ad spend.
+- Obtain aggregate reporting access from the existing advertiser account owner. The existing [Google account connection](../app/services/google/google_oauth_client.py) has no Ads scope. The separate Meta account totals do not establish ad destination, publisher placement or campaign language.
 - Use each authorized advertiser's native reporting export. Record account, export time, filters, delivery controls and reviewer privately outside QC. Verify account currency USD and reporting time zone `America/New_York`. Do not relabel dates, convert currency, combine account clocks or estimate from a budget.
 - Export each finished local day in both the requested and comparison periods, broken down only to the finest level that can be matched. For Google request date, campaign ID, Search ad group and ad IDs if available, cost, clicks and impressions. For Meta request day, publisher platform when supported, campaign, ad set and ad IDs, amount spent, clicks (all) and impressions. Click definitions differ between platforms. Neither measure represents unique visitors or verified applications.
 - Map the confirmed serving destination and campaign labels using an independently reviewed deployment record. If a single ad spans ambiguous destinations or creatives, withhold it and its affected totals. Never apportion cost by landing visits or application counts. The application cannot verify account ownership, completeness of omitted campaigns, delivery or destination from tags alone.
@@ -29,10 +29,13 @@ Use one scope for a source and creative throughout. Offer rows in a complete Ult
 | Source | Medium | Campaign | Content |
 | --- | --- | --- | --- |
 | `google` | `cpc` | `ultraflex_search` | `core_en` |
+| `google` | `cpc` | `ultraflex_search` | `core_es` |
+| `facebook` or `instagram` | `paid_social` | `ultraflex_es` | `image_a` |
 | `google` | `cpc` | `ultraflex_pmax` | `asset_en` |
 | `facebook`, `instagram` or `meta` | `paid_social` | `ultraflex_retarget` | `video_a` or `image_b` |
 | `facebook`, `instagram` or `meta` | `paid_social` | `underwriting_secrets` | `earnings_gap` or `tax_filing` |
 
+- Both Spanish labels require `ultraflex` and `ultraflex_direct`. Google Search includes the approved guides. Spanish Meta is direct only and requires the served publisher. An applicant switching language does not change an ad's language. Keep unidentified or mixed-language spend separate and withhold affected costs. A partial or pooled export cannot substantiate an individual placement. A budget is never spend.
 - `as_of_utc` uses `YYYY-MM-DDTHH:MM:SSZ`. Use the actual export time, one per publisher family, no future dates. Each `day` uses `YYYY-MM-DD` strictly before that timestamp's New York calendar date. Set `timezone` to `America/New_York` and `currency` to `USD`. An interval including today cannot yet have complete delivery.
 - Preserve IDs as text with 1–20 ASCII digits and no leading zero. Include `campaign_id` whenever any ID is supplied. Google Search can have `ad_group_id` and `ad_id`. Meta can have `adset_id` and `ad_id`. Performance Max accepts campaign ID only. Blank ID cells mean less detail. Never use spreadsheet-rounded IDs.
 - Keep one breakdown level per source and creative throughout the snapshot, including its destinations. Never mix a campaign total with group or ad rows in that campaign. Never assign the same ad to two groups, destinations or creatives. Separate Facebook and Instagram placement rows can share the same ad ID. Use pooled `meta` only for a confirmed combined export. Do not mix combined and split placements for a creative.

@@ -28,7 +28,7 @@ def offer_labels(value: object) -> dict[str, str]:
     """Keep each approved creative family and explicit placement distinct."""
     if not isinstance(value, Mapping):
         return {}
-    if value.get("utm_campaign") not in (
+    if value.get("utm_content") == "core_es" or value.get("utm_campaign") not in (
         "ultraflex_retarget",
         "ultraflex_pmax",
         "ultraflex_search",
@@ -40,6 +40,17 @@ def offer_labels(value: object) -> dict[str, str]:
     return {**labels, "utm_source": source, **safe_ad_metadata(value, source)} if labels else {}
 
 
+def campaign_for_start(data: dict, *, direct_ultraflex: bool = True) -> dict:
+    """Check the raw, exact path before Pydantic trims or normalizes any fields."""
+    if "campaign_attribution" not in data:
+        return data
+    labels = initial_campaign(data["campaign_attribution"])
+    if labels.get("utm_campaign") == "ultraflex_es" or labels.get("utm_content") == "core_es":
+        if not direct_ultraflex or data.get("source_path") not in ("/ultraflex", "/es/ultraflex"):
+            labels = {}
+    return {**data, "campaign_attribution": labels}
+
+
 def initial_campaign(value: object) -> dict[str, str]:
     """Preserve the existing Meta and Google projections for unmodified consumers.
 
@@ -48,6 +59,24 @@ def initial_campaign(value: object) -> dict[str, str]:
     """
     if not isinstance(value, Mapping):
         return {}
+    # Spanish creatives are approved only for direct starts (or the separate
+    # Search guide handoff). Never normalize their placement to an offer.
+    if value.get("utm_campaign") == "ultraflex_es" or value.get("utm_content") == "core_es":
+        tags = ultraflex_attribution(value)
+        if not tags or any(
+            isinstance(k, str) and (
+                k.strip().lower() in ("offer_visit_id", "offer_visit_ref", "offer_source")
+                or (k != "site_source" and k.strip().lower() == "site_source")
+            )
+            for k in value
+        ):
+            return {}
+        source = tags["utm_source"]
+        if "site_source" in value and (
+            source not in PLACEMENTS or value["site_source"] != {"facebook": "fb", "instagram": "ig"}[source]
+        ):
+            return {}
+        return {**tags, **safe_ad_metadata(value, source)}
     tags = offer_labels(value)
     # Preserve direct Search metadata. Only the exact four-label website
     # handoff can claim a Search receipt. The ledger verifies time and tuple.
