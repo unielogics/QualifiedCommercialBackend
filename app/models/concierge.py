@@ -162,3 +162,31 @@ class ResponseAlert(Base):
     attempts: Mapped[int] = mapped_column(default=0)
     next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class ClaudeCycle(Base):
+    """Only measured costs, reservations and notification state for the authorized grant."""
+
+    __tablename__ = "concierge_claude_cycles"
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    opening_micros: Mapped[int]
+    used_micros: Mapped[int] = mapped_column(default=0)
+    held_micros: Mapped[int] = mapped_column(default=0)
+    stop_reason: Mapped[str | None] = mapped_column(String(32))
+    pause_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notice_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    notices: Mapped[str] = mapped_column(String(128), default="")
+    pending: Mapped[str] = mapped_column(String(128), default="")
+
+
+class ClaudeAttempt(Base):
+    """One inference per durable event. Never store a prompt, model response, or recipient."""
+
+    __tablename__ = "concierge_claude_attempts"
+    __table_args__ = (Index("ix_claude_recover", "status", "started_at"),)
+    event_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("concierge_events.id", ondelete="CASCADE"), primary_key=True
+    )
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    status: Mapped[str] = mapped_column(String(24))

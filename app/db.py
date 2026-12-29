@@ -26,13 +26,16 @@ SessionLocal = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSe
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:
+    from app.services.concierge.wakeup import observe_request
+
     async with SessionLocal() as session:
-        try:
-            yield session
-            await session.commit()
-        except Exception:
-            await session.rollback()
-            raise
+        with observe_request(session):
+            try:
+                yield session
+                await session.commit()
+            except Exception:
+                await session.rollback()
+                raise
 
 
 # Postgres settles a lock cycle, or a serialization anomaly, by aborting one of
