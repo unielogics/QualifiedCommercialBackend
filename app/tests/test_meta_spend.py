@@ -168,3 +168,40 @@ async def test_refresh_once_retention_and_recovery(monkeypatch):
             assert stored.error == "unavailable" and stored.synced["spend_cents"] == 777
     finally:
         await engine.dispose()
+
+
+async def test_cleared_account_stale_claim_and_repair(monkeypatch):
+    engine = create_async_engine("sqlite+aiosqlite://")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(service, "SessionLocal", factory)
+    config = settings()
+    fetch = AsyncMock(return_value=[sample()])
+    monkeypatch.setattr(reader, "fetch_delivery", fetch)
+    try:
+        async with engine.begin() as tx:
+            await tx.run_sync(MetaSpendCache.__table__.create)
+        await service._sync(config, NOW)
+        async with factory.begin() as db:
+            row = await db.get(MetaSpendCache, 1)
+            row.attempted_at = datetime.now(UTC)
+            row.attempt_id = "retry"
+            assert (await service.read_meta(db, config)).error == "unavailable"
+            row.imported = reported().model_dump(mode="json")
+            config.meta_ads_account_id = ""
+            config.meta_ads_enabled = False
+            report = await service.read_meta(db, config)
+            assert report.report.source == "reported" and report.last_attempt_at is None
+            assert report.automation == "unconfigured"
+            config = settings()
+            row.synced = None
+            row.attempted_at = datetime.now(UTC) - timedelta(minutes=11)
+            assert (await service.read_meta(db, config)).error == "unavailable"
+            row.synced = {"date_to": END.isoformat()}
+            row.attempted_at = NOW - timedelta(hours=5)
+            assert (await service.read_meta(db, config)).error == "invalid_response"
+        await service._sync(config, NOW)
+        assert fetch.await_count == 2
+        async with factory() as db:
+            assert (await service.read_meta(db, config)).report.source == "meta_api"
+    finally:
+        await engine.dispose()

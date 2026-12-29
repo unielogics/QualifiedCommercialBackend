@@ -161,23 +161,38 @@ async def save_import(db: AsyncSession, account_id: str, report: SpendReport) ->
     return True
 
 
+def _snapshot(cached, *, automatic: bool) -> SpendReport:
+    report = SpendReport.model_validate(cached)
+    _check((report.source == "meta_api") == automatic)
+    if automatic:
+        _check(report.date_to - report.date_from == timedelta(days=89))
+    return report
+
+
 async def read_meta(db: AsyncSession, settings) -> MetaReport:
     row = await db.get(MetaSpendCache, 1)
     account = getattr(settings, "meta_ads_account_id", "")
     ready = _ready(settings)
     if row and account and account != row.account_id:
         return MetaReport(automation="attention", error="invalid_response", last_attempt_at=None, report=None)
-    recent = _utc(row.attempted_at) if row else None
-    error = row.error if row and row.error in ERRORS else None
+    linked = bool(row and account == row.account_id)
+    recent = _utc(row.attempted_at) if linked else None
+    error = row.error if linked and row.error in ERRORS else None
     if getattr(settings, "meta_ads_enabled", False) and not ready:
         error = "authorization"
-    if ready and recent and recent < datetime.now(UTC) - timedelta(hours=28):
+    now = datetime.now(UTC)
+    if ready and recent and row.attempt_id and now - recent > timedelta(minutes=10):
         error = error or "unavailable"
     reports = []
-    for cached in (row.synced, row.imported) if row else ():
-        if cached:
+    if row:
+        for automatic, cached in ((True, row.synced if linked else None), (False, row.imported)):
+            if cached is None:
+                continue
             try:
-                reports.append(SpendReport.model_validate(cached))
+                report = _snapshot(cached, automatic=automatic)
+                if ready and automatic and now - report.recorded_at > timedelta(hours=28):
+                    error = error or "unavailable"
+                reports.append(report)
             except ValueError:
                 error = "invalid_response"
     return MetaReport(
@@ -190,8 +205,12 @@ async def read_meta(db: AsyncSession, settings) -> MetaReport:
 async def _claim(account: str, now: datetime, end: date) -> str | None:
     async with SessionLocal.begin() as db:
         row = await _lock(db, account)
-        if row.synced and row.synced["date_to"] == end.isoformat():
-            return None
+        if row.synced is not None:
+            try:
+                if _snapshot(row.synced, automatic=True).date_to == end:
+                    return None
+            except ValueError:
+                pass  # A corrupt snapshot must not block a reconciled replacement.
         recent = _utc(row.attempted_at)
         if recent and now - recent < timedelta(hours=4):
             return None
