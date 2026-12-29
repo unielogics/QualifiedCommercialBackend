@@ -17,7 +17,15 @@ from app.config import get_settings
 from app.db import SessionLocal
 from app.models.concierge import ClaudeAttempt, Conversation, Event, ResponseLead
 from app.services.ai import concierge_progress as program
-from app.services.concierge import claude_api, claude_budget, lead_guidance, response, state, wakeup
+from app.services.concierge import (
+    claude_api,
+    claude_budget,
+    claude_identity,
+    lead_guidance,
+    response,
+    state,
+    wakeup,
+)
 
 log = logging.getLogger(__name__)
 _task = None
@@ -202,6 +210,49 @@ async def recover(db, now):
     await claude_budget.maintain(db, now)
 
 
+async def _current(work):
+    async with SessionLocal() as db:
+        attempt = await db.get(ClaudeAttempt, work.event_id)
+        now = datetime.now(UTC)
+        if (
+            not attempt
+            or attempt.status != "reserved"
+            or state.utc(attempt.started_at) + _LEASE <= now
+            or state.utc(attempt.ends_at) != get_settings().concierge_claude_expires_at
+        ):
+            return False
+        budget = await claude_budget.health(db, now)
+        if (
+            budget["state"] not in ("ready", "busy")
+            or budget["held_micros"] < claude_api.RESERVE_MICROS
+        ):
+            return False
+        return await _snapshot(db, await db.get(Event, work.event_id), now) == work
+
+
+async def _rank(work):
+    # The hold is committed. Don't hold a DB transaction across either network hop.
+    fallback = claude_api.Decision("", 0, "fallback")
+    if not await _current(work):
+        return fallback
+    cfg = get_settings()
+    if cfg.concierge_claude_wif_enabled:
+        target = claude_identity.target(cfg)
+        bearer = await claude_identity.acquire(cfg)
+        if isinstance(bearer, claude_api.Decision):
+            return bearer
+        # STOP, takeover, progress or the budget may have changed during exchange.
+        if not await _current(work) or target != claude_identity.target(get_settings()):
+            return fallback
+        return await claude_api.choose(work.progress, work.locale, work.intent, bearer=bearer)
+    return await claude_api.choose(
+        work.progress,
+        work.locale,
+        work.intent,
+        api_key=cfg.concierge_claude_api_key.get_secret_value(),
+    )
+
+
 async def run():
     if not enabled():
         return
@@ -214,18 +265,7 @@ async def run():
             break
         if work is False:
             continue
-        # Recheck after reservation. Never hold an application lock during inference.
-        async with SessionLocal() as db:
-            current = await _snapshot(db, await db.get(Event, work.event_id), datetime.now(UTC))
-        if current == work:
-            result = await claude_api.choose(
-                work.progress,
-                work.locale,
-                work.intent,
-                api_key=get_settings().concierge_claude_api_key.get_secret_value(),
-            )
-        else:
-            result = claude_api.Decision("", 0, "fallback")
+        result = await _rank(work)
         async with SessionLocal.begin() as db:
             await finish(db, work, result, datetime.now(UTC))
 
