@@ -95,6 +95,12 @@ class Settings(BaseSettings):
     ultraflex_offer_spend_csv: str = ""
     # Optional reviewed platform aggregates. Empty preserves the offer-only reader.
     acquisition_spend_csv: str = ""
+    # Dedicated Google Ads reporting identity. Never use a staff OAuth session.
+    google_ads_enabled: bool = False
+    google_ads_customer_id: str = ""
+    google_ads_search_campaign_id: str = ""
+    google_ads_service_account_email: str = ""
+    google_ads_service_account_json: SecretStr = SecretStr("")
     # Independent, read-only Meta account reporting. No link to advertising writes.
     meta_ads_enabled: bool = False
     meta_ads_account_id: str = ""
