@@ -161,21 +161,37 @@ async def start_visit(payload: StartVisit, user: CurrentUser, db: Db, response: 
         prospect = await prospects.load_visible_prospect(db, user, existing.prospect_id)
         response.headers["Cache-Control"] = "private, no-store"
         return await read_visit(db, existing, prospect)
+    prospect = None
     if payload.contact_id:
         person = await prospects.load_visible_contact(db, user, payload.contact_id)
         if person.archived_at or person.owner_user_id != user.id:
             raise HTTPException(404, "Contact unavailable.")
         if person.full_name != payload.contact_name:
             raise HTTPException(409, "Contact changed. Reopen Contacts.")
+        # The canonical prospect is unique per contact, business and vertical, even after conversion.
+        if not payload.prospect_id:
+            p = DealerProspect
+            prospect = await db.scalar(
+                select(p)
+                .where(
+                    p.primary_contact_id == payload.contact_id,
+                    p.dealer_name_normalized
+                    == prospects.normalize_dealer_name(payload.business_name),
+                    p.lead_type == "main_street",
+                )
+                .with_for_update()
+            )
     if payload.prospect_id:
         prospect = await prospects.load_visible_prospect(
             db, user, payload.prospect_id, for_update=True
         )
+    if prospect:
         if (
             prospect.owner_user_id != user.id
             or (payload.contact_id and prospect.primary_contact_id != payload.contact_id)
             or prospect.lead_type != "main_street"
-            or prospect.converted_at
+            or (prospect.converted_at and not payload.contact_id)
+            or not await field_links.same_opportunity(db, prospect, user.id)
             or prospect.email_normalized != str(payload.email).casefold()
             or prospect.phone_normalized != prospects.normalize_phone(payload.phone)
         ):
@@ -195,7 +211,6 @@ async def start_visit(payload: StartVisit, user: CurrentUser, db: Db, response: 
             lead_type="main_street",
             funding_intent=payload.goal,
             contact_id=payload.contact_id,
-            new_field_application=bool(payload.contact_id),
         )
         if payload.city:
             company = await db.get(DealerRepCompany, prospect.company_id)
@@ -205,6 +220,7 @@ async def start_visit(payload: StartVisit, user: CurrentUser, db: Db, response: 
         select(FieldDeskHandoff).where(
             FieldDeskHandoff.prospect_id == prospect.id,
             FieldDeskHandoff.program_key == payload.program_key,
+            FieldDeskHandoff.intake_id.is_(None),
         )
     )
     if existing:
@@ -331,9 +347,17 @@ async def delivery_options(handoff_id: UUID, user: CurrentUser, db: Db, response
 
 
 @router.post("/applications/{handoff_id}/delivery")
-async def deliver_link(handoff_id: UUID, payload: field_links.LinkRequest, user: CurrentUser, db: Db, response: Response):
+async def deliver_link(
+    handoff_id: UUID,
+    payload: field_links.LinkRequest,
+    user: CurrentUser,
+    db: Db,
+    response: Response,
+):
     response.headers["Cache-Control"] = "private, no-store"
-    return await field_links.deliver(db, user, handoff_id, payload, get_settings().resource_marketing_url)
+    return await field_links.deliver(
+        db, user, handoff_id, payload, get_settings().resource_marketing_url
+    )
 
 
 @router.post("/applications/{handoff_id}/room-text")
@@ -360,7 +384,7 @@ async def link_verified_visit(db, handoff_id, intake, *, email, phone, program_k
         not prospect
         or prospect.archived_at
         or prospect.converted_application_id
-        or (prospect.converted_intake_id and prospect.converted_intake_id != intake.id)
+        or not await field_links.same_opportunity(db, prospect, row.actor_id)
         or prospect.email_normalized != str(email).casefold()
         or prospect.phone_normalized != prospects.normalize_phone(phone)
     ):
@@ -394,5 +418,9 @@ async def link_verified_visit(db, handoff_id, intake, *, email, phone, program_k
                 target="dealer_ai_intake",
                 destination_id=intake.id,
                 event_kind="field_applicant_verified",
+            )
+        else:
+            await prospects.add_activity(
+                db, prospect, actor, "field_repeat_verified", metadata={"handoff_id": str(row.id)}
             )
     return True

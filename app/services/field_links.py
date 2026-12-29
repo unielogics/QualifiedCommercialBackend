@@ -47,6 +47,28 @@ def application_url(row, origin):
     return f"{origin.rstrip('/')}{prefix}{path}?field={row.id}#apply"
 
 
+async def same_opportunity(db, prospect, actor_id):
+    """A second handoff may follow the original verified conversion for this rep only."""
+    if (
+        prospect.converted_application_id
+        or prospect.owner_user_id != actor_id
+        or prospect.archived_at
+    ):
+        return False
+    if not prospect.converted_intake_id:
+        return not prospect.converted_at
+    h = FieldDeskHandoff
+    return bool(
+        await db.scalar(
+            select(h.id).where(
+                h.intake_id == prospect.converted_intake_id,
+                h.prospect_id == prospect.id,
+                h.actor_id == actor_id,
+            )
+        )
+    )
+
+
 async def load(db, user, handoff_id: UUID, *, lock=False):
     prospects.require_prospect_actor(user)
     h = FieldDeskHandoff
@@ -63,12 +85,7 @@ async def load(db, user, handoff_id: UUID, *, lock=False):
         or prospect.archived_at
     ):
         raise HTTPException(404, "Contact unavailable.")
-    if (
-        row.intake_id
-        or prospect.converted_at
-        or prospect.converted_intake_id
-        or prospect.converted_application_id
-    ):
+    if row.intake_id or not await same_opportunity(db, prospect, user.id):
         raise HTTPException(409, "Open the linked application to continue.")
     return row, prospect, contact
 

@@ -38,9 +38,15 @@ def schema(connection):
     with Operations.context(MigrationContext.configure(connection)):
         migration["upgrade"]()
         assert FieldDeskHandoff.__tablename__ in sa.inspect(connection).get_table_names()
+        repeat = runpy.run_path(str(Path(__file__).resolve().parents[2] / "alembic/versions/0353_field_repeat_requests.py"))
+        repeat["upgrade"]()
+        assert any(idx["name"] == "uq_field_handoff_pending" and idx["unique"]
+                   for idx in sa.inspect(connection).get_indexes(FieldDeskHandoff.__tablename__))
+        repeat["downgrade"]()
         migration["downgrade"]()
         assert FieldDeskHandoff.__tablename__ not in sa.inspect(connection).get_table_names()
         migration["upgrade"]()
+        repeat["upgrade"]()
     assert {c["name"] for c in sa.inspect(connection).get_columns(FieldDeskHandoff.__tablename__)} == set(FieldDeskHandoff.__table__.columns.keys())
 
 

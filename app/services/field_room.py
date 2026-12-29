@@ -12,6 +12,7 @@ from app.models.application_profile import ApplicationProfile
 from app.models.bucket import BucketRequestedDocument, BucketUploadLink
 from app.models.field_desk_handoff import FieldDeskHandoff
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.services.field_links import same_opportunity
 from app.services.sms import send_sms_checked
 
 
@@ -75,7 +76,8 @@ async def send(db, user, handoff_id):
         or intake.delete_requested_at
         or prospect.archived_at
         or prospect.owner_user_id != user.id
-        or prospect.converted_intake_id != intake.id
+        or not prospect.converted_intake_id
+        or not await same_opportunity(db, prospect, row.actor_id)
         or not contact
         or contact.archived_at
     ):

@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Numeric, String, UniqueConstraint
+from sqlalchemy import DateTime, ForeignKey, Index, Numeric, String, UniqueConstraint, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -15,7 +15,8 @@ class FieldDeskHandoff(TimestampMixin, Base):
     __tablename__ = "field_desk_handoffs"
     __table_args__ = (
         UniqueConstraint("actor_id", "request_id", name="uq_field_handoff_request"),
-        UniqueConstraint("prospect_id", "program_key", name="uq_field_handoff_program"),
+        Index("uq_field_handoff_pending", "prospect_id", "program_key", unique=True,
+              postgresql_where=text("intake_id IS NULL"), sqlite_where=text("intake_id IS NULL")),
     )
 
     id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)

@@ -12,6 +12,7 @@ on:
       - app/services/field_*.py
       - app/dealer_os/field_contacts.py
       - alembic/versions/0347_field_desk_handoffs.py
+      - alembic/versions/0353_field_repeat_requests.py
       - .github/workflows/field-desk.yml
   workflow_dispatch:
 permissions:

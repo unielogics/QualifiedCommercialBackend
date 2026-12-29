@@ -392,3 +392,98 @@ async def test_spanish_link_outbox_and_clock(setup, monkeypatch):  # noqa: F811
 
     for model in (PublicUnderwritingIntake, ResponseLead, ResponseEvent, ResponseAlert):
         assert await db.scalar(select(func.count()).select_from(model)) == 0
+
+
+async def test_repeat_applications_preserve_the_original_conversion(setup):  # noqa: F811
+    from app.models.concierge import ResponseLead
+    from app.tests.test_field_desk_handoff import ULTRAFLEX_PROGRAM_KEY, UUID, FieldDeskHandoff
+
+    client, db, actor, rep, other, _ = setup
+    first = (await client.post(ROOT, json=payload(campaign="north", referral="test"))).json()
+    row = await db.get(FieldDeskHandoff, UUID(first["id"]))
+    state = {
+        "signup_attribution": {
+            "source": "google",
+            "ad_metadata": {"campaign_id": "12345678901234567890", "ad_id": "01012345678912345678"},
+        }
+    }
+    intake = PublicUnderwritingIntake(
+        id=uuid4(),
+        bucket_id=uuid4(),
+        token_hash="synthetic",
+        variant="main_street_v1",
+        source_kind="public_form",
+        source_detail="Original ad",
+        full_name="Avery Reed",
+        email="avery@example.com",
+        phone="+12025550147",
+        intake_state=state,
+    )
+    db.add(intake)
+    await db.flush()
+    assert await routes.link_verified_visit(
+        db,
+        row.id,
+        intake,
+        email=intake.email,
+        phone=intake.phone,
+        program_key=ULTRAFLEX_PROGRAM_KEY,
+    )
+    await db.commit()
+    assert intake.intake_state["signup_attribution"] == state["signup_attribution"]
+    assert (
+        source_for_intake(intake, include_paid_campaign=True)["field_assist"]["campaign"] == "north"
+    )
+    form = payload(contact_id=first["contact_id"], program_key=routes.EZ_TERM)
+    second = await client.post(ROOT, json=form)
+    assert second.status_code == 200, second.text
+    assert second.json()["id"] != first["id"] and second.json()["contact_id"] == first["contact_id"]
+    assert (await client.post(ROOT, json=form)).json() == second.json()
+    assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
+    assert await db.scalar(select(func.count()).select_from(DealerRepContact)) == 1
+    assert await db.scalar(select(func.count()).select_from(ResponseLead)) == 0
+    items = (await client.get(ROOT, params={"contact_id": first["contact_id"]})).json()["items"]
+    assert len(items) == 2 and sum(x["linked"] for x in items) == 1
+
+    assert (await client.get(ROOT + "/" + second.json()["id"] + "/delivery")).status_code == 200
+    again = (await client.post(ROOT, json=payload(contact_id=first["contact_id"]))).json()
+    assert again["id"] != first["id"] and again["prospect_id"] == first["prospect_id"]
+    assert (await client.post(ROOT, json=payload(contact_id=first["contact_id"]))).json()[
+        "id"
+    ] == again["id"]
+    new_intake = PublicUnderwritingIntake(
+        id=uuid4(),
+        bucket_id=uuid4(),
+        token_hash="synthetic-other",
+        variant="main_street_v1",
+        source_kind="public_form",
+        source_detail="Other",
+        full_name=intake.full_name,
+        email=intake.email,
+        phone=intake.phone,
+        intake_state={},
+    )
+    db.add(new_intake)
+    await db.flush()
+    assert await routes.link_verified_visit(
+        db,
+        UUID(again["id"]),
+        new_intake,
+        email=intake.email,
+        phone=intake.phone,
+        program_key=ULTRAFLEX_PROGRAM_KEY,
+    )
+    await db.flush()
+    assert row.intake_id == intake.id
+    assert (await db.get(routes.DealerProspect, row.prospect_id)).converted_intake_id == intake.id
+    await field_updates.sync_batch(db)
+    assert (
+        await db.scalar(
+            select(func.count())
+            .select_from(Notification)
+            .where(Notification.event_type == "field.application")
+        )
+        == 2
+    )
+    actor[0] = other
+    assert not (await client.get(ROOT, params={"contact_id": first["contact_id"]})).json()["items"]

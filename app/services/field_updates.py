@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import select
-from sqlalchemy.orm import load_only
+from sqlalchemy.orm import aliased, load_only
 
 from app.dealer_os.models import DealerRepContact
 from app.dealer_os.services import prospects
@@ -84,6 +84,7 @@ async def sync_batch(db, cursor=None):
     h = FieldDeskHandoff
     p = DealerProspect
     i = PublicUnderwritingIntake
+    first = aliased(FieldDeskHandoff)
     query = (
         select(h, i, User)
         .join(i, h.intake_id == i.id)
@@ -98,7 +99,13 @@ async def sync_batch(db, cursor=None):
             DealerRepContact.archived_at.is_(None),
             p.owner_user_id == h.actor_id,
             p.archived_at.is_(None),
-            p.converted_intake_id == i.id,
+            select(first.id)
+            .where(
+                first.prospect_id == p.id,
+                first.intake_id == p.converted_intake_id,
+                first.actor_id == h.actor_id,
+            )
+            .exists(),
             i.archived_at.is_(None),
             i.delete_requested_at.is_(None),
         )
