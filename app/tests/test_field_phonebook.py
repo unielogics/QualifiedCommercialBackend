@@ -205,6 +205,37 @@ async def test_ez_room_submission_delivery_and_notifications(setup, monkeypatch)
         )
     ).json()["items"] == []
     assert link.token not in str(today)
+    from app.models.quidity_submission import QuiditySubmission
+
+    # Drive the notification poller with a synthetic ledger row only. No worker or provider.
+    ack = QuiditySubmission(
+        profile_id=profile.id,
+        environment="live",
+        external_reference_id="fixture",
+        idempotency_key="fixture",
+        payload_hash="fixture",
+        encrypted_payload=b"unused",
+        consent={},
+        status="sending",
+        attempts=1,
+    )
+    db.add(ack)
+    await db.flush()
+    await field_updates.sync_batch(db)
+    ack.status, ack.reference_id = "submitted", "fixture-ack"
+    await db.flush()
+    await field_updates.sync_batch(db)
+    await field_updates.sync_batch(db)
+    milestones = (
+        await db.scalars(
+            select(Notification.body).where(Notification.event_type == "field.application")
+        )
+    ).all()
+    assert (
+        milestones.count("Submitting to Quidity") == 1
+        and milestones.count("Received by Quidity") == 1
+    )
+    assert (await client.get(ROOT + "/" + visit["id"])).json()["milestone"] == "Received by Quidity"
     sms.assert_not_called()
     url = ROOT + "/" + visit["id"] + "/room-text"
     await db.refresh(other)
@@ -298,3 +329,66 @@ async def test_application_links_are_independent_scoped_and_once(setup, monkeypa
     assert contact.sms_transactional_consented_at is None
     assert not (await client.get(ROOT + "/" + row["id"])).json()["linked"]
     assert not await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake))
+
+
+async def test_spanish_link_outbox_and_clock(setup, monkeypatch):  # noqa: F811
+    from unittest.mock import Mock
+
+    from app.models.concierge import ResponseAlert, ResponseEvent, ResponseLead
+    from app.models.dealer_prospect import DealerProspectActivity
+    from app.models.message_send import MessageSend
+    from app.models.sms_message import SmsMessage
+    from app.services import sms
+    from app.services.email import ses_client
+    from app.services.messaging import outbox
+
+    client, db, _, rep, *_ = setup
+    fake = SimpleNamespace(ok=True, provider="test", message_id="fake-msg", detail="accepted")
+    text_provider = Mock(return_value=fake)
+    email_provider = Mock(return_value=fake)
+    monkeypatch.setattr(sms, "send_sms", text_provider)
+    monkeypatch.setattr(sms._provider(), "selected_provider", lambda: "test")
+    monkeypatch.setattr(ses_client, "send_email", email_provider)
+    monkeypatch.setattr(ses_client, "send_raw_email", email_provider)
+    monkeypatch.setattr(outbox, "_encrypt_body", lambda text: (text, "test"))
+    row = (await client.post(ROOT, json=payload(program_key=routes.EZ_TERM, locale="es"))).json()
+    url = ROOT + "/" + row["id"] + "/delivery"
+    data = (await client.get(url)).json()
+    for channel in ("sms", "email"):
+        for _attempt in range(2):
+            resp = await client.post(
+                url,
+                json={
+                    "channel": channel,
+                    "disclosure_version": data["version"],
+                    "applicant_opt_in": True,
+                },
+            )
+            assert resp.json() == {"status": "accepted"}, resp.text
+    text_provider.assert_called_once()
+    email_provider.assert_called_once()
+    assert (
+        row["application_url"] in text_provider.call_args.args[1]
+        and "/es/" in row["application_url"]
+    )
+    assert row["application_url"] in email_provider.call_args.kwargs["body_text"]
+    text = (await db.scalars(select(SmsMessage))).one()
+    mail = (await db.scalars(select(MessageSend))).one()
+    assert text.status == "sent" and "http" not in text.body and row["id"] not in text.body
+    assert mail.status == "sent" and mail.secrets_masked and row["id"] not in mail.body_text_enc
+    assert mail.owner_user_id == rep.id and str(mail.prospect_id) == row["prospect_id"]
+    requests = (
+        await db.scalars(
+            select(DealerProspectActivity).where(
+                DealerProspectActivity.kind == "field_link_requested"
+            )
+        )
+    ).all()
+    assert len(requests) == 2 and all(
+        x.metadata_json["scope"] == "one_application_link"
+        and x.metadata_json["applicant_opt_in"] is True
+        for x in requests
+    )
+
+    for model in (PublicUnderwritingIntake, ResponseLead, ResponseEvent, ResponseAlert):
+        assert await db.scalar(select(func.count()).select_from(model)) == 0

@@ -51,6 +51,10 @@ def milestone(intake, delivery=None):
     if submitted:
         return "Submitted for review", submitted
     return {
+        "pin": "Private access setup",
+        "verification": "Contact verification",
+        "application": "Application in progress",
+        "enhanced": "Additional review",
         "business": "Business details",
         "banking": "Banking in progress",
         "owners": "Owner details",
@@ -67,7 +71,7 @@ async def deliveries(db, ids):
     query = (
         select(profile.intake_id, q.status, q.environment, q.reference_id, q.attempts, q.id)
         .join(q, q.profile_id == profile.id)
-        .where(profile.intake_id.in_(ids))
+        .where(profile.intake_id.in_(ids), q.environment == "live")
         .order_by(q.created_at.desc(), q.id.desc())
     )
     result = {}
