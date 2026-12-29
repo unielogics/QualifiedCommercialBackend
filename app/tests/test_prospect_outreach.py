@@ -371,8 +371,8 @@ async def test_agent_branding_uses_canonical_user_identity_not_self_service_prof
     assert "Another Agent" not in branding.signature
     assert "victim@qualifiedcommercial.com" not in branding.signature
     assert branding.title == "Automotive Specialist"
-    assert branding.phone is None
-    assert "1951" not in branding.signature
+    assert branding.phone == "+18623841951"
+    assert "1951" in branding.signature
     profile.phone = "+12025550123"
     assert (await outreach.load_agent_branding(db, actor)).phone == profile.phone
     assert branding.envelope_from_email == "no-reply@qualifiedcommercial.com"
@@ -1195,8 +1195,11 @@ async def test_sending_claim_is_never_retried(monkeypatch):
 @pytest.mark.parametrize("field", ["locked_footer_text", "body_text", "body_html"])
 @pytest.mark.parametrize("closing", ["Best,", "Atentamente,"])
 async def test_retired_qc_signature_blocks_saved_draft_without_rewriting(monkeypatch, field, closing):
+    from app.services import contact_safety
+
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
     row = _draft()
-    stale = f"{closing}\nQC\n(862) 384-1951\n\n---\nQualified Commercial"
+    stale = f"{closing}\nQC\n(202) 555-0147\n\n---\nQualified Commercial"
     if field == "body_html":
         stale = "<p>" + stale.replace("\n", "<br>") + "</p>"
     setattr(row, field, stale)
@@ -1209,11 +1212,18 @@ async def test_retired_qc_signature_blocks_saved_draft_without_rewriting(monkeyp
     assert result.auto_send_at is None
     assert getattr(result, field) == stale
     db.commit.assert_awaited_once()
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset())
+    with pytest.raises(outreach.OutreachConflict):
+        await outreach.dispatch_draft(db, row.id, automatic=True)
+    db.commit.assert_awaited_once()
 
 
-def test_retired_line_check_excludes_prospect_copy_and_other_numbers():
+def test_retired_line_check_excludes_prospect_copy_and_other_numbers(monkeypatch):
+    from app.services import contact_safety
+
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
     row = _draft()
-    row.body_text = "Prospect reference 8623841951\nBest,\nQC\n(202) 555-1951\n---\nQualified Commercial"
+    row.body_text = "Prospect reference 2025550147\nBest,\nQC\n(862) 384-1951\n---\nQualified Commercial"
     outreach._validate_qc_footer(row)
 
 

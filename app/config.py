@@ -194,7 +194,7 @@ class Settings(BaseSettings):
     # reports and the collection worker must always respect persisted holds.
     loan_portal_enabled: bool = False
     loan_portal_support_email: str = "support@qualifiedcommercial.com"
-    loan_portal_support_phone: str = ""
+    loan_portal_support_phone: str = "+18623841951"
     private_funding_payments_enabled: bool = False
     primary_super_admin_email: str = "franco@qualifiedcommercial.com"
     primary_super_admin_emails: str = ""

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import tinycss2
 
-from app.services.contact_safety import SUPPORT_EMAIL, is_retired_chat, support_copy
+from app.services.contact_safety import SUPPORT_EMAIL, needs_chat_fallback, support_copy
 from app.services.email import design
 from app.services.email.social_footer import with_social_footer
 
@@ -225,7 +225,7 @@ class _Fragment(HTMLParser):
             safe["class"] = "qc-mail-body " + safe.get("class", "")
             self.has_body = True
         if "href" in safe:
-            if is_retired_chat(safe["href"]):
+            if needs_chat_fallback(safe["href"]):
                 safe = {"href": design.SUPPORT_URL}
             safe["rel"] = "noopener noreferrer"
         attrs_html = "".join(f' {k}="{html.escape(v, quote=True)}"' for k, v in safe.items())

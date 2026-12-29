@@ -291,21 +291,23 @@ async def test_unapplied_then_allocate_and_reverse(portal, monkeypatch):
 
 async def test_portal_support_omits_retired_configuration_and_keeps_valid_phone(portal, monkeypatch):
     from app.config import Settings
+    from app.services import contact_safety
 
-    assert Settings.model_fields["loan_portal_support_phone"].default == ""
+    assert Settings.model_fields["loan_portal_support_phone"].default == "+18623841951"
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
     settings = SimpleNamespace(loan_portal_support_phone="", loan_portal_support_email=" ")
     monkeypatch.setattr(loan_portal.records, "get_settings", lambda: settings)
-    for number in ("", "+18623841951", "1 (862) 384-1951", "tel:%2B18623841951"):
+    for number in ("", "+12025550147", "1 (202) 555-0147", "tel:%2B12025550147"):
         settings.loan_portal_support_phone = number
         response = await portal.api.get(portal.path)
         assert response.status_code == 200
         assert response.json()["support"] == {
             "phone": None, "email": "support@qualifiedcommercial.com", "unread_count": 0,
         }
-    settings.loan_portal_support_phone = "+1 202 555 0155"
+    settings.loan_portal_support_phone = "+18623841951"
     settings.loan_portal_support_email = "desk@example.com"
     support = (await portal.api.get(portal.path)).json()["support"]
-    assert support["phone"] == "+1 202 555 0155" and support["email"] == "desk@example.com"
+    assert support["phone"] == "+18623841951" and support["email"] == "desk@example.com"
 
 
 async def test_support_and_preference_boundaries(portal, monkeypatch):

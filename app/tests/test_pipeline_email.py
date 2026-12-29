@@ -111,15 +111,18 @@ def test_text_and_attributes_are_escaped_without_losing_accents_or_retaining_pre
 
 
 @pytest.mark.parametrize("locale", ("en", "es"))
-@pytest.mark.parametrize("chat", [None, "https://wa.me/18623841951?text=private", "https://wa.me/8623841951/"])
-def test_absent_or_retired_contact_falls_back_to_support_without_prefill(locale, chat):
+@pytest.mark.parametrize("chat", [None, "https://wa.me/12025550147?text=private", "https://wa.me/2025550147/"])
+def test_absent_or_retired_contact_falls_back_to_support_without_prefill(locale, chat, monkeypatch):
+    from app.services import contact_safety
+
+    monkeypatch.setattr(contact_safety, "_RETIRED_NATIONAL", frozenset({"2025550147"}))
     support = "support@qualifiedcommercial.com"
     draft = sample(locale=locale, whatsapp_url=chat, reply_to=support)
     links = BeautifulSoup(draft.body_html, "html.parser").select("a")
     assert [a["href"] for a in links] == [f"mailto:{support}", _STOP]
     for body in (draft.body_text, draft.body_html):
         assert support in body and _STOP in body
-        assert "WhatsApp" not in body and "wa.me" not in body and "1951" not in body
+        assert "WhatsApp" not in body and "wa.me" not in body and "0147" not in body
         assert ("por correo" if locale == "es" else "Email support") in body
     assert draft.headers["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
 
