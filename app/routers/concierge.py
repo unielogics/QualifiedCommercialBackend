@@ -20,7 +20,7 @@ from app.services import ultraflex_sessions as sessions
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
 from app.services.concierge import alerts as routing
-from app.services.concierge import desk, response_desk, state
+from app.services.concierge import automatic_consent, desk, followup, response_desk, state
 from app.services.concierge import response as center
 
 
@@ -58,6 +58,11 @@ class Preferences(RequestHelp):
     disclosure_version: Literal["uf-assist-v1"]
 
 
+class AutomaticPreferences(RequestHelp):
+    disclosure_version: Literal["uf-assist-auto-v2"]
+    channels: list[Literal["sms", "whatsapp", "email"]] = Field(max_length=3)
+
+
 class StaffAction(Revision):
     action: Literal[
         "claim",
@@ -87,6 +92,12 @@ async def portal(db, request, locale=None, payload=None):
         raise HTTPException(404, "Application unavailable.") from None
     scope = state.scope(draft)
     suppressed = await state.blocked(db, row, draft, intake)
+    automatic = isinstance(payload, AutomaticPreferences)
+    granted = await followup.selections(db, row)
+    available = followup.available(draft) if not (
+        suppressed or progress.review or progress.submitted
+        or (row and (row.handoff or row.owner_id or row.callback_requested))
+    ) else set()
     if payload:
         locale = payload.locale
         if scope != payload.scope or payload.version != (row.version if row else 0):
@@ -95,6 +106,13 @@ async def portal(db, request, locale=None, payload=None):
             (not payload.sms or (row and row.sms))
             and (not payload.whatsapp or (row and row.whatsapp))
         )
+        if automatic:
+            selected = set(payload.channels)
+            if len(selected) != len(payload.channels):
+                raise HTTPException(422, "Select each channel once.")
+            revoking = selected <= granted
+            if selected - granted - available:
+                raise HTTPException(409, "Automatic contact is unavailable.")
         if not revoking and (suppressed or progress.submitted):
             raise HTTPException(409, "Contact is unavailable.")
         if (
@@ -105,7 +123,7 @@ async def portal(db, request, locale=None, payload=None):
                 .where(
                     Event.intake_id == intake.id,
                     Event.at > now - timedelta(hours=1),
-                    Event.kind.in_(("preferences", "callback_requested")),
+                    Event.kind.in_(("preferences", "callback_requested", "auto_grant")),
                 )
             )
             >= 12
@@ -124,7 +142,14 @@ async def portal(db, request, locale=None, payload=None):
             await db.flush()
         if row:
             previous = row.version
-            if isinstance(payload, Preferences):
+            if automatic:
+                changed = await automatic_consent.save(
+                    db, row, draft, intake, selected, locale, now
+                )
+                if changed:
+                    await followup.changed(db, row, selected, now)
+                granted = selected
+            elif isinstance(payload, Preferences):
                 await state.preferences(
                     db, row, payload, now, restricted=suppressed or progress.submitted
                 )
@@ -132,7 +157,7 @@ async def portal(db, request, locale=None, payload=None):
                 await state.request_callback(db, row, now)
             await db.flush()
             if row.version != previous and not revoking:
-                is_callback = not isinstance(payload, Preferences)
+                is_callback = not isinstance(payload, (Preferences, AutomaticPreferences))
                 lead = await center.ingest(
                     db,
                     intake,
@@ -146,6 +171,8 @@ async def portal(db, request, locale=None, payload=None):
     rules = await agent_settings.load_firm_communication_rules(db)
     return {
         "scope": scope,
+        **({"automation": {"channels": sorted(granted), "available": sorted(available)}}
+           if available or granted or automatic else {}),
         "version": row.version if row else 0,
         "sms": bool(row and row.sms),
         "whatsapp": bool(row and row.whatsapp),
@@ -167,6 +194,11 @@ async def read(request: Request, db: DB, locale: Language | None = None):
 
 @router.post(PUBLIC + "/preferences")
 async def preferences(payload: Preferences, request: Request, db: DB):
+    return await portal(db, request, payload=payload)
+
+
+@router.post(PUBLIC + "/automation")
+async def automation(payload: AutomaticPreferences, request: Request, db: DB):
     return await portal(db, request, payload=payload)
 
 

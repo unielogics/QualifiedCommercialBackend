@@ -46,7 +46,7 @@ class Synthetic:
     def __init__(self):
         self.send = AsyncMock(return_value=channels.Outcome("accepted", "synthetic", "fixture-1"))
 
-    def choose(self, row, now):
+    async def route(self, db, row, event, now):
         return "whatsapp" if row.whatsapp else "sms" if row.sms else None
 
 

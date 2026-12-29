@@ -24,7 +24,7 @@ class Fixture:
     def __init__(self):
         self.send = AsyncMock(return_value=Outcome("accepted", "fixture", "fake-reference"))
 
-    def choose(self, row, now):
+    async def route(self, db, row, event, now):
         return "sms" if row.sms else None
 
 

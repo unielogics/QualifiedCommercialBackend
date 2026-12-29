@@ -1,15 +1,42 @@
 """Transport capabilities. No Android automation or unofficial WhatsApp integration."""
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 from app.config import get_settings
 from app.dealer_os.services import sms_provider
+from app.models.concierge import Conversation, Event
 from app.services.contact_safety import is_retired_phone
 from app.services.sms import send_sms_checked
 
 BUSINESS_LINE = "+18623841951"
+
+
+async def reply_granted(db, row, event, channel, now):
+    """An older preference, final notice or later re-grant never authorizes a reply."""
+    from app.services.concierge import automatic_consent, followup, state
+
+    if (
+        channel not in ("sms", "whatsapp")
+        or row.intake_id != event.intake_id
+        or event.kind != "inbound"
+        or event.channel != channel
+        or row.intent not in ("status", "next", "resume")
+        or not (row.sms if channel == "sms" else row.whatsapp)
+        or (event.sms, event.whatsapp, event.locale) != (row.sms, row.whatsapp, row.locale)
+        or not timedelta(0) <= now - state.utc(event.at) < state.SLA
+    ):
+        return False
+    linked = await state.file_for(db, row.intake_id)
+    if not linked:
+        return False
+    _, draft, intake = linked
+    if channel not in followup.available(draft):
+        return False
+    grants = await automatic_consent.effective_grants(db, row, draft, intake, now)
+    grant = grants.get(channel)
+    return bool(grant and grant.locale == row.locale and state.utc(grant.at) < state.utc(event.at))
 
 
 @dataclass(frozen=True)
@@ -58,8 +85,27 @@ class Channels:
             return "sms"
         return None
 
+    async def route(self, db, row, event, now):
+        # A transport being available alone is never permission to contact a lead.
+        # An inbound adapter must bind the actual source channel before enqueue.
+        channel = self.choose(row, now)
+        if channel and await reply_granted(db, row, event, channel, now):
+            return channel
+        return None
+
     async def send(self, db, *, channel, draft, intake, text, key):
-        if channel != "sms" or not self.sms_ready():
+        if channel != "sms" or not self.sms_ready() or not db or not draft or not intake:
+            return Outcome("blocked")
+        if draft.intake_id != intake.id or draft.submitted_at or intake.client_contact_suppressed:
+            return Outcome("blocked")
+        row = await db.get(Conversation, intake.id, with_for_update=True, populate_existing=True)
+        event = await db.get(Event, key, with_for_update=True, populate_existing=True)
+        if (
+            not row
+            or not event
+            or event.state != "reserved"
+            or not await reply_granted(db, row, event, channel, datetime.now(UTC))
+        ):
             return Outcome("blocked")
         result = await send_sms_checked(
             db,

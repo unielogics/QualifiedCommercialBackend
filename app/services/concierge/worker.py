@@ -12,7 +12,7 @@ from app.models.concierge import Conversation, Event
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
 from app.services.communication_scope import canonical_phone
-from app.services.concierge import response, scoped_mcp, state
+from app.services.concierge import followup, response, scoped_mcp, state
 from app.services.concierge.channels import Channels, Outcome
 
 log = logging.getLogger(__name__)
@@ -59,6 +59,8 @@ async def maintain(db, now):
             else:
                 await escalate(db, row, now)
         if row.idle_at and state.utc(row.idle_at) <= now:
+            if await followup.inactive(db, row, draft, intake, now):
+                continue
             row.idle_at = None
             if (
                 row.handoff
@@ -95,7 +97,10 @@ async def reserve(db, now):
     event = await db.scalar(
         select(Event)
         .join(Conversation, Conversation.intake_id == Event.intake_id)
-        .where(Event.state.in_(("pending", "reserved")), Event.next_at <= now)
+        .where(
+            Event.kind.in_(("welcome", "inbound", "inactive")),
+            Event.state.in_(("pending", "reserved")), Event.next_at <= now,
+        )
         .order_by(Event.next_at, Event.id)
         .limit(1)
         .with_for_update(skip_locked=True)
@@ -168,7 +173,7 @@ async def dispatch(db, reservation, now, *, channels=None):
         )
         or (event.sms, event.whatsapp) != (row.sms, row.whatsapp)
         or not event.channel
-        or event.channel != channels.choose(row, now)
+        or event.channel != await channels.route(db, row, event, now)
         or not state.coverage(rules, now)
         or (row.due_at and state.utc(row.due_at) <= now)
         or now - state.utc(event.at) > timedelta(minutes=5)
@@ -282,6 +287,7 @@ async def run():
         return
     async with SessionLocal.begin() as db:
         await maintain(db, datetime.now(UTC))
+    await followup.tick()
     for _ in range(BATCH):
         async with SessionLocal.begin() as db:
             reservation = await reserve(db, datetime.now(UTC))

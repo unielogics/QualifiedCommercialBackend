@@ -12,7 +12,15 @@ from app.models.concierge import ResponseLead as Lead
 from app.models.user import User
 from app.services.ai import concierge_progress as program
 from app.services.communication_scope import canonical_phone
-from app.services.concierge import claude_budget, claude_worker, desk, response, scoped_mcp, state
+from app.services.concierge import (
+    claude_budget,
+    claude_worker,
+    desk,
+    followup_log,
+    response,
+    scoped_mcp,
+    state,
+)
 from app.services.concierge.state import Draft, Intake, utc
 from app.services.sms import is_opted_out
 
@@ -256,6 +264,7 @@ async def item(db, lead, intake, user, now):
         "owner_name": owner.name if owner and not owner.deleted_at else None,
         "allowed_actions": response.actions(lead, user, suppressed=blocked),
         "timeline": [{"event": name, "at": utc(at)} for name, at in history],
+        "followup_log": await followup_log.timeline(db, lead.intake_id) if row else [],
     }
 
 

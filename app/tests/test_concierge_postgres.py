@@ -176,7 +176,7 @@ async def test_migration_and_competing_dispatches(socket_dir, monkeypatch):
     now = datetime.now(UTC)
     operator = SimpleNamespace(id=uuid4())
     fake = SimpleNamespace(
-        choose=lambda row, at: "sms" if row.sms else None,
+        route=AsyncMock(side_effect=lambda db, row, event, at: "sms" if row.sms else None),
         send=AsyncMock(return_value=channels.Outcome("accepted", "synthetic", "fixture-1")),
     )
     monkeypatch.setattr(ultraflex_verification, "_secret", lambda: b"synthetic")
