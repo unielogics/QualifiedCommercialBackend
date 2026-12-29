@@ -234,6 +234,9 @@ class Settings(BaseSettings):
     lead_response_duty_ids: str = ""
     lead_response_backup_ids: str = ""
     lead_response_push_device_ids: str = ""
+    # Independent of assistant drafting, customer channels and native push.
+    # Preview authenticates the owner but never queries a lead.
+    owner_briefing_mode: Literal["off", "preview", "live"] = "off"
     concierge_enabled: bool = True
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
