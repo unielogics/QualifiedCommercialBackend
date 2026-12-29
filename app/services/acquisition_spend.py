@@ -95,8 +95,15 @@ class Snapshot:
 def _placement(row: dict[str, str]) -> Placement:
     source, campaign, content = row["source"], row["campaign"], row["content"]
     family = "meta" if source in ("facebook", "instagram") else source
+    # A Spanish creative is explicit first-party evidence. Neither the UI
+    # language nor an aggregate Meta spend row establishes the placement.
+    spanish = campaign == "ultraflex_es" or content == "core_es"
+    if spanish and (row["scope"], row["destination"]) != ("ultraflex", "ultraflex_direct"):
+        raise ValueError("Spanish creative requires direct UltraFlex coverage")
+    if campaign == "ultraflex_es" and source not in ("facebook", "instagram"):
+        raise ValueError("Spanish social spend requires a verified publisher")
     labels = {
-        "utm_source": family,
+        "utm_source": source if campaign == "ultraflex_es" else family,
         "utm_medium": row["medium"],
         "utm_campaign": campaign,
         "utm_content": content,

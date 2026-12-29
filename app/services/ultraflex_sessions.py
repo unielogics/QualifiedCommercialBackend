@@ -520,7 +520,10 @@ async def _provision_case(db, draft, payload: StartDraft):
     # Freeze the initial guide separately from both the form path and approved campaigns.
     guide = payload.guide_source if not campaign_attribution else None
     if guide and payload.guide_search_handoff:
-        campaign_attribution = {**google_search_labels(), **payload.guide_ad_metadata}
+        campaign_attribution = {
+            **google_search_labels(payload.guide_search_content or "core_en"),
+            **payload.guide_ad_metadata,
+        }
     name = draft.full_name or UNNAMED_APPLICANT
     business = draft.business.get("legal_name") or "UltraFlex application"
     client = Client(name=name, email=draft.email, phone=draft.phone, referral_source="small_business_loans")

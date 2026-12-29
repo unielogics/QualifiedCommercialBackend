@@ -32,6 +32,7 @@ _RECORDED = {
 # deliberately when setting up a different creative, not from arbitrary URL text.
 GOOGLE_PMAX = ("google", "cpc", "ultraflex_pmax", "asset_en")
 GOOGLE_SEARCH = ("google", "cpc", "ultraflex_search", "core_en")
+GOOGLE_SEARCH_ES = ("google", "cpc", "ultraflex_search", "core_es")
 _CAMPAIGNS = {
     "underwriting_secrets": (
         ("meta", "paid_social", "underwriting_secrets", "earnings_gap"),
@@ -42,13 +43,20 @@ _CAMPAIGNS = {
         ("meta", "paid_social", "ultraflex_retarget", "image_b"),
     ),
     "ultraflex_pmax": (GOOGLE_PMAX,),
-    "ultraflex_search": (GOOGLE_SEARCH,),
+    "ultraflex_search": (GOOGLE_SEARCH, GOOGLE_SEARCH_ES),
+    "ultraflex_es": (
+        ("facebook", "paid_social", "ultraflex_es", "image_a"),
+        ("instagram", "paid_social", "ultraflex_es", "image_a"),
+    ),
 }
 
 
-def google_search_labels() -> dict[str, str]:
-    """Reconstruct only QC's existing four Search labels for a validated guide handoff."""
-    return dict(zip(_UTM_KEYS, GOOGLE_SEARCH, strict=True))
+def google_search_labels(content: str = "core_en") -> dict[str, str]:
+    """The original Search label is independent of the current form language."""
+    for labels in _CAMPAIGNS["ultraflex_search"]:
+        if labels[-1] == content:
+            return dict(zip(_UTM_KEYS, labels, strict=True))
+    return {}
 
 
 def safe_ad_metadata(value: object, source: str) -> dict[str, str]:
@@ -103,7 +111,7 @@ def ultraflex_attribution(value: object) -> dict[str, str]:
     if not isinstance(value, Mapping):
         return {}
     campaign = value.get("utm_campaign")
-    if campaign not in ("ultraflex_retarget", "ultraflex_pmax", "ultraflex_search"):
+    if campaign not in ("ultraflex_retarget", "ultraflex_pmax", "ultraflex_search", "ultraflex_es"):
         return {}
     return safe_pilot_tags(value, campaign=campaign)
 
@@ -112,8 +120,13 @@ def google_pmax_file(state):
     return _google_file(state, GOOGLE_PMAX)
 
 
-def google_search_file(state):
-    return _google_file(state, GOOGLE_SEARCH)
+def google_search_file(state, content: str | None = None):
+    from sqlalchemy import false, or_
+
+    return or_(false(), *(
+        _google_file(state, labels) for labels in _CAMPAIGNS["ultraflex_search"]
+        if content is None or labels[-1] == content
+    ))
 
 
 def _google_file(state, expected):
@@ -183,7 +196,9 @@ def intake_acquisition(intake) -> dict[str, Any]:
 
     stored = state["signup_attribution"]
     metadata = safe_ad_metadata(stored.get("ad_metadata"), labels["utm_source"])
-    if labels["utm_source"] == "meta":
+    if labels["utm_campaign"] == "ultraflex_es":
+        source = labels["utm_source"]
+    elif labels["utm_source"] == "meta":
         offer = stored.get("offer_source") if funnel == "ultraflex" else None
         placement = _PLACEMENTS.get(metadata.pop("site_source", None))
         if offer in _PLACEMENTS.values() and placement and placement != offer:
@@ -241,11 +256,12 @@ def acquisition_filter(intake, *, source: str | None = None, ad_id: str | None =
         and_(ultraflex, cohort("ultraflex_retarget")),
     )
     search = and_(ultraflex, cohort("ultraflex_search"))
+    spanish_meta = and_(ultraflex, cohort("ultraflex_es"))
     pmax = and_(ultraflex, cohort("ultraflex_pmax"))
     conditions = []
     if ad_id is not None:
         conditions.extend([
-            or_(meta, search, pmax),
+            or_(meta, spanish_meta, search, pmax),
             cast(metadata["ad_id"], String) == json.dumps(ad_id),
         ])
     if source is not None:
@@ -264,6 +280,7 @@ def acquisition_filter(intake, *, source: str | None = None, ad_id: str | None =
         )
         resolved = case(
             (meta, case((conflict, "meta"), else_=placement)),
+            (spanish_meta, tags["utm_source"].as_string()),
             (search, "google_search"),
             (pmax, "google_pmax"),
             else_=case(_RECORDED, value=intake.source_kind, else_="unknown"),

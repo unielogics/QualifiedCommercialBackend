@@ -198,7 +198,12 @@ async def campaign_overview(db, intakes, owners):
     matching. Only explicit current funding-confirmation records count as funding.
     No events are sent to an ad network."""
     tagged = [(row, pilot_campaign_attribution.intake_pilot_tags(row.intake_state)) for row in intakes]
-    tagged = [(row, labels) for row, labels in tagged if labels]
+    # These legacy arrays have strict, deployed creative allowlists. Report
+    # new Spanish creatives through the privacy-masked acquisition API only.
+    tagged = [
+        (row, labels) for row, labels in tagged
+        if labels and labels["utm_content"] != "core_es" and labels["utm_campaign"] != "ultraflex_es"
+    ]
     profile_ids = {owners[row.id].id for row, _ in tagged if row.id in owners}
     funded_profiles = set()
     if profile_ids:

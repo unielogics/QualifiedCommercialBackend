@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -63,7 +63,7 @@ from app.services.business_ein import normalize_ein
 from app.services.intake_source import safe_source_url
 from app.services.merchant_activities import PUBLIC_ACTIVITIES
 from app.services.pilot_campaign_attribution import file_campaign
-from app.services.ultraflex_offer_labels import initial_campaign
+from app.services.ultraflex_offer_labels import campaign_for_start
 
 LoanProgram = Literal[
     "small_business_ez_term",
@@ -94,10 +94,13 @@ class LoanReviewRequest(ReviewRequest):
     field_share_progress: Literal[True] | None = Field(default=None, exclude=True)
     field_room_pin: SecretStr | None = Field(default=None, exclude=True, repr=False)
 
-    @field_validator("campaign_attribution", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def known_campaign_tags(cls, value):
-        return initial_campaign(value)
+    def known_campaign_tags(cls, data):
+        if not isinstance(data, dict):
+            return data
+        direct = data.get("program_key") == QUIDITY_PROGRAM and data.get("program_keys") in (None, [QUIDITY_PROGRAM])
+        return campaign_for_start(data, direct_ultraflex=direct)
 
     @model_validator(mode="after")
     def validate_selection(self):

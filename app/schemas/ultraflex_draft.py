@@ -25,7 +25,7 @@ from app.schemas.quidity_submission import (
 from app.services.business_profile import normalize_website
 from app.services.person_names import is_person_name, is_person_name_pair
 from app.services.pilot_campaign_attribution import safe_ad_metadata
-from app.services.ultraflex_offer_labels import initial_campaign
+from app.services.ultraflex_offer_labels import campaign_for_start
 
 Channel = Literal["email", "sms"]
 ApplicantRole = Literal["owner", "representative"]
@@ -164,6 +164,7 @@ class StartDraft(StrictModel):
     source_path: str | None = Field(default=None, max_length=256)
     guide_source: GuideSource | None = None
     guide_search_handoff: bool = Field(default=False, strict=True)
+    guide_search_content: Literal["core_en", "core_es"] | None = None
     guide_ad_metadata: dict[str, str] = Field(default_factory=dict)
     amount_requested: int | None = Field(default=None, strict=True, ge=50000, le=250000, multiple_of=1000)
     contact: DraftContact
@@ -184,6 +185,7 @@ class StartDraft(StrictModel):
         # Invalid optional hints must never block or reclassify a valid direct start.
         valid = (
             data.get("guide_search_handoff") is True
+            and data.get("guide_search_content", "core_en") in ("core_en", "core_es")
             and data.get("privacy_acknowledged") is True
             and data.get("application_flow") == "banking_first"
             and data.get("verification_flow") == "sms_first"
@@ -193,20 +195,19 @@ class StartDraft(StrictModel):
                 ("en", "/ultraflex"), ("es", "/es/ultraflex"),
             )
         )
+        if "guide_search_content" in data and not valid:
+            data = {**data, "guide_search_content": None}
         if "guide_ad_metadata" in data:
             metadata = safe_ad_metadata(data["guide_ad_metadata"], "google") if valid else {}
             data = {**data, "guide_ad_metadata": metadata}
-        return {**data, "guide_search_handoff": valid} if "guide_search_handoff" in data else data
+        if "guide_search_handoff" in data:
+            data = {**data, "guide_search_handoff": valid}
+        return campaign_for_start(data)
 
     @field_validator("guide_source", mode="before")
     @classmethod
     def guide_label(cls, value):
         return known_guide(value)
-
-    @field_validator("campaign_attribution", mode="before")
-    @classmethod
-    def known_campaign_tags(cls, value):
-        return initial_campaign(value)
 
     @model_validator(mode="after")
     def identifiable_contact(self):
