@@ -868,6 +868,13 @@ def start_scheduler() -> None:
     from app.services.concierge import alerts as staff_alerts, response as lead_response
     from app.services.concierge.worker import run as concierge_tick
     from app.services.ez_term_drafts import purge_expired
+    from app.services.ultraflex_search import purge_search_windows
+
+    scheduler.add_job(
+        _wrap(purge_search_windows), "interval", minutes=15,
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
+        id="ultraflex_search_expiry", replace_existing=True, coalesce=True, max_instances=1,
+    )
 
     scheduler.add_job(
         _wrap(purge_expired), "interval", hours=1,
