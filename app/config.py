@@ -194,7 +194,7 @@ class Settings(BaseSettings):
     # reports and the collection worker must always respect persisted holds.
     loan_portal_enabled: bool = False
     loan_portal_support_email: str = "support@qualifiedcommercial.com"
-    loan_portal_support_phone: str = ""
+    loan_portal_support_phone: str = "+18623841951"
     private_funding_payments_enabled: bool = False
     primary_super_admin_email: str = "franco@qualifiedcommercial.com"
     primary_super_admin_emails: str = ""
@@ -234,6 +234,9 @@ class Settings(BaseSettings):
     lead_response_duty_ids: str = ""
     lead_response_backup_ids: str = ""
     lead_response_push_device_ids: str = ""
+    # Independent of assistant drafting, customer channels and native push.
+    # Preview authenticates the owner but never queries a lead.
+    owner_briefing_mode: Literal["off", "preview", "live"] = "off"
     concierge_enabled: bool = True
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
@@ -243,6 +246,12 @@ class Settings(BaseSettings):
     # Direct Claude is for private operator drafts only. No provider fallback.
     concierge_claude_enabled: bool = False
     concierge_claude_api_key: SecretStr = SecretStr("")
+    # Opt-in EC2 workload identity. Mutually exclusive with the direct API key.
+    concierge_claude_wif_enabled: bool = False
+    concierge_claude_wif_federation_rule_id: str = ""
+    concierge_claude_wif_organization_id: str = ""
+    concierge_claude_wif_service_account_id: str = ""
+    concierge_claude_wif_workspace_id: str = ""
     concierge_claude_start_at: datetime | None = None
     concierge_claude_expires_at: datetime | None = None
     concierge_claude_opening_cents: int = Field(default=10000, ge=0, le=10000)

@@ -190,8 +190,8 @@ async def test_contact_and_mime_end_to_end(desk):
     assert message["Subject"].endswith(preview["reference"])
     for body in ("plain", "html"):
         value = message.get_body(preferencelist=(body,)).get_content()
-        assert "support@qualifiedcommercial.com" in value and "wa.me" not in value
-        assert "WhatsApp" not in value and "?subject=" not in value
+        assert "https://wa.me/18623841951" in value
+        assert "1951?" not in value and "?text=" not in value and "?subject=" not in value
         assert "R&D Supply" in unescape(value) and preview["reference"] in value
         assert str(i.id) not in value and "instagram.com" not in value
     assert service.stop_token(seq.id) in str(message["List-Unsubscribe"])
@@ -211,7 +211,7 @@ async def test_contact_and_mime_end_to_end(desk):
 
 @pytest.mark.parametrize(
     ("saved", "expected"),
-    [("+1 (862) 384-1951", None), ("8623841951", None), (None, None), ("", None),
+    [("+1 (862) 384-1951", "18623841951"), ("8623841951", "18623841951"), (None, None), ("", None),
      ("+1 (202) 555-1951", "12025551951")],
 )
 async def test_saved_branding_keeps_only_valid_nonretired_chat_numbers(saved, expected):

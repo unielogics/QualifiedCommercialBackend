@@ -45,7 +45,7 @@ from app.services import (
     working_capital_alerts,
 )
 from app.services.blueprint_pdf import DEFAULT_BRANDING
-from app.services.contact_safety import is_retired_phone
+from app.services.contact_safety import SUPPORT_PHONE, is_retired_phone
 from app.services.email import ses_client
 from app.services.messaging import outbox
 from app.services.pipeline_intake import PROGRAM
@@ -442,6 +442,8 @@ async def phone(db):
     if not value or not str(value).strip() or is_retired_phone(value):
         return None
     number = re.sub(r"[ .()-]", "", str(value))
+    if number in {SUPPORT_PHONE[1:], SUPPORT_PHONE[2:]}:
+        return SUPPORT_PHONE[1:]
     if not re.fullmatch(r"\+[1-9][0-9]{6,14}", number):
         raise ValueError("Invalid WhatsApp destination")
     return number[1:]

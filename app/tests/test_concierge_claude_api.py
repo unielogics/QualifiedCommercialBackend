@@ -5,6 +5,7 @@ import json
 
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from app.services.ai import concierge_progress as program
 from app.services.concierge import claude_api as api
@@ -59,6 +60,23 @@ def transport(reply, monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", intercept)
     return calls, result
+
+
+async def test_bearer_only_never_sends_api_key_or_credentials_in_body(progress, transport, caplog):
+    token = "synthetic-provider-bearer"
+    bearer = SecretStr(token)
+    assert (await api.choose(progress, "es", "status", bearer=bearer)).status == "ok"
+    for auth in (
+        {"api_key": KEY, "bearer": bearer},
+        {"bearer": SecretStr("")},
+        {"bearer": SecretStr("value\r\nx: injected")},
+        {"bearer": SecretStr("x" * 8193)},
+    ):
+        assert (await api.choose(progress, "es", "status", **auth)).status == "invalid_auth"
+    (request,), _ = transport
+    assert "x-api-key" not in request.headers
+    assert request.headers["authorization"] == "Bearer " + token
+    assert token not in request.content.decode() + caplog.text
 
 
 @pytest.mark.parametrize("locale", ["en", "es"])
