@@ -48,7 +48,8 @@ class Day(BaseModel):
 
 class SpendReport(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    source: Literal["reported", "verified_csv", "meta_api"]
+    source: Literal["reported", "verified_csv", "meta_api", "ads_manager"]
+    ads_manager_from: date | None = Field(default=None, exclude_if=lambda value: value is None)
     date_from: date
     date_to: date
     recorded_at: AwareDatetime
@@ -61,6 +62,11 @@ class SpendReport(BaseModel):
     @model_validator(mode="after")
     def reconciled(self) -> Self:
         _check(0 <= (self.date_to - self.date_from).days < 366)
+        if self.source == "ads_manager":
+            _check(self.ads_manager_from is not None and self.date_from <= self.ads_manager_from <= self.date_to)
+            _check(len(self.days) == (self.date_to - self.date_from).days + 1)
+        else:
+            _check(self.ads_manager_from is None)
         _check(self.date_to < self.recorded_at.astimezone(NY).date())
         _check(self.spend_cents == sum(c.spend_cents for c in self.campaigns))
         if self.source == "reported":
@@ -163,6 +169,7 @@ async def save_import(db: AsyncSession, account_id: str, report: SpendReport) ->
 
 def _snapshot(cached, *, automatic: bool) -> SpendReport:
     report = SpendReport.model_validate(cached)
+    _check(report.source != "ads_manager")
     _check((report.source == "meta_api") == automatic)
     if automatic:
         _check(report.date_to - report.date_from == timedelta(days=89))
@@ -193,6 +200,12 @@ async def read_meta(db: AsyncSession, settings) -> MetaReport:
                 if ready and automatic and now - report.recorded_at > timedelta(hours=28):
                     error = error or "unavailable"
                 reports.append(report)
+                if report.source == "verified_csv":
+                    from app.services.meta_ads_manager import extend_report
+
+                    extended = await extend_report(db, row.account_id, report, now)
+                    if extended:
+                        reports.append(extended)
             except ValueError:
                 error = "invalid_response"
     return MetaReport(
