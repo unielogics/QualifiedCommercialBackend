@@ -2022,6 +2022,7 @@ async def create_prospect(
     initial_note: str | None = None,
     lead_type: str = "dealer",
     funding_intent: str | None = None,
+    new_field_application: bool = False,
 ) -> DealerProspect:
     require_prospect_actor(user)
     normalized_lead_type = normalize_lead_type(lead_type)
@@ -2106,6 +2107,13 @@ async def create_prospect(
         include_archived=True,
         for_update=True,
     )
+    # Only explicit, owned repeat applications may follow a completed conversion.
+    # Preserve the original file and block competing open opportunities.
+    if new_field_application and contact_id and normalized_lead_type == "main_street":
+        duplicates = [row for row in duplicates if not (
+            row.owner_user_id == user.id and row.primary_contact_id == contact_id
+            and row.converted_at and row.converted_intake_id and not row.archived_at
+        )]
     if duplicates:
         raise HTTPException(
             status.HTTP_409_CONFLICT,

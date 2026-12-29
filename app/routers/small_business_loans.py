@@ -16,7 +16,7 @@ from typing import Annotated, Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -92,6 +92,7 @@ class LoanReviewRequest(ReviewRequest):
     ez_draft: EzDraftVersion | None = Field(default=None, exclude=True)
     field_handoff_id: UUID | None = Field(default=None, exclude=True)
     field_share_progress: Literal[True] | None = Field(default=None, exclude=True)
+    field_room_pin: SecretStr | None = Field(default=None, exclude=True, repr=False)
 
     @field_validator("campaign_attribution", mode="before")
     @classmethod
@@ -450,6 +451,10 @@ async def receive(
         await ez_term_drafts.for_submission(db, request, payload)
         if payload.ez_draft is not None else None
     )
+    if payload.field_room_pin is not None and not (
+        direct_ez and ez_record and payload.field_handoff_id and payload.field_share_progress and payload.sms_consent
+    ):
+        raise HTTPException(422, "Verify email, share progress and authorize texts before requesting a room.")
     if payload.field_handoff_id and (not ez_record or not payload.field_share_progress):
         raise HTTPException(422, "Verify your email and agree to share progress with your field representative.")
     if payload.quidity_application is not None and not (
@@ -580,8 +585,14 @@ async def receive(
         if payload.field_handoff_id:
             from app.dealer_os.field_desk_router import link_verified_visit
 
-            await link_verified_visit(db, payload.field_handoff_id, intake,
+            linked = await link_verified_visit(db, payload.field_handoff_id, intake,
                 email=payload.email, phone=payload.phone, program_key=payload.program_key)
+            if payload.field_room_pin is not None:
+                from app.services.field_room import prepare
+
+                if not linked:
+                    raise HTTPException(409, "Check your contact details with your representative before requesting a text.")
+                await prepare(db, intake, payload.field_room_pin.get_secret_value())
         profile.program_selection_mode = "manual"
         profile.industry = (industry or "")[:80] or None
         profile.naics_code = payload.naics_code

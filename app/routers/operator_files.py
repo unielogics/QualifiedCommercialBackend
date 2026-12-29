@@ -106,6 +106,7 @@ from app.services.dealer_partner_access import (
 )
 from app.services.fee_economics import accepted_earnings
 from app.services.fee_economics import projection as fee_projection
+from app.services.intake_source import field_assist
 from app.services.operator_file_links import (
     active_links_for_sources,
     queue_link_change_review,
@@ -830,6 +831,7 @@ async def _intake_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
                 vertical_label=VERTICAL_LABELS[vertical],
                 origin=origin,  # type: ignore[arg-type]
                 origin_label=ORIGIN_LABELS[origin],
+                field_assist=field_assist(intake) if user.role in pipeline_leads.STAFF else None,
                 acquisition=intake_acquisition(intake) if user.role in pipeline_leads.STAFF else None,
                 **(page_fields(intake) if user.role in INTERNAL_ROLES else {}),
                 **{f"ultraflex_{key}": value for key, value in progress.get(intake.id, {}).items()},
@@ -996,6 +998,8 @@ async def _dealer_rows(user: User, db: AsyncSession) -> list[UnifiedFileRow]:
 def _merge_explicit_lineage(root: UnifiedFileRow, linked: UnifiedFileRow) -> None:
     """Fold an explicitly linked physical source into its logical root."""
 
+    if root.intake_id and root.intake_id == linked.intake_id and root.field_assist is None:
+        root.field_assist = linked.field_assist
     if root.acquisition is None and root.intake_id == linked.intake_id and root.intake_id is not None:
         root.acquisition = linked.acquisition
     if linked.public_page and not root.public_page:
