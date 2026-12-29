@@ -11,9 +11,12 @@ from app.dealer_os.models import DealerRepContact
 from app.dealer_os.services import prospects
 from app.models.dealer_prospect import DealerProspectActivity
 from app.models.field_desk_handoff import FieldDeskHandoff
+from app.models.message_send import MessageSend
+from app.models.sms_message import SmsMessage
 from app.program_display import ULTRAFLEX_PROGRAM_KEY
+from app.services.email.field_application import application_email
 from app.services.messaging import outbox
-from app.services.prospect_outreach import is_suppressed
+from app.services.prospect_outreach import OutreachBlocked, is_suppressed, load_agent_branding
 from app.services.sms import send_sms_checked
 from app.services.sms.optout import is_opted_out
 
@@ -90,6 +93,53 @@ async def load(db, user, handoff_id: UUID, *, lock=False):
     return row, prospect, contact
 
 
+async def _receipt_status(db, row, prospect, contact, data, history):
+    """A provider acceptance is not proof of delivery. Never match on phone alone."""
+    original = data["result"]
+    key = data.get("ledger_id")
+    if key:
+        try:
+            key = UUID(key)
+        except (TypeError, ValueError, AttributeError):
+            return original
+    if data["channel"] == "sms":
+        if not key:
+            return original
+        query = select(SmsMessage.status).where(
+            SmsMessage.id == key,
+            SmsMessage.direction == "outbound",
+            SmsMessage.context == "field_application_link",
+            SmsMessage.phone_e164 == prospect.phone_normalized,
+        )
+    else:
+        query = select(MessageSend.status).where(
+            MessageSend.context == "field_application_link",
+            MessageSend.channel == "email",
+            MessageSend.direction == "outbound",
+            MessageSend.prospect_id == prospect.id,
+            MessageSend.contact_id == contact.id,
+            MessageSend.owner_user_id == row.actor_id,
+            MessageSend.to_email == prospect.email_normalized,
+        )
+        if key:
+            query = query.where(MessageSend.id == key)
+        elif sum(
+            e.kind == "field_link_requested" and e.metadata_json.get("channel") == "email"
+            for e in history
+        ) != 1:
+            # Before receipt IDs were recorded, only a single unambiguous request is safe.
+            return original
+    states = (await db.scalars(query.limit(2))).all()
+    if len(states) != 1:
+        return original
+    state = states[0]
+    if state in {"bounced", "complained", "blocked", "failed", "undelivered", "rejected"}:
+        return "failed"
+    if state == "delivered":
+        return "delivered"
+    return original
+
+
 async def options(db, row, prospect, contact):
     history = (
         await db.scalars(
@@ -107,7 +157,7 @@ async def options(db, row, prospect, contact):
         if data.get("handoff_id") == str(row.id):
             channel = data["channel"]
             if event.kind == "field_link_result":
-                statuses[channel] = data["result"]
+                statuses[channel] = await _receipt_status(db, row, prospect, contact, data, history)
             else:
                 statuses.setdefault(channel, "pending")
     snapshot = row.request_snapshot
@@ -168,6 +218,11 @@ async def deliver(db, user, handoff_id, request, origin):
     }:
         raise HTTPException(503, "Application delivery is unavailable.")
     url = application_url(row, origin)
+    if channel == "sms":
+        try:
+            agent = await load_agent_branding(db, user)
+        except OutreachBlocked as exc:
+            raise HTTPException(409, exc.detail) from exc
     evidence = {"handoff_id": str(row.id), "channel": channel, "contact_id": str(contact.id)}
     # The immutable request snapshot fixes the recipient. Never accept an address or URL from the UI.
     await prospects.add_activity(
@@ -187,26 +242,32 @@ async def deliver(db, user, handoff_id, request, origin):
     )
     es = row.locale == "es"
     title = "Continúe su solicitud" if es else "Continue your application"
-    message = f"Qualified Commercial: {title} {url}"
     await db.commit()
     # A lost provider response leaves a durable pending claim for staff review, never an automatic resend.
     try:
         if channel == "sms":
+            phone = prospects.normalize_phone(agent.phone or "")
+            contact_line = " | ".join(v for v in (phone, agent.display_email) if v)
+            message = f"Qualified Commercial - {agent.display_name}\n{contact_line}\n{title} {url}\n"
             result = await send_sms_checked(
                 db,
                 to_phone=prospect.phone_normalized,
                 context="field_application_link",
                 body=message
-                + (" Responda STOP para cancelar." if es else " Reply STOP to opt out."),
+                + ("Responda STOP para cancelar." if es else "Reply STOP to opt out."),
                 ledger_body="Qualified Commercial · Requested application [link removed]",
             )
         else:
+            subject, text, html = application_email(
+                url, es=es, ultraflex=row.program_key == ULTRAFLEX_PROGRAM_KEY
+            )
             result = await outbox.deliver_email(
                 db,
                 outbox.Draft(
                     to=prospect.email_normalized,
-                    subject=title,
-                    body_text=message,
+                    subject=subject,
+                    body_text=text,
+                    body_html=html,
                     artifact_locale=row.locale,
                     secrets=(str(row.id),),
                 ),
@@ -217,6 +278,13 @@ async def deliver(db, user, handoff_id, request, origin):
                 template_key="field_application_link",
                 durable_handoff=True,
             )
+        receipt_id = (
+            getattr(result, "ledger_id", None)
+            if channel == "sms"
+            else getattr(getattr(result, "row", None), "id", None)
+        )
+        if receipt_id:
+            evidence["ledger_id"] = str(receipt_id)
         status = "accepted" if result.ok else "needs_review"
         await prospects.add_activity(
             db, prospect, user, "field_link_result", metadata={**evidence, "result": status}

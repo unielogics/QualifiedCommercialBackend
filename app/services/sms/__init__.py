@@ -23,7 +23,8 @@ work merged, so each transport has exactly one implementation.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from uuid import UUID
 
 from .optout import is_opted_out, record_opt_out
 
@@ -48,6 +49,7 @@ class SmsResult:
     provider: str
     message_id: str = ""
     detail: str = ""
+    ledger_id: UUID | None = field(default=None, repr=False, compare=False)
 
 
 def _provider():
@@ -233,4 +235,6 @@ async def send_sms_checked(
             # Never replace the true SMS result or lose its ledger row because
             # a secondary operator notification could not be created.
             log.exception("failed to create operator notification for SMS failure")
+    if row is not None and isinstance(result, SmsResult):
+        return replace(result, ledger_id=getattr(row, "id", None))
     return result
