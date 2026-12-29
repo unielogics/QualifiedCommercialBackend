@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass
 from typing import Literal
 
 import httpx
+from pydantic import SecretStr
 
 from app.services.ai import concierge_progress as program
 from app.services.concierge import lead_guidance
@@ -163,13 +165,23 @@ async def choose(
     locale: str,
     intent: str,
     *,
-    api_key: str,
+    api_key: str = "",
+    bearer: SecretStr | None = None,
 ) -> Decision:
     """Rank approved local actions once. No environment credentials, redirects or retries."""
-    if type(api_key) is not str or not api_key:
-        return Decision("", 0, "unavailable")
-    if len(api_key) > 512 or not all("!" <= c <= "~" for c in api_key):
-        return Decision("", 0, "invalid_auth")
+    if bearer is not None:
+        if api_key != "" or not isinstance(bearer, SecretStr):
+            return Decision("", 0, "invalid_auth")
+        token = bearer.get_secret_value()
+        if not re.fullmatch(r"[A-Za-z0-9._~+/-]{1,8192}={0,2}", token):
+            return Decision("", 0, "invalid_auth")
+        auth = {"authorization": "Bearer " + token}
+    else:
+        if type(api_key) is not str or not api_key:
+            return Decision("", 0, "unavailable")
+        if len(api_key) > 512 or not all("!" <= c <= "~" for c in api_key):
+            return Decision("", 0, "invalid_auth")
+        auth = {"x-api-key": api_key}
     try:
         request = _request(progress, locale, intent)
     except (TypeError, ValueError, AttributeError):
@@ -178,7 +190,7 @@ async def choose(
         return Decision("", 0, "fallback")
     body, actions = request
     headers = {
-        "x-api-key": api_key,
+        **auth,
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
         "accept-encoding": "identity",
