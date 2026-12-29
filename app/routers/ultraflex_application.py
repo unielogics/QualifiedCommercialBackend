@@ -7,7 +7,7 @@ import re
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
@@ -822,7 +822,13 @@ async def submit_application(payload: FinalApplication, request: Request, respon
 
     await ingest(db, intake, kind="submission", now=now)
     await db.commit()
-    return {"review": _display_review(case_data(intake), delivery, now), "bank_outcome": outcome}
+    # One transient deduplication value only on the committed transition. Never
+    # store it with a file or regenerate it for a retry, resume or bank review.
+    return {
+        "review": _display_review(case_data(intake), delivery, now),
+        "bank_outcome": outcome,
+        "google_submission_nonce": str(uuid4()),
+    }
 
 
 async def _staff_scope(db, profile_id, *, lock=False):
