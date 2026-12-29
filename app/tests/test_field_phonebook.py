@@ -325,7 +325,14 @@ async def test_application_links_are_independent_scoped_and_once(setup, monkeypa
     assert row["application_url"] in sms.await_args.kwargs["body"]
     assert "https:" not in sms.await_args.kwargs["ledger_body"]
     assert row["application_url"] in mail.await_args.args[1].body_text
-    assert mail.await_args.args[1].to == "avery@example.com"
+    draft = mail.await_args.args[1]
+    assert draft.to == "avery@example.com"
+    assert draft.body_html.count(f'href="{row["application_url"]}"') == 1
+    assert ">Continue your application</a>" in draft.body_html
+    assert "Verify the same email and phone" in draft.body_text
+    assert "Share progress with my representative" in draft.body_html
+    assert "Keep codes and your PIN private" in draft.body_text
+    assert draft.with_social_footer().body_html == draft.body_html
     assert contact.sms_transactional_consented_at is None
     assert not (await client.get(ROOT + "/" + row["id"])).json()["linked"]
     assert not await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake))
@@ -372,6 +379,11 @@ async def test_spanish_link_outbox_and_clock(setup, monkeypatch):  # noqa: F811
         and "/es/" in row["application_url"]
     )
     assert row["application_url"] in email_provider.call_args.kwargs["body_text"]
+    html = email_provider.call_args.kwargs["body_html"]
+    assert html.count(f'href="{row["application_url"]}"') == 1
+    assert ">Continúe su solicitud</a>" in html and "Guardar y continuar" in html
+    assert "EZ Term" in html and "UltraFlex" not in html
+    assert "No comparta códigos" in html and "instagram.com" not in html
     text = (await db.scalars(select(SmsMessage))).one()
     mail = (await db.scalars(select(MessageSend))).one()
     assert text.status == "sent" and "http" not in text.body and row["id"] not in text.body

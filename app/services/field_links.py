@@ -12,6 +12,7 @@ from app.dealer_os.services import prospects
 from app.models.dealer_prospect import DealerProspectActivity
 from app.models.field_desk_handoff import FieldDeskHandoff
 from app.program_display import ULTRAFLEX_PROGRAM_KEY
+from app.services.email.field_application import application_email
 from app.services.messaging import outbox
 from app.services.prospect_outreach import is_suppressed
 from app.services.sms import send_sms_checked
@@ -201,12 +202,16 @@ async def deliver(db, user, handoff_id, request, origin):
                 ledger_body="Qualified Commercial · Requested application [link removed]",
             )
         else:
+            subject, text, html = application_email(
+                url, es=es, ultraflex=row.program_key == ULTRAFLEX_PROGRAM_KEY
+            )
             result = await outbox.deliver_email(
                 db,
                 outbox.Draft(
                     to=prospect.email_normalized,
-                    subject=title,
-                    body_text=message,
+                    subject=subject,
+                    body_text=text,
+                    body_html=html,
                     artifact_locale=row.locale,
                     secrets=(str(row.id),),
                 ),
