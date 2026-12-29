@@ -93,6 +93,7 @@ from app.schemas.prospect_outreach import (
 )
 from app.schemas.settings import ProspectOutreachAISettings
 from app.services.app_settings_lock import lock_app_settings
+from app.services.contact_safety import is_retired_phone
 
 log = logging.getLogger(__name__)
 
@@ -2133,7 +2134,7 @@ async def load_agent_branding(db: AsyncSession, actor: User) -> AgentBranding:
     return AgentBranding(
         display_name=name,
         title=title or None,
-        phone=phone or None,
+        phone=None if is_retired_phone(phone) else (phone or None),
         display_email=display_email,
         from_name=from_name,
         envelope_from_email=envelope_from,

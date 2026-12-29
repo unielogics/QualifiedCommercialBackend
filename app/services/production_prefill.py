@@ -30,6 +30,7 @@ from app.models.referral_partner_company import ReferralPartnerCompany
 from app.models.user import User
 from app.services import application_profiles as profiles
 from app.services import production_arrangement as pa
+from app.services.contact_safety import is_retired_phone
 from app.services.extracted_facts import canonical_field_key
 from app.services.funding_requests import current_for_profile, intake_requested_amount
 
@@ -338,7 +339,9 @@ async def build_prefill(db: AsyncSession, profile: ApplicationProfile, actor: Us
         out.put("rm_email", _text(getattr(actor, "email", None)), "user")
         # Set up once on the person, reused on every package they open: the
         # phone Schedule 2 prints, and the id the signature on file is matched by.
-        out.put("rm_phone", _text(getattr(actor, "phone", None)), "user")
+        phone = _text(getattr(actor, "phone", None))
+        if not is_retired_phone(phone):
+            out.put("rm_phone", phone, "user")
         out.put("rm_user_id", _text(str(getattr(actor, "id", "") or "")), "user")
         # The employer is the manager's linked business relationship profile
         # (the house for internal staff, which is the constant below anyway).

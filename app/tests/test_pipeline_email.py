@@ -1,6 +1,6 @@
 """Synthetic follow-up fixtures. These tests render locally and never call a provider."""
 
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 from bs4 import BeautifulSoup
@@ -88,15 +88,15 @@ def test_complete_sequence_and_accessible_alternatives(locale, kind):
         assert draft.reply_to in draft.body_text
         reply = urlsplit(mail)
         assert reply.scheme == "mailto" and unquote(reply.path) == draft.reply_to
-        assert parse_qs(reply.query) == {"subject": ["Re: " + draft.subject]}
-        assert chat.startswith("https://wa.me/12025550123?text=") and chat in draft.body_text
+        assert not reply.query
+        assert chat == "https://wa.me/12025550123" and chat in draft.body_text
         assert stop == _STOP and stop in draft.body_text
         redacted, _ = mask_all(draft.body_text, draft.body_html, known=draft.secrets)
         for text in redacted:
             assert "preview" not in text and "/pipeline-follow-up/stop?token=" in text
 
 
-def test_text_and_attributes_are_escaped_without_losing_accents_or_link_parameters():
+def test_text_and_attributes_are_escaped_without_losing_accents_or_retaining_prefills():
     label = 'José & María "North" <script>text</script>'
     address = '12 "Example" Plaza\nSuite 2 & 3, <Miami>, FL'
     chat = "https://wa.me/12025550123?text=Hola%20%26%20gracias&app_absent=0"
@@ -106,8 +106,22 @@ def test_text_and_attributes_are_escaped_without_losing_accents_or_link_paramete
     assert label in doc.body.get_text() and label in draft.body_text
     assert label not in draft.subject and label not in draft.body_html
     assert "Suite 2 & 3, <Miami>" in doc.body.get_text()
-    assert "&amp;app_absent=0" in draft.body_html
-    assert chat in (a["href"] for a in doc.body.find_all("a"))
+    assert "app_absent" not in draft.body_html and "?text=" not in draft.body_text
+    assert "https://wa.me/12025550123" in (a["href"] for a in doc.body.find_all("a"))
+
+
+@pytest.mark.parametrize("locale", ("en", "es"))
+@pytest.mark.parametrize("chat", [None, "https://wa.me/18623841951?text=private", "https://wa.me/8623841951/"])
+def test_absent_or_retired_contact_falls_back_to_support_without_prefill(locale, chat):
+    support = "support@qualifiedcommercial.com"
+    draft = sample(locale=locale, whatsapp_url=chat, reply_to=support)
+    links = BeautifulSoup(draft.body_html, "html.parser").select("a")
+    assert [a["href"] for a in links] == [f"mailto:{support}", _STOP]
+    for body in (draft.body_text, draft.body_html):
+        assert support in body and _STOP in body
+        assert "WhatsApp" not in body and "wa.me" not in body and "1951" not in body
+        assert ("por correo" if locale == "es" else "Email support") in body
+    assert draft.headers["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
 
 
 @pytest.mark.parametrize(

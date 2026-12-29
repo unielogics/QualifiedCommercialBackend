@@ -61,6 +61,7 @@ from app.services import (
 from app.services import merchant_processing as merchant_offers
 from app.services.application_terms_pdf import filename_for as application_terms_filename
 from app.services.application_terms_pdf import render_terms_pdf
+from app.services.contact_safety import is_retired_phone, support_copy
 from app.services.merchant_offer_pdf import filename_for as merchant_offer_filename
 from app.services.merchant_offer_pdf import render_merchant_offer_pdf
 from app.services.messaging import outbox
@@ -1075,8 +1076,10 @@ def _render_footer(template: str, user: User) -> str:
         "email": (getattr(user, "email", "") or "").strip(),
         "phone": (getattr(user, "phone", "") or "").strip(),
     }
+    if is_retired_phone(values["phone"]):
+        values["phone"] = ""
     lines: list[str] = []
-    for line in template.splitlines():
+    for line in support_copy(template).splitlines():
         used = [key for key in values if "{" + key + "}" in line]
         if used and not any(values[key] for key in used):
             continue

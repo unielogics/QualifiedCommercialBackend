@@ -39,6 +39,7 @@ from app.services import (
     loan_servicing_payments as servicing,
 )
 from app.services.application_offer_deliveries import snapshot_bytes
+from app.services.contact_safety import SUPPORT_EMAIL, is_retired_phone
 from app.services.servicing_portfolio import _term_sheet, facility_identities
 
 
@@ -206,6 +207,8 @@ async def ledger(db, facility):
 async def detail(db, facility, user):
     (identity,) = await identities(db, [facility])
     settings = get_settings()
+    phone = (settings.loan_portal_support_phone or "").strip()
+    email = (settings.loan_portal_support_email or "").strip()
     docs = await documents(db, facility)
     return {
         **identity,
@@ -226,8 +229,8 @@ async def detail(db, facility, user):
                     LoanSupportMessage.seen_at.is_(None),
                 )
             ),
-            "phone": settings.loan_portal_support_phone,
-            "email": settings.loan_portal_support_email,
+            "phone": phone if phone and not is_retired_phone(phone) else None,
+            "email": email if email and not is_retired_phone(email) else SUPPORT_EMAIL,
         },
         "preferences": await preferences(db, facility, user),
     }

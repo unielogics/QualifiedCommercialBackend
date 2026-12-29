@@ -9,6 +9,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import fitz
+from pydantic import ValidationError
+
+from app.schemas.settings import BlueprintBrandingSettings
 
 NAVY = (0.043, 0.114, 0.227)
 TEAL = (0.055, 0.38, 0.36)
@@ -17,15 +20,18 @@ MUTED = (0.39, 0.43, 0.46)
 LINE = (0.83, 0.86, 0.85)
 GOLD = (0.63, 0.52, 0.34)
 # Increment for any personalized PDF template, layout or copy release.
-PDF_TEMPLATE_VERSION = 2
+PDF_TEMPLATE_VERSION = 3
 
-DEFAULT_BRANDING = {
-    "company_name": "Qualified Commercial LLC",
-    "address_line1": "275 Huyler St",
-    "address_line2": "Hackensack, NJ 07606",
-    "support_email": "support@qualifiedcommercial.com",
-    "support_phone": "+18623841951",
-}
+DEFAULT_BRANDING = BlueprintBrandingSettings().model_dump(mode="json")
+
+
+def public_branding(raw: object) -> dict:
+    """Project current support details even when a queued job holds an older snapshot."""
+    try:
+        brand = BlueprintBrandingSettings.model_validate(raw or {})
+    except ValidationError:
+        return DEFAULT_BRANDING.copy()
+    return brand.model_dump(mode="json")
 
 
 def money(value):
@@ -53,7 +59,7 @@ def _logo_pdf():
 class Brief:
     def __init__(self, locale="en", branding=None, date="", reference=""):
         self.es = locale == "es"
-        self.brand = {**DEFAULT_BRANDING, **(branding or {})}
+        self.brand = public_branding(branding)
         self.date = date
         self.reference = reference
         self.doc = fitz.open()
@@ -77,10 +83,8 @@ class Brief:
             fontsize=6.8,
             color=MUTED,
         )
-        phone = str(self.brand.get("support_phone") or "")
-        if phone == "+18623841951":
-            phone = "(862) 384-1951"
-        phone_line = (self.t("Text / WhatsApp: ", "SMS / WhatsApp: ") + phone) if phone else ""
+        phone = self.brand["support_phone"]
+        phone_line = (self.t("Phone ", "Teléfono ") + phone) if phone else ""
         contact = [
             phone_line,
             self.brand.get("support_email"),
@@ -243,7 +247,7 @@ class Editorial:
 
     def __init__(self, locale, branding, date, reference):
         self.es = locale == "es"
-        self.brand = {**DEFAULT_BRANDING, **(branding or {})}
+        self.brand = public_branding(branding)
         self.date, self.reference = date, reference
         self.doc = fitz.open()
         self.logo = fitz.open(stream=_logo_pdf(), filetype="pdf")
@@ -392,9 +396,8 @@ class Editorial:
 
     def finish(self, *, sample=False):
         total = len(self.doc)
-        phone = str(self.brand.get("support_phone") or "")
-        phone = "(862) 384-1951" if phone == "+18623841951" else phone
-        text_label = self.t("Text / WhatsApp", "SMS / WhatsApp")
+        phone = self.brand["support_phone"]
+        text_label = self.t("Phone", "Teléfono")
         contact = " | ".join(filter(None, [f"{text_label} {phone}" if phone else "", self.brand.get("support_email")]))
         address = ", ".join(filter(None, [self.brand.get("address_line1"), self.brand.get("address_line2")]))
         edition = self.t("Fictional sample | Illustrative figures", "Ejemplo ficticio | Cifras ilustrativas") if sample else self.t(

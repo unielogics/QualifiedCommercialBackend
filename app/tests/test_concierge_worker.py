@@ -349,6 +349,12 @@ async def test_transport_requires_exact_verified_sender_and_explicit_channel(mon
     assert not transport.whatsapp_ready(now=now, last_customer_whatsapp=now - timedelta(hours=24))
     assert not transport.whatsapp_ready(now=now, last_customer_whatsapp=now - SECOND)
     assert not transport.choose(preferences(sms=False, whatsapp=True), now)
+    # A stale approval flag must never reactivate the former business line.
+    assert not transport.choose(preferences(whatsapp=True), now)
+    assert (await transport.send(None, channel="sms", draft=None, intake=None, text="", key=uuid4())).status == "blocked"
+    # Exercise all original guards independently using a synthetic sender.
+    monkeypatch.setattr(channels, "BUSINESS_LINE", "+12025550101")
+    cfg.twilio_from_number = channels.BUSINESS_LINE
     assert transport.choose(preferences(whatsapp=True), now) == "sms"
     assert transport.availability()["call"] == "blocked"
     for key, value in (

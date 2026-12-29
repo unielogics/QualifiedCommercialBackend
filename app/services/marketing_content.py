@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import tinycss2
 
+from app.services.contact_safety import SUPPORT_EMAIL, is_retired_chat, support_copy
 from app.services.email import design
 from app.services.email.social_footer import with_social_footer
 
@@ -176,7 +177,7 @@ class _Fragment(HTMLParser):
         self.context = context
         self.markup: list[str] = []
         self.plain: list[str] = []
-        self.stack: list[tuple[str, str]] = []
+        self.stack: list[tuple[str, str, int, int]] = []
         self.in_head = False
         self.in_style = False
         self.style_media = ""
@@ -208,7 +209,7 @@ class _Fragment(HTMLParser):
             ):
                 safe[key] = _web_url(val)
             elif key in {"alt", "title"}:
-                safe[key] = _merge(val, self.context)
+                safe[key] = _merge(support_copy(val), self.context)
             elif key in {"width", "height", "cellpadding", "cellspacing", "border", "colspan", "rowspan"} and re.fullmatch(r"\d{1,4}%?", val):
                 safe[key] = val
             elif key in {"align", "valign", "bgcolor", "dir", "lang", "role"} and re.fullmatch(r"[\w#-]{1,40}", val):
@@ -224,11 +225,13 @@ class _Fragment(HTMLParser):
             safe["class"] = "qc-mail-body " + safe.get("class", "")
             self.has_body = True
         if "href" in safe:
+            if is_retired_chat(safe["href"]):
+                safe = {"href": design.SUPPORT_URL}
             safe["rel"] = "noopener noreferrer"
         attrs_html = "".join(f' {k}="{html.escape(v, quote=True)}"' for k, v in safe.items())
         self.markup.append(f"<{'div' if tag == 'body' else tag}{attrs_html}>")
         if tag not in _VOID:
-            self.stack.append((tag, safe.get("href", "")))
+            self.stack.append((tag, safe.get("href", ""), len(self.markup), len(self.plain)))
         if tag in _BLOCKS or tag == "hr":
             self.plain.append("\n\n")
         elif tag == "li":
@@ -254,7 +257,12 @@ class _Fragment(HTMLParser):
             return
         if not self.stack or self.stack[-1][0] != tag:
             raise ValueError("Check that the HTML tags are closed in the order they were opened.")
-        _, href = self.stack.pop()
+        _, href, markup_index, plain_index = self.stack.pop()
+        if href == design.SUPPORT_URL:
+            # Replace the old button label and icon too, even if styled/nested.
+            self.markup[markup_index:] = [SUPPORT_EMAIL]
+            self.plain[plain_index:] = [SUPPORT_EMAIL]
+            href = ""
         self.markup.append(f"</{'div' if tag == 'body' else tag}>")
         if href:
             self.plain.append(f" ({href})")
@@ -270,7 +278,7 @@ class _Fragment(HTMLParser):
             elif _MEDIA.fullmatch(self.style_media):
                 self.stylesheets.append(f"@media {self.style_media}{{{css}}}")
         elif not self.in_head:
-            value = _merge(data, self.context)
+            value = _merge(support_copy(data), self.context)
             self.markup.append(html.escape(value))
             self.plain.append(re.sub(r"\s+", " ", value))
 
@@ -304,10 +312,10 @@ class RenderedMessage:
 def _content(subject, body, body_html, context):
     if not subject.strip() or re.search(r"[\x00-\x1f\x7f]", subject):
         raise ValueError("Enter a single-line email subject.")
-    subject = _merge(subject, context)
+    subject = _merge(support_copy(subject), context)
     if not subject.strip() or re.search(r"[\x00-\x1f\x7f]", subject):
         raise ValueError("Personalization must produce a nonempty, single-line subject.")
-    text = _merge(body or "", context).strip()
+    text = _merge(support_copy(body or ""), context).strip()
     styles = ""
     if body_html and body_html.strip():
         fragment = _Fragment(context)
@@ -338,10 +346,9 @@ def render_message(*, subject: str, body: str, body_html: str | None = None,
         # Keep operator CSS scoped to their own template, outside the brand and opt-out.
         content = f'<div class="qc-mail-template">{markup}</div>'
     else:
-        chat = "Escríbanos por WhatsApp" if locale == "es" else "Chat on WhatsApp"
         content = f'<div style="font:16px/25px Arial,Helvetica,sans-serif">{markup}</div>'
-        content += design.button(chat, design.WHATSAPP_URL)
-        text += f"\n\n{chat}\n{design.WHATSAPP_URL}"
+        content += design.button(design.support_label(locale), design.SUPPORT_URL)
+        text += f"\n\n{design.support_label(locale)}\n{SUPPORT_EMAIL}"
     text += f"\n\nQualified Commercial · {mailing_address}\n{unsub}: {unsubscribe_url}"
     markup = design.render(
         subject, content + design.legal(mailing_address, unsubscribe_url, unsub), locale=locale,

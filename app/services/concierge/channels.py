@@ -6,6 +6,7 @@ from typing import Literal
 
 from app.config import get_settings
 from app.dealer_os.services import sms_provider
+from app.services.contact_safety import is_retired_phone
 from app.services.sms import send_sms_checked
 
 BUSINESS_LINE = "+18623841951"
@@ -27,6 +28,7 @@ class Channels:
             and cfg.concierge_sms_1951_approved
             and cfg.sms_provider == "twilio"
             and cfg.twilio_from_number == BUSINESS_LINE
+            and not is_retired_phone(cfg.twilio_from_number)
             and not cfg.twilio_messaging_service_sid
             and cfg.twilio_validate_signatures
             and cfg.public_api_url

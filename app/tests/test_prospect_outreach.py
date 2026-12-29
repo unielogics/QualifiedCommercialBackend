@@ -371,7 +371,10 @@ async def test_agent_branding_uses_canonical_user_identity_not_self_service_prof
     assert "Another Agent" not in branding.signature
     assert "victim@qualifiedcommercial.com" not in branding.signature
     assert branding.title == "Automotive Specialist"
-    assert branding.phone == "+18623841951"
+    assert branding.phone is None
+    assert "1951" not in branding.signature
+    profile.phone = "+12025550123"
+    assert (await outreach.load_agent_branding(db, actor)).phone == profile.phone
     assert branding.envelope_from_email == "no-reply@qualifiedcommercial.com"
     assert branding.reply_contact_email == "support@qualifiedcommercial.com"
 

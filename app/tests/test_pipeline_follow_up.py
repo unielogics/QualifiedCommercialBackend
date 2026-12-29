@@ -3,9 +3,9 @@
 from datetime import UTC, datetime, timedelta
 from email import policy
 from email.parser import BytesParser
+from html import unescape
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from urllib.parse import unquote
 from uuid import uuid4
 
 import boto3
@@ -190,8 +190,9 @@ async def test_contact_and_mime_end_to_end(desk):
     assert message["Subject"].endswith(preview["reference"])
     for body in ("plain", "html"):
         value = message.get_body(preferencelist=(body,)).get_content()
-        assert "https://wa.me/18623841951?text=" in value
-        assert "R&D Supply" in unquote(value) and preview["reference"] in unquote(value)
+        assert "support@qualifiedcommercial.com" in value and "wa.me" not in value
+        assert "WhatsApp" not in value and "?subject=" not in value
+        assert "R&D Supply" in unescape(value) and preview["reference"] in value
         assert str(i.id) not in value and "instagram.com" not in value
     assert service.stop_token(seq.id) in str(message["List-Unsubscribe"])
     assert message["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
@@ -206,6 +207,16 @@ async def test_contact_and_mime_end_to_end(desk):
     assert len(await rows(MessageSend)) == 3
     (seq,) = await rows(Follow)
     assert seq.status == "completed" and seq.sent_count == 3 and seq.next_at is None
+
+
+@pytest.mark.parametrize(
+    ("saved", "expected"),
+    [("+1 (862) 384-1951", None), ("8623841951", None), (None, None), ("", None),
+     ("+1 (202) 555-1951", "12025551951")],
+)
+async def test_saved_branding_keeps_only_valid_nonretired_chat_numbers(saved, expected):
+    db = SimpleNamespace(scalar=AsyncMock(return_value={"blueprint_branding": {"support_phone": saved}}))
+    assert await service.phone(db) == expected
 
 
 async def test_sign_up_completion_uses_new_copy_not_new_sequence(desk):
