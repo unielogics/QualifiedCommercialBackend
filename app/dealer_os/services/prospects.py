@@ -380,6 +380,11 @@ def prospect_access_filter(user: User):
         return True
     if not is_rep(user):
         return False
+    return personal_prospect_filter(user)
+
+
+def personal_prospect_filter(user: User):
+    """The person's own and explicitly assigned contacts, even for a team viewer."""
     return or_(
         DealerProspect.owner_user_id == user.id,
         exists(
