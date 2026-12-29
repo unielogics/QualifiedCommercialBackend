@@ -15,7 +15,7 @@ import logging
 import httpx
 
 from app.config import get_settings
-from app.enums import Role
+from app.enums import ProductAccountType, Role
 
 log = logging.getLogger(__name__)
 
@@ -64,6 +64,14 @@ async def invite_user(
     if account_types is not None:
         public_metadata["account_types"] = sorted(set(account_types))
         public_metadata["account_status"] = account_status
+        # Presentation only. Access is still checked against each local grant.
+        if (
+            role in (Role.CLIENT, Role.DEALER)
+            and account_status == "active"
+            and ProductAccountType.LOANS.value in account_types
+            and settings.loan_portal_enabled
+        ):
+            public_metadata["loan_portal_invite"] = True
     payload: dict = {
         "email_address": email,
         "public_metadata": public_metadata,
