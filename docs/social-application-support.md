@@ -89,16 +89,9 @@ Compare the complete message to the local catalog again at the transport.
   per rolling 24 hours and only after confirmed acceptance of the prior
   turn. Single-recipient pilots retain the one-answer limit. Replays,
   unresolved responses and staff ownership cannot trigger another reply.
-- `CONCIERGE_SOCIAL_INBOUND_AFTER_HOURS` defaults off. Enabling it
-  permits only inbound Messenger and Instagram requests allowed by the
-  firm's policy. A missing, ambiguous or invalid policy blocks the
-  exception. Staff coverage, other channels, reminders and the lifetime
-  of a channel clearance stay unchanged. Test a signed overnight request,
-  an expired clearance and a staff takeover before relying on this setting.
-- Verify [workload identity and Max credit limits](application-concierge.md#max-credits-and-ec2-workload-identity)
-  before either model path is enabled. Confirm the owner's 20% remaining
-  warning with fictional usage. Disable dialogue and after-hours coverage
-  to revert these options. Switch the channel off to halt replies entirely.
+- Disable dialogue to revert to one locally composed public reply per
+  day. Switch the channel off to halt replies entirely. See the release
+  checks below for the separate coverage and credit controls.
 
 ### Channel clearance
 
@@ -113,6 +106,13 @@ ID for the Instagram asset. Prepare one authorized test contact using
 `social_scope.file_digest` offline. Never auto-enroll an event, export
 identifiers or record these values in logs. The pilot expires with the
 channel check. Keep the provider limited to a test role throughout.
+
+An authorized sender can request the public Playbook before linking a
+file. The pilot still requires both digests. With dialogue off, the first
+eligible English PLAYBOOK request uses fixed copy and the public guide
+link. It makes no model request and reads no application. Further public
+requests within the pilot cannot trigger a second answer. A file-specific
+request still requires a verified link to the exact authorized test intake.
 
 Do not enable customer scope until proof of the authorized pilot, explicit
 customer activation approval, verified costs and platform review. The

@@ -211,7 +211,7 @@ def render_public(intent: PublicIntent, locale: Locale) -> str:
         return (
             "¡Claro! Soy el asistente de IA de Qualified Commercial. Aquí tienes el Funding Playbook."
             if es
-            else "Of course! I’m Qualified Commercial’s AI assistant. Here’s the Funding Playbook."
+            else "I’m Qualified Commercial’s AI assistant. Here’s the Funding Playbook you asked for."
         ) + f" https://www.qualifiedcommercial.com{prefix}/funding-playbook"
     return (
         "Soy el asistente de IA de Qualified Commercial. "
