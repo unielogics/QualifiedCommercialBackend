@@ -8,7 +8,7 @@ import asyncio
 import logging
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import or_, select, update
@@ -61,10 +61,10 @@ def _valid_content(row: LeadAlertDelivery) -> bool:
         return False
 
 
-def _daily_summary(body: str, destination: str) -> str:
+def _daily_report(body: str):
     # Pending deliveries store the bell's exact snapshot. Never re-query today's
     # counters for a delayed email or guess at the fields of an older snapshot.
-    report = re.fullmatch(
+    return re.fullmatch(
         r"(?P<window>[^\n]+)\n"
         r"New files (?P<files>[0-9]+) · Contact requests without files (?P<contacts>[0-9]+)\n"
         r"Of the new files, (?P<playbook>[0-9]+) Playbook signups and (?P<flex>[0-9]+) UltraFlex starts\n"
@@ -74,6 +74,10 @@ def _daily_summary(body: str, destination: str) -> str:
         r"Uploads (?P<uploads>[0-9]+) · Client chats (?P<chats>[0-9]+) · Bookings (?P<bookings>[0-9]+)",
         body,
     )
+
+
+def _daily_summary(body: str, destination: str, details: str = "") -> str:
+    report = _daily_report(body)
     action = design.button("View lead activity", destination)
     if not report:
         return "".join(design.paragraph(line) for line in body.splitlines()) + action
@@ -91,6 +95,7 @@ def _daily_summary(body: str, destination: str) -> str:
     )
     return (
         design.paragraph(report["window"])
+        + details
         + '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" '
         + f'style="table-layout:fixed;border-collapse:collapse;margin-bottom:18px"><tr>{tiles}</tr></table>'
         + action
@@ -117,11 +122,11 @@ def _daily_summary(body: str, destination: str) -> str:
     )
 
 
-def _alert_html(row: LeadAlertDelivery, subject: str, destination: str) -> str:
+def _alert_html(row: LeadAlertDelivery, subject: str, destination: str, details: str = "") -> str:
     recorded = local_stamp(row.created_at, fmt="%b %-d, %Y at %-I:%M %p")
     if row.kind == "daily":
         title = "Daily activity"
-        summary = _daily_summary(row.body, destination)
+        summary = _daily_summary(row.body, destination, details)
         preheader = " · ".join(row.body.splitlines()[:2])
     else:
         event = re.fullmatch(
@@ -146,7 +151,7 @@ def _alert_html(row: LeadAlertDelivery, subject: str, destination: str) -> str:
     )
 
 
-def _draft(recipient: str, row: LeadAlertDelivery) -> outbox.Draft | None:
+def _draft(recipient: str, row: LeadAlertDelivery, details: tuple[str, str] = ("", "")) -> outbox.Draft | None:
     origin = get_settings().frontend_app_url.removesuffix("/")
     if not re.fullmatch(r"https://[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*(?::[0-9]{1,5})?", origin):
         return None
@@ -155,14 +160,19 @@ def _draft(recipient: str, row: LeadAlertDelivery) -> outbox.Draft | None:
         when = when.replace(tzinfo=UTC)
     subject = f"[Qualified Commercial] {row.title}"
     destination = origin + row.deep_link
+    body = row.body
+    if row.kind == "daily" and details[1]:
+        # Leave the first two aggregate lines in front of the plain-text preview.
+        window, totals, metrics = body.split("\n", 2)
+        body = f"{window}\n{totals}\n\n{details[1]}\n\nActivity totals\n{metrics}"
     return outbox.Draft(
         to=recipient,
         subject=subject,
         body_text=(
-            f"{row.body}\n\nRecorded {when.astimezone(UTC):%Y-%m-%d %H:%M UTC}"
+            f"{body}\n\nRecorded {when.astimezone(UTC):%Y-%m-%d %H:%M UTC}"
             f"\n\nOpen in Qualified Commercial\n{destination}"
         ),
-        body_html=_alert_html(row, subject, destination),
+        body_html=_alert_html(row, subject, destination, details[0]),
     )
 
 
@@ -343,6 +353,37 @@ async def _finish(
         ledger.status, ledger.detail = "uncertain", "delivery_unconfirmed"
 
 
+async def _daily_draft(db: AsyncSession, row: LeadAlertDelivery, aggregate: outbox.Draft) -> outbox.Draft:
+    from app.services import lead_alerts, lead_digest
+
+    # Resolve only the exact period captured by the producer, even on a later
+    # retry or after a preference edit. Older message formats stay aggregate.
+    origin = get_settings().frontend_app_url.removesuffix("/")
+    report = _daily_report(row.body)
+    if (origin != lead_digest.STAFF_ORIGIN or not report or not _valid_content(row)
+            or not re.fullmatch(r"daily:\d{4}-\d{2}-\d{2}", row.event_key)):
+        return aggregate
+    try:
+        day = date.fromisoformat(row.event_key[6:])
+    except ValueError:
+        return aggregate
+    for cutoff in (18, 0):
+        _, start, end = lead_alerts.report_window(day, cutoff)
+        if report["window"] != lead_alerts.window_label(start, end):
+            continue
+        created = row.created_at
+        if not created.tzinfo:
+            created = created.replace(tzinfo=UTC)
+        if not end <= created < end + timedelta(days=2):
+            return aggregate
+        total = sum(int(report[key]) for key in ("files", "contacts", "applications"))
+        rows = await lead_digest.daily_rows(db, start, end, owner_id=row.user_id)
+        older = await lead_digest.older_pending(db, owner_id=row.user_id, start=start)
+        details = lead_digest.render(rows, origin, total, now=_now(), older=older)
+        return _draft(aggregate.to, row, details) or aggregate
+    return aggregate
+
+
 async def _handoff(db: AsyncSession, attempt: _Attempt) -> None:
     row = await db.get(LeadAlertDelivery, attempt.delivery_id, with_for_update=True)
     ledger = await db.get(MessageSend, attempt.ledger_id, with_for_update=True)
@@ -362,7 +403,15 @@ async def _handoff(db: AsyncSession, attempt: _Attempt) -> None:
         row.email_state = "skipped"
         ledger.status, ledger.detail = "blocked", "recipient_ineligible"
         return
-    result = await _send(attempt.draft)
+    # Keep named details out of the durable notification, push and audit copy.
+    draft = attempt.draft
+    if row.kind == "daily":
+        try:
+            async with db.begin_nested():
+                draft = await _daily_draft(db, row, draft)
+        except Exception as exc:
+            log.warning("Daily report using aggregate only error=%s", type(exc).__name__)
+    result = await _send(draft)
     await _finish(db, row, ledger, result, _now())
 
 
