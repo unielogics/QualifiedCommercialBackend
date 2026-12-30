@@ -11,10 +11,10 @@ from app.services.concierge import automatic_consent, followup, followup_log, st
 from app.services.concierge.channels import Outcome
 from app.services.sms.optout import record_opt_out
 from app.tests.test_concierge_api import HELP, STAFF
+from app.tests.test_concierge_api import database as database
 from app.tests.test_concierge_api import room as room
 from app.tests.test_lead_response import URL
 from app.tests.test_lead_response import duty as duty
-from app.tests.test_ultraflex_sessions import database as database
 from app.tests.test_ultraflex_sessions import staged_app as staged_app
 from app.tests.test_ultraflex_sessions import verify
 

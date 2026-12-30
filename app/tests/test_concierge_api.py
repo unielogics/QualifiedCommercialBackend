@@ -1,6 +1,9 @@
 """Exercise the customer and operator entry points against synthetic files only."""
 
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -22,13 +25,39 @@ from app.tests.test_ultraflex_sessions import (
     PIN,
     URL,
     browser,
-    database,  # noqa: F401
     staged_app,  # noqa: F401
     verify,
 )
 
 HELP = URL + "/concierge"
 STAFF = "/api/v1/communications/concierge"
+_SCHEMA = pytest.StashKey[Path]()
+
+
+@pytest.fixture(scope="session")
+def database(request, tmp_path_factory):
+    """Share only the empty schema file. Each staged application still copies it."""
+    # Building the SQLite schema clones the complete ORM metadata graph. The
+    # graph survives engine disposal. Build it once in a short-lived process
+    # so it cannot accumulate in the runner alongside active async sessions.
+    stash = request.session.stash
+    if _SCHEMA not in stash:
+        path = tmp_path_factory.mktemp("concierge") / "template.db"
+        subprocess.run(
+            [
+                sys.executable, "-B", "-c",
+                "import asyncio, pathlib, sys; "
+                "from app.tests._sqlite_schema import _create_schema; "
+                "asyncio.run(_create_schema(pathlib.Path(sys.argv[1])))",
+                str(path),
+            ],
+            cwd=Path(__file__).resolve().parents[2],
+            check=True,
+            timeout=120,
+        )
+        assert path.stat().st_size > 0
+        stash[_SCHEMA] = path
+    return stash[_SCHEMA]
 
 
 @pytest.fixture
@@ -41,7 +70,7 @@ async def room(staged_app, monkeypatch):  # noqa: F811
     db.add(operator)
     await db.commit()
     actor = SimpleNamespace(id=operator.id, role=Role.LOAN_EXEC, account_status="active")
-    app.dependency_overrides[get_current_user] = lambda: actor
+    monkeypatch.setitem(app.dependency_overrides, get_current_user, lambda: actor)
     async with browser(app) as client:
         assert (await client.get(HELP)).status_code == 401
         started = await client.post(URL + "/start", json=START)

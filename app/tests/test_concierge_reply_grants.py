@@ -11,8 +11,8 @@ from app.models.concierge import Conversation, Event
 from app.models.user import User
 from app.services.concierge import automatic_consent, channels, followup, state, worker
 from app.tests.test_concierge_api import HELP, choices
+from app.tests.test_concierge_api import database as database
 from app.tests.test_concierge_api import room as room
-from app.tests.test_ultraflex_sessions import database as database
 from app.tests.test_ultraflex_sessions import staged_app as staged_app
 
 

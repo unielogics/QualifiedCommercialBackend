@@ -14,8 +14,8 @@ from app.services.communication_scope import canonical_phone
 from app.services.concierge import automatic_consent as consent
 from app.services.concierge import state
 from app.services.sms.optout import record_opt_out
+from app.tests.test_concierge_api import database as database
 from app.tests.test_ultraflex_sessions import PIN, URL, browser, start, verify
-from app.tests.test_ultraflex_sessions import database as database
 from app.tests.test_ultraflex_sessions import staged_app as staged_app
 
 
