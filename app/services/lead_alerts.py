@@ -310,6 +310,14 @@ def report_window(day: date, hour: int) -> tuple[datetime, datetime, datetime]:
     return _utc(due), _utc(end - timedelta(days=1)), _utc(end)
 
 
+def window_label(start: datetime, end: datetime) -> str:
+    return (
+        local_stamp(start, ET, fmt="%b %-d, %-I %p", label=False)
+        + " – "
+        + local_stamp(end, ET, fmt="%b %-d, %-I %p")
+    )
+
+
 async def _daily(db: AsyncSession, pref: Preference, now: datetime) -> None:
     from app.services.lead_activity_counts import daily_counts
 
@@ -326,11 +334,7 @@ async def _daily(db: AsyncSession, pref: Preference, now: datetime) -> None:
     ):
         return
     totals = await daily_counts(db, starts_at=start, ends_before=end)
-    label = (
-        local_stamp(start, ET, fmt="%b %-d, %-I %p", label=False)
-        + " – "
-        + local_stamp(end, ET, fmt="%b %-d, %-I %p")
-    )
+    label = window_label(start, end)
     body = (
         f"{label}\n"
         f"New files {totals['new_files']} · Contact requests without files {totals['contact_requests']}\n"

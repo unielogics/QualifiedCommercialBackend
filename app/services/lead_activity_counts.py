@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import String, and_, cast, func, select, union
+from sqlalchemy import String, and_, cast, func, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.activity import Activity
@@ -66,8 +66,8 @@ def contact_request_filter(ends_before: datetime):
     )
 
 
-def _submission_ids(start: datetime, end: datetime):
-    """UNION by file, including repeat submits and overlapping evidence only once.
+def submission_events(start: datetime, end: datetime):
+    """First documented submission in this window per file, across all evidence.
 
     Room updates log a durable intake target, even on files opened much earlier.
     The legacy small-business form creates the request on submission. Omit
@@ -81,26 +81,26 @@ def _submission_ids(start: datetime, end: datetime):
 
     log = BucketActivityLog
     intake_id = Activity.payload["intake_id"].as_string()
-    return union(
-        select(key(log.target_id)).where(
+    events = union_all(
+        select(key(log.target_id), log.created_at.label("submitted_at")).where(
             log.action == "application.submitted.application_room",
             log.target_type == "intake",
             log.target_id != "",
             log.created_at >= start,
             log.created_at < end,
         ),
-        select(key(UltraFlexDraft.intake_id)).where(
+        select(key(UltraFlexDraft.intake_id), UltraFlexDraft.submitted_at).where(
             UltraFlexDraft.intake_id.is_not(None),
             UltraFlexDraft.submitted_at >= start,
             UltraFlexDraft.submitted_at < end,
         ),
-        select(key(intake_id)).where(
+        select(key(intake_id), Activity.occurred_at).where(
             Activity.kind.in_(("merchant.application_submitted", "small_business_loan.requested")),
             intake_id != "",
             Activity.occurred_at >= start,
             Activity.occurred_at < end,
         ),
-        select(key(ApplicationProfile.intake_id))
+        select(key(ApplicationProfile.intake_id), ClientFormVersion.created_at)
         .join(ClientFormVersion, ClientFormVersion.profile_id == ApplicationProfile.id)
         .where(
             ApplicationProfile.intake_id.is_not(None),
@@ -109,6 +109,9 @@ def _submission_ids(start: datetime, end: datetime):
             ClientFormVersion.created_at < end,
         ),
     ).subquery()
+    return select(
+        events.c.intake_id, func.min(events.c.submitted_at).label("submitted_at")
+    ).group_by(events.c.intake_id).subquery()
 
 
 async def daily_counts(
@@ -153,7 +156,7 @@ async def daily_counts(
             count_rows(Activity, Activity.occurred_at >= start, contact_request_filter(end)).label(
                 "contact_requests"
             ),
-            count_rows(_submission_ids(start, end)).label("submissions"),
+            count_rows(submission_events(start, end)).label("submissions"),
             count_rows(
                 funding,
                 during(funding.confirmed_at),

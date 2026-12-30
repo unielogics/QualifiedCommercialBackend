@@ -413,3 +413,127 @@ async def test_invalid_dashboard_origin_keeps_private_bell_and_holds_email(desk)
     await scheduler.job_working_capital_alerts()
     assert len(await _rows(Notification)) == 1
     desk.provider.send_email.assert_called_once()
+
+
+async def test_pending_rows_exist_only_in_the_authorized_reminder_body(desk, monkeypatch):
+    desk.settings.frontend_app_url = "https://app.qualifiedcommercial.com"
+    item = await _application(desk, business="Cedar Bakery", receipt=False)
+    item.review.applicant_data = {**item.review.applicant_data, "full_name": "Sam Rivera"}
+    lead = await _playbook(desk, age=timedelta(hours=1))
+    lead.intake.intake_state = {
+        **lead.intake.intake_state,
+        "signup_attribution": {"page": "/es/funding-playbook"},
+    }
+    await desk.db.commit()
+    await worker.deliver_receipt(lead.alert_id)
+    desk.provider.send_email.reset_mock()
+    encrypt = Mock(wraps=outbox._encrypt_body)
+    monkeypatch.setattr(outbox, "_encrypt_body", encrypt)
+    desk.now += timedelta(days=1)
+    await _application(desk, business="Today Only", receipt=False)
+    await scheduler.job_working_capital_alerts()
+    await scheduler.job_working_capital_alerts()
+
+    desk.provider.send_email.assert_called_once()
+    call = desk.provider.send_email.call_args.kwargs
+    assert call["Destination"] == {"ToAddresses": [desk.primary.email]}
+    message = call["Message"]
+    html = message["Body"]["Html"]["Data"]
+    text = message["Body"]["Text"]["Data"]
+    assert "1 working capital application and 1 Funding Playbook lead" in message["Subject"]["Data"]
+    private = ("Cedar Bakery", "Sam Rivera", "Example Orchard", "Dana Ruiz", str(item.review.id), str(lead.intake.id))
+    for body in (html, text):
+        assert all(value in body for value in private)
+        assert "1:00 PM ET" in body and "12:00 PM ET" in body
+        assert "https://qualifiedcommercial.com/es/funding-playbook" in body
+        assert "https://app.qualifiedcommercial.com/pipeline?attention=pending" in body
+        assert all(value not in body for value in (
+            "Today Only", "private@", "private-key", "5551234567", "329134", "dana@",
+        ))
+    assert f'ses:no-track href="https://app.qualifiedcommercial.com/pipeline?review={item.review.id}"' in html
+    assert f'ses:no-track href="https://app.qualifiedcommercial.com/pipeline?playbook={lead.intake.id}"' in html
+    (notice,) = [n for n in await _rows(Notification) if n.event_type == "working_capital_reminder"]
+    assert notice.recipient_user_id == desk.primary.id and notice.emailed_at and not notice.pushed_at
+    assert encrypt.call_count == 2
+    aggregate = [
+        notice.title, notice.body, notice.deep_link, message["Subject"]["Data"], html.split("</h1>")[0],
+        *[c.args[0] for c in encrypt.call_args_list],
+    ]
+    assert all(value not in part for value in private for part in aggregate)
+
+
+@pytest.mark.parametrize("change", [
+    "disabled", "next_day", "suspended", "role", "pending_clerk", "address",
+    "primary", "suppression", "origin", "closed",
+])
+async def test_pending_reminder_rechecks_after_the_claim(desk, change):
+    desk.settings.frontend_app_url = "https://app.qualifiedcommercial.com"
+    item = await _application(desk, business="Private Bakery", age=timedelta(days=1), receipt=False)
+    identifier = uuid4()
+    desk.db.add(Alert(id=identifier, kind="reminder", reminder_date=desk.now.date(), created_at=desk.now))
+    await desk.db.commit()
+    async with worker.SessionLocal.begin() as db:
+        attempt = await worker._claim(db, identifier, desk.now)
+    assert attempt and "Private Bakery" not in attempt.draft.body_text
+
+    if change == "disabled":
+        desk.settings.working_capital_daily_reminders_enabled = False
+    elif change == "next_day":
+        desk.now += timedelta(days=1)
+    elif change == "suspended":
+        desk.primary.account_status = "suspended"
+    elif change == "role":
+        desk.primary.role = Role.LOAN_EXEC
+    elif change == "pending_clerk":
+        desk.primary.clerk_id = " Pending:invite "
+    elif change == "address":
+        desk.primary.email = desk.settings.primary_super_admin_email = "new@example.test"
+    elif change == "primary":
+        desk.settings.primary_super_admin_email = "other@example.test"
+    elif change == "suppression":
+        desk.db.add(EmailSuppression(
+            email_normalized=desk.primary.email, active=True, reason="administrative", source="synthetic",
+        ))
+    elif change == "origin":
+        desk.settings.frontend_app_url = "https://elsewhere.example.test"
+    elif change == "closed":
+        item.review.status = "needs_information"
+    await desk.db.commit()
+    async with worker.SessionLocal.begin() as db:
+        await worker._handoff_reminder(db, attempt)
+    assert (await _one(identifier)).email_state == "skipped"
+    (ledger,) = await _rows(MessageSend)
+    assert ledger.status == "blocked"
+    desk.provider.send_email.assert_not_called()
+
+
+async def test_untrusted_dashboard_origin_gets_aggregate_only(desk):
+    desk.settings.frontend_app_url = "https://app.qualifiedcommercial.com.example.test"
+    item = await _application(desk, business="Cedar Bakery", age=timedelta(days=1), receipt=False)
+    await scheduler.job_working_capital_alerts()
+    desk.provider.send_email.assert_called_once()
+    payload = desk.provider.send_email.call_args.kwargs["Message"]
+    assert "1 working capital application" in payload["Subject"]["Data"]
+    assert "Cedar Bakery" not in str(payload) and str(item.review.id) not in str(payload)
+
+
+async def test_pending_detail_error_preserves_aggregate_reminder(desk, monkeypatch, caplog):
+    from app.services import lead_digest
+
+    desk.settings.frontend_app_url = "https://app.qualifiedcommercial.com"
+    await _application(desk, business="Cedar Bakery", age=timedelta(days=1), receipt=False)
+
+    owners = []
+
+    async def unavailable(*args, owner_id):
+        owners.append(owner_id)
+        raise ValueError("Cedar Bakery")
+
+    monkeypatch.setattr(lead_digest, "pending_rows", unavailable)
+    await scheduler.job_working_capital_alerts()
+    assert owners == [desk.primary.id]
+    desk.provider.send_email.assert_called_once()
+    payload = desk.provider.send_email.call_args.kwargs["Message"]
+    assert "1 working capital application" in payload["Subject"]["Data"]
+    assert "Pipeline reminder details unavailable" in caplog.text
+    assert "Cedar Bakery" not in str(payload) + caplog.text
