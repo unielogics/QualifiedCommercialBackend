@@ -30,8 +30,8 @@ use sample app credentials or broaden a Page grant for production.
    link. A direct request for the Funding Playbook, including PLAYBOOK or GUÍA,
    can receive only that educational link. General program questions get
    a brief explanation without a link. Public replies have a separate switch
-   and a one-day limit. This path cannot access
-   a file or invoke Claude. A verified, linked request about progress or the next
+   and cannot access a file. By default, one local public answer is allowed
+   per day. See the optional dialogue rules below. A verified, linked request about progress or the next
    step can use the existing bounded Claude action selector. Only status codes
    and approved options can cross that boundary. Render bilingual copy locally.
    Financial and ambiguous questions, human requests and exceptions go to
@@ -73,6 +73,32 @@ The social selector has separate fixed instructions. No customer chat is
 used to train a model. Restrict tools to the signed turn. Provide Claude
 only the allowlisted state projection and require a recognized action.
 Compare the complete message to the local catalog again at the transport.
+
+### Optional inbound conversation
+
+- Leave `CONCIERGE_SOCIAL_DIALOGUE` off until credit and identity checks
+  pass. It also requires `CONCIERGE_SOCIAL_APPLY`. With both enabled,
+  the public model sees only the language, current and previous topic codes
+  and approved phrase groups. It composes one sentence. Reject any result
+  outside that language and topic. QC supplies the AI introduction and
+  requested link. A timeout, invalid sentence or exhausted budget holds
+  the response. Never forward a DM, name, profile, identifier or file.
+- Every new turn requires a fresh signed request. An unlinked person can
+  ask about the program, request a guide and ask to apply, in any order.
+  A greeting is valid only at the start. Allow each topic at most once
+  per rolling 24 hours and only after confirmed acceptance of the prior
+  turn. Single-recipient pilots retain the one-answer limit. Replays,
+  unresolved responses and staff ownership cannot trigger another reply.
+- `CONCIERGE_SOCIAL_INBOUND_AFTER_HOURS` defaults off. Enabling it
+  permits only inbound Messenger and Instagram requests allowed by the
+  firm's policy. A missing, ambiguous or invalid policy blocks the
+  exception. Staff coverage, other channels, reminders and the lifetime
+  of a channel clearance stay unchanged. Test a signed overnight request,
+  an expired clearance and a staff takeover before relying on this setting.
+- Verify [workload identity and Max credit limits](application-concierge.md#max-credits-and-ec2-workload-identity)
+  before either model path is enabled. Confirm the owner's 20% remaining
+  warning with fictional usage. Disable dialogue and after-hours coverage
+  to revert these options. Switch the channel off to halt replies entirely.
 
 ### Channel clearance
 

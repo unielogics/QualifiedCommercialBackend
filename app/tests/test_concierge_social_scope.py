@@ -172,7 +172,8 @@ async def test_scoped_pilot_round_trip(system, monkeypatch, channel, language, c
                 },
             )
         assert request.url.host == "graph.facebook.com" and data["recipient"] == {"id": _ACTOR}
-        assert ("PERSONA" if language == "es" else "HUMAN") in data["message"]["text"]
+        assert ("IA" if language == "es" else "AI") in data["message"]["text"]
+        assert all(tag not in data["message"]["text"] for tag in ("HUMAN", "PERSONA", "STOP"))
         assert str(file_id) not in str(data)
         effects.append("accepted")
         return httpx.Response(200, json={"recipient_id": _ACTOR, "message_id": "mid.simulation"})

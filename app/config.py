@@ -275,6 +275,9 @@ class Settings(BaseSettings):
     # Only signed, fresh, person-initiated Messenger and Instagram turns.
     # This does not change the hours of staff, reminders or any other channel.
     concierge_social_inbound_after_hours: bool = False
+    # Compose public DM replies from approved topic codes. Never fall back to
+    # fixed copy when the model or the credit grant is unavailable.
+    concierge_social_dialogue: bool = False
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
     concierge_android_ingress_approved: bool = False

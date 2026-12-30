@@ -15,10 +15,11 @@ from app.services.concierge import lead_guidance
 MODEL = "claude-haiku-4-5-20251001"
 _URL = "https://api.anthropic.com/v1/messages"
 _MAX_TOKENS = 12
+_DIALOGUE_TOKENS = 64
 # Standard direct Haiku 4.5 pricing, in micro-USD per token (input 1, output 5).
 # https://platform.claude.com/docs/en/about-claude/pricing
 # Reserve one cent before dispatch. Even the entire ASCII wire payload is capped
-# at 1 KiB, leaving ample headroom for message framing. No tools or prompt cache.
+# at 2 KiB, leaving ample headroom for message framing. No tools or prompt cache.
 RESERVE_MICROS = 10_000
 _SYSTEM = lead_guidance.INSTRUCTIONS
 _INTENTS = ("next", "status", "resume", "welcome", "inactive", "missing")
@@ -106,7 +107,7 @@ def _request(progress: program.Progress, locale: str, intent: str, *, social: bo
     return (body, actions) if len(body) <= 1024 else None
 
 
-def _cost(data: dict) -> int | None:
+def _cost(data: dict, *, max_tokens: int = _MAX_TOKENS) -> int | None:
     usage = data.get("usage")
     if data.get("model") != MODEL or not isinstance(usage, dict):
         return None
@@ -115,7 +116,7 @@ def _cost(data: dict) -> int | None:
         type(inputs) is not int
         or inputs <= 0
         or type(outputs) is not int
-        or not 1 <= outputs <= _MAX_TOKENS
+        or not 1 <= outputs <= max_tokens
         or usage.get("service_tier", "standard") != "standard"
         or usage.get("speed", "standard") != "standard"
         or usage.get("cache_creation_input_tokens")
@@ -199,6 +200,64 @@ async def choose(
     if request is None:
         return Decision("", 0, "fallback")
     body, actions = request
+    return await _exchange(body, auth, lambda data: _decision(data, locale, actions))
+
+
+async def public_reply(locale: str, intent: str, previous: str, *, bearer: SecretStr) -> Decision:
+    """One bounded line of dialogue. No message, identifier, file, tool or URL in input."""
+    from app.services.concierge import social_dialogue, social_guidance
+
+    if not isinstance(bearer, SecretStr) or not re.fullmatch(
+        r"[A-Za-z0-9._~+/-]{1,8192}={0,2}", bearer.get_secret_value()
+    ):
+        return Decision("", 0, "invalid_auth")
+    if (
+        any(type(v) is not str for v in (intent, locale, previous))
+        or locale not in ("en", "es")
+        or intent not in social_guidance.PUBLIC_INTENTS
+        or previous not in ("", *social_guidance.PUBLIC_INTENTS)
+    ):
+        return Decision("", 0, "fallback")
+    system = social_dialogue.instruction(intent, locale)
+    if not system:
+        return Decision("", 0, "fallback")
+    codes = {"language": locale, "topic": intent, "previous_topic": previous}
+    body = json.dumps(
+        {
+            "model": MODEL,
+            "service_tier": "standard_only",
+            "max_tokens": _DIALOGUE_TOKENS,
+            "system": system,
+            "messages": [{"role": "user", "content": json.dumps(codes)}],
+        }
+    ).encode("ascii")
+    if len(body) > 2048:
+        return Decision("", 0, "fallback")
+
+    def review(data):
+        cost = _cost(data, max_tokens=_DIALOGUE_TOKENS)
+        if cost is None:
+            return Decision("", None, "uncertain")
+        blocks = data.get("content")
+        if (
+            data.get("type") == "message"
+            and data.get("role") == "assistant"
+            and data.get("stop_reason") == "end_turn"
+            and type(blocks) is list
+            and len(blocks) == 1
+            and type(blocks[0]) is dict
+            and blocks[0].get("type") == "text"
+            and type(blocks[0].get("text")) is str
+        ):
+            line = blocks[0]["text"]
+            if social_dialogue.render(intent, locale, line, returning=bool(previous)):
+                return Decision(line, cost, "ok")
+        return Decision("", cost, "fallback")
+
+    return await _exchange(body, {"authorization": "Bearer " + bearer.get_secret_value()}, review)
+
+
+async def _exchange(body, auth, review) -> Decision:
     headers = {
         **auth,
         "anthropic-version": "2023-06-01",
@@ -220,7 +279,7 @@ async def choose(
                 raw.extend(chunk)
             if response.status_code != 200:
                 return _rejected(response.status_code, bytes(raw))
-            return _decision(json.loads(raw), locale, actions)
+            return review(json.loads(raw))
     except Exception:
         # A timeout can follow a billable request. Provider errors may echo credentials.
         return Decision("", None, "uncertain")
