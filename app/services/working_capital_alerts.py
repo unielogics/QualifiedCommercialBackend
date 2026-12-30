@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -31,6 +31,7 @@ from app.models.message_send import MessageSend
 from app.models.notification import Notification
 from app.models.payments import ActualFundingConfirmation
 from app.models.public_underwriting_intake import PublicUnderwritingIntake
+from app.models.user import User
 from app.models.working_capital_alert import WorkingCapitalAlert as Alert
 from app.models.working_capital_review import WorkingCapitalReview as Review
 from app.services import connection_activity, notifications
@@ -58,6 +59,9 @@ class _Notice:
     instruction: str
     action: str
     numeric: bool = False
+    # Filled only after the committed, aggregate-only reminder claim.
+    detail_html: str = ""
+    detail_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -66,6 +70,8 @@ class _Attempt:
     number: int
     ledger_id: UUID
     draft: outbox.Draft
+    dashboard_origin: str
+    reminder_recipient: UUID | None = None
 
 
 def _now() -> datetime:
@@ -164,7 +170,10 @@ def _pending_playbooks():
     )
 
 
-async def _digest(db: AsyncSession, alert: Alert, now: datetime) -> _Notice | None:
+async def _digest(
+    db: AsyncSession, alert: Alert, now: datetime, *,
+    detail_origin: str | None = None, owner_id: UUID | None = None,
+) -> _Notice | None:
     local = now.astimezone(_EASTERN)
     # Re-check on every retry. Yesterday's digest must not go out today.
     if not get_settings().working_capital_daily_reminders_enabled or local.date() != alert.reminder_date:
@@ -178,12 +187,29 @@ async def _digest(db: AsyncSession, alert: Alert, now: datetime) -> _Notice | No
     waiting = _pending().outerjoin(Alert, Alert.review_id == Review.id).where(
         Review.created_at < midnight, or_(Alert.id.is_(None), prior),
     )
-    leads = _pending_playbooks().where(prior).subquery()
+    pending_playbooks = _pending_playbooks().where(prior)
+    leads = pending_playbooks.subquery()
     reviews = await db.scalar(select(func.count()).select_from(waiting.subquery()))
     playbooks = await db.scalar(select(func.count(func.distinct(leads.c.id))))
     if not reviews and not playbooks:
         return None
-    return _reminder_notice(reviews or 0, playbooks or 0)
+    notice = _reminder_notice(reviews or 0, playbooks or 0)
+    if detail_origin and owner_id is not None:
+        from app.services import lead_digest
+
+        if detail_origin == lead_digest.STAFF_ORIGIN:
+            try:
+                # A failed detail query must not invalidate the existing
+                # aggregate reminder or leak exception values into logs.
+                async with db.begin_nested():
+                    rows = await lead_digest.pending_rows(db, waiting, pending_playbooks, owner_id=owner_id)
+                    html, text = lead_digest.render(
+                        rows, detail_origin, (reviews or 0) + (playbooks or 0), pending=True, now=now,
+                    )
+                notice = replace(notice, detail_html=html, detail_text=text)
+            except Exception as exc:
+                log.warning("Pipeline reminder details unavailable (%s)", type(exc).__name__)
+    return notice
 
 
 def _reminder_notice(reviews: int, playbooks: int) -> _Notice:
@@ -267,12 +293,14 @@ def _lead_notice(event: str, identifier: UUID, business: str | None, received: d
 def _draft(address: str, base: str, content: _Notice) -> outbox.Draft:
     subject = f"[Qualified Commercial] {content.title}"
     destination = base + content.link
+    lines = "\n\n" + content.detail_text if content.detail_text else ""
     return outbox.Draft(
         to=address, subject=subject,
-        body_text=f"{content.body}\n\nOpen the pipeline\n{destination}",
+        body_text=f"{content.body}{lines}\n\nOpen the pipeline\n{destination}",
         body_html=design.render(
             subject,
-            design.facts(list(content.details), numeric=content.numeric)
+            content.detail_html
+            + design.facts(list(content.details), numeric=content.numeric)
             + design.paragraph(content.instruction)
             + design.button(content.action, destination),
             eyebrow="Loan pipeline",
@@ -351,7 +379,10 @@ async def _claim(db: AsyncSession, identifier: UUID, now: datetime) -> _Attempt 
     if ledger is None:
         _retry(row, now, "ledger_unavailable")
         return None
-    return _Attempt(identifier, row.email_attempts, ledger.id, draft)
+    return _Attempt(
+        identifier, row.email_attempts, ledger.id, draft, base,
+        reminder_recipient=primary.id if row.kind == "reminder" else None,
+    )
 
 
 async def _finish(db: AsyncSession, attempt: _Attempt, result: ses_client.SesSendResult, now: datetime) -> None:
@@ -384,6 +415,66 @@ async def _finish(db: AsyncSession, attempt: _Attempt, result: ses_client.SesSen
         row.email_error = ledger.detail = "delivery_unconfirmed"
 
 
+async def _send(draft: outbox.Draft) -> ses_client.SesSendResult:
+    try:
+        return await asyncio.to_thread(
+            ses_client.send_email, to_email=draft.to, subject=draft.subject,
+            body_text=draft.body_text, body_html=draft.body_html, single_attempt=True,
+        )
+    except Exception:
+        return ses_client.SesSendResult(False, None, "delivery_unconfirmed")
+
+
+async def _handoff_reminder(db: AsyncSession, attempt: _Attempt) -> None:
+    """Keep the recipient and suppression locks through the single SES attempt."""
+    row = await db.get(Alert, attempt.alert_id, with_for_update=True)
+    ledger = await db.get(MessageSend, attempt.ledger_id, with_for_update=True)
+    if not ledger or ledger.status != "sending":
+        return
+    if (
+        not row or row.kind != "reminder" or row.email_state != "sending"
+        or row.email_attempts != attempt.number or row.emailed_at
+    ):
+        ledger.status, ledger.detail = "blocked", "claim_inactive"
+        return
+
+    def skip(reason: str) -> None:
+        row.email_state, row.email_error = "skipped", reason
+        ledger.status, ledger.detail = "blocked", reason
+
+    # Re-resolve the single configured primary, including active role and
+    # Clerk binding. Never redirect an existing claim to a new account.
+    locked = await db.scalar(select(User.id).where(User.id == attempt.reminder_recipient).with_for_update())
+    _, primary = await connection_activity.alert_recipients(db)
+    address = attempt.draft.to
+    clerk = (primary.clerk_id or "").strip().casefold() if primary else ""
+    if (
+        not primary or primary.id != locked or not clerk
+        or clerk.startswith("pending:") or primary.email.strip() != address
+        or not valid_email(address) or re.search(r'[\x00-\x20\x7f,;:<>"\\\[\]]', address)
+    ):
+        skip("recipient_ineligible")
+        return
+    await _lock_suppression_addresses(db, [address])
+    if await is_suppressed(db, address):
+        skip("address_suppressed")
+        return
+
+    settings = get_settings()
+    base = settings.frontend_app_url.rstrip("/")
+    if settings.app_env.lower() != "production" or base != attempt.dashboard_origin:
+        skip("dashboard_changed")
+        return
+    # Acknowledgments and closures can arrive between claim and handoff.
+    # Do not copy individual details back to the bell, ledger or subject.
+    content = await _digest(db, row, _now(), detail_origin=base, owner_id=primary.id)
+    if not content:
+        skip("no_pending_reviews")
+        return
+    result = await _send(_draft(address, base, content))
+    await _finish(db, attempt, result, _now())
+
+
 async def deliver_receipt(identifier: UUID) -> None:
     """Best-effort immediate delivery after commit. A scheduler picks up pending work."""
     if get_settings().app_env.lower() != "production":
@@ -394,14 +485,11 @@ async def deliver_receipt(identifier: UUID) -> None:
                 attempt = await _claim(db, identifier, _now())
             if attempt is None:
                 return
-            try:
-                result = await asyncio.to_thread(
-                    ses_client.send_email,
-                    to_email=attempt.draft.to, subject=attempt.draft.subject,
-                    body_text=attempt.draft.body_text, body_html=attempt.draft.body_html, single_attempt=True,
-                )
-            except Exception:
-                result = ses_client.SesSendResult(False, None, "delivery_unconfirmed")
+            if attempt.reminder_recipient is not None:
+                async with SessionLocal.begin() as db:
+                    await _handoff_reminder(db, attempt)
+                return
+            result = await _send(attempt.draft)
             async with SessionLocal.begin() as db:
                 await _finish(db, attempt, result, _now())
     except Exception as exc:
