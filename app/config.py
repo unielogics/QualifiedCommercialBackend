@@ -266,6 +266,10 @@ class Settings(BaseSettings):
     concierge_social_instagram_checked_at: datetime | None = None
     concierge_social_messenger_cleared_until: datetime | None = None
     concierge_social_instagram_cleared_until: datetime | None = None
+    # Exact reviewed app, Page, native account and permitted audience.
+    # Empty or malformed grants disable pairing and automated responses.
+    concierge_social_messenger_scope: SecretStr = SecretStr("")
+    concierge_social_instagram_scope: SecretStr = SecretStr("")
     concierge_social_claude: bool = False
     concierge_social_apply: bool = False
     concierge_automation: bool = False

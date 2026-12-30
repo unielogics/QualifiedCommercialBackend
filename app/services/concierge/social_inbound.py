@@ -35,6 +35,7 @@ from app.services.concierge import (
     social_hold,
     social_link,
     social_provider,
+    social_scope,
     state,
 )
 from app.services.sms.optout import record_opt_out
@@ -99,7 +100,8 @@ def cleared(channel, now, occurred=None):
     checked = getattr(cfg, f"concierge_social_{channel}_checked_at", None)
     end = getattr(cfg, f"concierge_social_{channel}_cleared_until", None)
     return bool(
-        isinstance(checked, datetime)
+        social_scope.audience(route(channel)) is not None
+        and isinstance(checked, datetime)
         and checked.utcoffset() is not None
         and isinstance(end, datetime)
         and end.utcoffset() is not None
@@ -112,9 +114,12 @@ def cleared(channel, now, occurred=None):
 async def _can_answer(db, dest, signal, now):
     cfg = get_settings()
     deadline = cfg.concierge_social_verified_until
+    audience = social_scope.audience(dest)
     return bool(
         response.enabled()
         and dest
+        and audience
+        and audience.permits_sender(dest.identity(signal.actor))
         and dest.mode == "live"
         and dest.channel in _META
         and cleared(dest.channel, now, signal.occurred)
@@ -311,6 +316,10 @@ async def _file_turn(db, principal, signal, receipt, linked, eligible, now):
 async def receive(db, dest, signal, now):
     if signal.channel != dest.channel:
         return False
+    if signal.channel in _META and signal.intent not in ("stop", "takeover"):
+        audience = social_scope.audience(dest)
+        if not audience or not audience.permits_sender(dest.identity(signal.actor)):
+            return False
     principal = await _sender(db, dest, signal)
     if await db.get(SocialReceipt, signal.reference):
         return False
@@ -361,19 +370,27 @@ async def receive(db, dest, signal, now):
     if principal.paused:
         return False
     receipt.state = "review"
+    # An explicit request for staff to call never authorizes a reply.
+    callback = signal.intent == "callback"
     eligible = (
-        not principal.last_reply_at
-        or state.utc(principal.last_reply_at) + timedelta(seconds=20) <= now
-    ) and await _can_answer(db, dest, signal, now)
+        not callback
+        and (
+            not principal.last_reply_at
+            or state.utc(principal.last_reply_at) + timedelta(seconds=20) <= now
+        )
+        and await _can_answer(db, dest, signal, now)
+    )
     if signal.channel == "whatsapp":
         linked = await _whatsapp(db, signal, now)
     elif principal.intake_id:
         linked = await _linked(db, principal)
+        verify = social_link.verified_request if callback else social_link.active
         if not (
             linked
+            and principal.channel == signal.channel
             and principal.linked_at
             and state.utc(principal.linked_at) < signal.occurred
-            and await social_link.active(db, principal, *linked, now)
+            and await verify(db, principal, *linked, now)
         ):
             linked = None
     else:
@@ -519,12 +536,17 @@ async def _current(db, signal, expected):
     return None
 
 
-async def _rank(progress, locale, intent):
+async def _rank(progress, locale, intent, *, recheck=None):
     cfg = get_settings()
     if cfg.concierge_claude_wif_enabled:
+        target = claude_identity.target(cfg)
+        if not target or not recheck:
+            return claude_api.Decision("", 0, "fallback")
         auth = await claude_identity.acquire(cfg)
         if isinstance(auth, claude_api.Decision):
             return auth
+        if not await recheck() or target != claude_identity.target(get_settings()):
+            return claude_api.Decision("", 0, "fallback")
         return await claude_api.choose(progress, locale, intent, bearer=auth, social=True)
     return await claude_api.choose(
         progress,
@@ -549,9 +571,33 @@ async def _reserve(signal):
             await _finish(db, p, r, "review", now)
             return False
         r.state, r.updated_at = "ranking", now
+        binding = (p.key, r.intake_id, event.id)
+
+    async def recheck():
+        # The identity exchange can outlive consent, the SLA or a staff claim.
+        # Reacquire the original turn, then release locks before any model I/O.
+        async with SessionLocal() as check, check.begin():
+            current = await _current(check, signal, "ranking")
+            if not current:
+                return False
+            route_now, sender, receipt, pending, fresh, language = current
+            budget = await claude_budget.health(check, _now())
+            return (
+                route_now == dest
+                and pending is not None
+                and (sender.key, receipt.intake_id, pending.id) == binding
+                and progress == fresh
+                and locale == language
+                and budget["state"] in ("ready", "busy")
+                and budget["held_micros"] >= claude_api.RESERVE_MICROS
+            )
+
     # Commit the unique receipt and the provider budget hold before inference.
     # Unknown costs remain reserved if a process exits before settlement.
-    decision = await _rank(progress, locale, signal.intent)
+    if get_settings().concierge_claude_wif_enabled:
+        decision = await _rank(progress, locale, signal.intent, recheck=recheck)
+    else:
+        decision = await _rank(progress, locale, signal.intent)
     async with SessionLocal() as db, db.begin():
         await claude_budget.settle(db, _now(), decision.cost_micros, decision.status)
     async with SessionLocal() as db, db.begin():
@@ -625,11 +671,19 @@ async def dispatch(signal):
                 await scoped_mcp.invoke("send_step", send, progress=progress, locale=locale)
             else:
                 await send()
+            p.last_reply_at = _now()
             if result in ("restricted", "limited"):
                 await social_hold.hold(db, signal.channel, result, _now())
-            elif result not in ("accepted", "failed", "blocked"):
+                # Preserve the provider hold even if downstream lead accounting
+                # fails. Recovery reviews an interrupted receipt without retry.
+                try:
+                    async with db.begin_nested():
+                        await _finish(db, p, r, result, _now())
+                except Exception:
+                    pass
+                return
+            if result not in ("accepted", "failed", "blocked"):
                 result = "unknown"
-            p.last_reply_at = _now()
             await _finish(db, p, r, result, _now())
     except Exception:
         # Never log exception strings containing transient identifiers. The

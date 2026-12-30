@@ -76,6 +76,33 @@ Compare the complete message to the local catalog again at the transport.
 
 ### Channel clearance
 
+Bind each review to the exact assets in the encrypted settings. Use
+`CONCIERGE_SOCIAL_MESSENGER_SCOPE` or `CONCIERGE_SOCIAL_INSTAGRAM_SCOPE`.
+An empty, malformed or mismatched scope disallows replies and new linking.
+For a controlled pilot the format is
+`channel:app:page:asset:pilot:sender_digest:file_digest`.
+Use the Page ID for the Messenger asset or the linked professional account
+ID for the Instagram asset. Prepare one authorized test contact using
+`Route.identity` and one verified synthetic intake using
+`social_scope.file_digest` offline. Never auto-enroll an event, export
+identifiers or record these values in logs. The pilot expires with the
+channel check. Keep the provider limited to a test role throughout.
+
+Do not enable customer scope until proof of the authorized pilot, explicit
+customer activation approval, verified costs and platform review. The
+separate production scope has the form `channel:app:page:asset:customers`.
+Changing the asset, application or Page invalidates the prior scope.
+Recheck official access before recording a new grant.
+
+Honor independently authenticated opt-outs and staff pauses in deliveries
+that also contain unsupported interactions. Quoted messages may withdraw
+permission but cannot open a conversation or link an application. A staff
+callback from a still-verified applicant can reach the internal queue
+during a send hold. It is never permission for a different transport.
+Revalidate pending work after identity exchange and before inference.
+Preserve a provider hold if downstream lead accounting fails and reconcile
+the affected receipt without sending again.
+
 Verify the exact asset in the provider's native status screen. Record the
 actual timezone-aware check time and a separate expiration for that channel
 using `CONCIERGE_SOCIAL_MESSENGER_CHECKED_AT` and `CONCIERGE_SOCIAL_MESSENGER_CLEARED_UNTIL`,

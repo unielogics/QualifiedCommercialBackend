@@ -18,7 +18,7 @@ from app.config import get_settings
 from app.models.concierge import Conversation, Event, ResponseLead, SocialPairing, SocialPrincipal
 from app.services import ultraflex_sessions as sessions
 from app.services.ai import concierge_progress as program
-from app.services.concierge import state
+from app.services.concierge import social_scope, state
 from app.services.file_clients import NO_DIRECT_CONTACT
 from app.services.ultraflex_verification import digest
 
@@ -51,16 +51,33 @@ def _key():
     return get_settings().concierge_social_key.get_secret_value().encode()
 
 
-async def _available(db, channel):
-    # Share the webhook's exact company and channel gate. Never issue codes for
-    # an unrelated or disabled asset. A prior link can still be revoked.
+def _configured(channel):
+    from app.services.concierge.social_inbound import route
+
+    return enabled() and channel in CHANNELS and route(channel) is not None
+
+
+def _in_scope(channel, file_id, principal=None):
+    from app.services.concierge.social_inbound import route
+
+    dest = route(channel)
+    audience = social_scope.audience(dest)
+    return bool(
+        audience
+        and audience.permits_file(dest, file_id)
+        and (principal is None or audience.permits_sender(principal.key))
+    )
+
+
+async def _available(db, channel, file_id, principal=None):
+    # A provider hold blocks new codes and replies, not verification of an
+    # existing binding for an inbound request for staff to call.
     from app.services.concierge import social_hold
-    from app.services.concierge.social_inbound import cleared, route
+    from app.services.concierge.social_inbound import cleared
 
     return (
-        enabled()
-        and channel in CHANNELS
-        and route(channel) is not None
+        _configured(channel)
+        and _in_scope(channel, file_id, principal)
         and cleared(channel, datetime.now(UTC))
         and not await social_hold.blocked(db, channel)
     )
@@ -136,12 +153,22 @@ def _principal_ok(principal, channel):
 
 async def active(db, principal, row, draft, intake, now) -> bool:
     """Revalidate immediately before a reply, under the sender and file locks."""
+    return bool(
+        principal
+        and await _available(db, principal.channel, principal.intake_id, principal)
+        and await verified_request(db, principal, row, draft, intake, now)
+    )
+
+
+async def verified_request(db, principal, row, draft, intake, now) -> bool:
+    """Verify an existing grant for staff routing only. Never authorizes a reply."""
     if not (
         principal
         and row
         and draft
         and intake
-        and await _available(db, principal.channel)
+        and _configured(principal.channel)
+        and _in_scope(principal.channel, principal.intake_id, principal)
         and _principal_ok(principal, principal.channel)
         and principal.intake_id == row.intake_id
         and principal.linked_at
@@ -169,7 +196,7 @@ def _record(db, row, link, kind, now):
 async def pair(db, *, principal, channel, pair: str, occurred, now) -> bool:
     """Consume a pre-hashed QC command from one authenticated, locked sender."""
     if (
-        not await _available(db, channel)
+        not _configured(channel)
         or not _principal_ok(principal, channel)
         or principal.intake_id
         or principal.linked_at
@@ -185,7 +212,7 @@ async def pair(db, *, principal, channel, pair: str, occurred, now) -> bool:
             SocialPairing.channel == channel, SocialPairing.code_digest == pair
         )
     )
-    if not file_id:
+    if not file_id or not await _available(db, channel, file_id, principal):
         return False
     phone = await db.scalar(
         select(state.Draft.phone).where(state.Draft.intake_id == file_id).with_for_update()
@@ -230,7 +257,7 @@ async def _issue(db, row, draft, intake, link, payload, now):
         raise HTTPException(422, "Explicit consent required.")
     if link and link.used_at and not link.revoked_at:
         raise HTTPException(409, "Revoke the current link first.")
-    if not await _available(db, payload.channel) or not await _eligible(
+    if not await _available(db, payload.channel, row.intake_id) or not await _eligible(
         db, row, draft, intake, now
     ):
         raise HTTPException(409, "Contact is unavailable.")
@@ -289,7 +316,7 @@ async def _summary(db, intake_id, locale, now):
                 status = "pending" if now < state.utc(link.expires_at) else "expired"
         result[channel] = {
             "disclosure": _COPY[locale].format(name=channel.title()),
-            "available": await _available(db, channel),
+            "available": await _available(db, channel, intake_id),
             "status": status,
             "granted_at": state.utc(link.granted_at) if link else None,
             "expires_at": state.utc(link.expires_at) if status == "pending" else None,
