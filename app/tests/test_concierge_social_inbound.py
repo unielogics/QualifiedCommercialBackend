@@ -47,6 +47,10 @@ async def system(room, staged_app, monkeypatch):  # noqa: F811
         "concierge_social_messenger": "live",
         "concierge_social_instagram": "live",
         "concierge_social_meta_app_id": "900023",
+        "concierge_social_messenger_scope": SecretStr(f"messenger:900023:{PAGE}:{PAGE}:customers"),
+        "concierge_social_instagram_scope": SecretStr(
+            f"instagram:900023:{PAGE}:{_ASSET}:customers"
+        ),
         "concierge_social_page_id": PAGE,
         "concierge_social_instagram_id": _ASSET,
         "concierge_social_meta_secret": SecretStr(SECRET),

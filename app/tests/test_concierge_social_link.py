@@ -60,6 +60,8 @@ def settings(monkeypatch):
         "concierge_social_page_id": "10001",
         "concierge_social_instagram_id": "10002",
         "concierge_social_meta_app_id": "10003",
+        "concierge_social_messenger_scope": SecretStr("messenger:10003:10001:10001:customers"),
+        "concierge_social_instagram_scope": SecretStr("instagram:10003:10001:10002:customers"),
         "concierge_social_messenger": "review",
         "concierge_social_instagram": "review",
         "concierge_social_messenger_checked_at": datetime.now(UTC) - timedelta(minutes=5),
