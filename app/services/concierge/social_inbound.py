@@ -33,6 +33,7 @@ from app.services.concierge import (
     social_alerts,
     social_guidance,
     social_hold,
+    social_hours,
     social_link,
     social_provider,
     social_scope,
@@ -122,6 +123,8 @@ async def _can_answer(db, dest, signal, now):
         and audience.permits_sender(dest.identity(signal.actor))
         and dest.mode == "live"
         and dest.channel in _META
+        and signal.channel == dest.channel
+        and signal.intent in (*_REQUESTS, *social_guidance.PUBLIC_INTENTS)
         and cleared(dest.channel, now, signal.occurred)
         and dest.token
         and not cfg.concierge_automation
@@ -130,7 +133,7 @@ async def _can_answer(db, dest, signal, now):
         and deadline.tzinfo
         and now + timedelta(seconds=8) < deadline
         and signal.occurred <= now < signal.occurred + state.SLA - timedelta(seconds=8)
-        and await response.covered(db, now)
+        and await social_hours.permits(db, signal, now)
         and not await social_hold.blocked(db, dest.channel)
     )
 

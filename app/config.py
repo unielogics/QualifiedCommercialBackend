@@ -272,6 +272,9 @@ class Settings(BaseSettings):
     concierge_social_instagram_scope: SecretStr = SecretStr("")
     concierge_social_claude: bool = False
     concierge_social_apply: bool = False
+    # Only signed, fresh, person-initiated Messenger and Instagram turns.
+    # This does not change the hours of staff, reminders or any other channel.
+    concierge_social_inbound_after_hours: bool = False
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
     concierge_android_ingress_approved: bool = False
