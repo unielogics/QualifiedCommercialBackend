@@ -206,12 +206,17 @@ async def suppress_phone(db, phone):
         await stop(db, row, datetime.now(UTC))
 
 
-async def enqueue(db, row, kind, now, *, dedupe=None, channels=None):
+async def enqueue(db, row, kind, now, *, dedupe=None, channels=None, inbound_channel=None):
     channels = channels or Channels()
     event = record(db, row, kind, now, dedupe=dedupe)
-    event.channel = channels.choose(row, now)
+    # Only the authenticated inbound handler can bind a reply channel.
+    if kind == "inbound":
+        event.channel = inbound_channel
+    route = await channels.route(db, row, event, now)
+    if kind != "inbound":
+        event.channel = route
     allowed = (
-        event.channel
+        route and route == event.channel
         and not row.handoff
         and (kind != "inactive" or get_settings().concierge_reminders_approved)
     )
@@ -299,7 +304,9 @@ async def saved(db, draft, intake, now):
         row.status = "paused" if row.handoff else "draft"
         record(db, row, "resumed", now)
     row.suggestion, row.ai_assisted = None, False
-    if row.sms or row.whatsapp:
+    from app.services.concierge import followup
+
+    if row.sms or row.whatsapp or await followup.selections(db, row):
         row.idle_at = now + INACTIVITY
 
 
@@ -361,9 +368,12 @@ async def _record_inbound(db, row, intake, dedupe, now, intent):
     row.escalated = False
     # Never auto-answer sensitive, ambiguous or human requests. Never send a reply on a different channel.
     row.handoff = row.handoff or intent not in ("status", "next", "resume") or row.whatsapp
+    # A real reply ends the old inactivity period, including a queued check-in.
+    row.inactive = False
+    row.idle_at = None if row.handoff else now + INACTIVITY
     if intent == "callback":
         row.callback_requested = True
-    await enqueue(db, row, "inbound", now, dedupe=dedupe)
+    await enqueue(db, row, "inbound", now, dedupe=dedupe, inbound_channel="sms")
     from app.services.concierge import response
 
     await response.ingest(db, intake, kind="inbound", reference=dedupe, now=now, conversation=row)

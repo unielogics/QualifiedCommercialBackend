@@ -11,7 +11,7 @@ from app.models.concierge import Conversation, Event
 from app.models.user import User
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
-from app.services.concierge import state, worker
+from app.services.concierge import followup_log, state, worker
 from app.services.concierge.channels import Channels
 from app.services.concierge.state import utc
 
@@ -176,7 +176,7 @@ async def item(db, row, draft, intake, now):
     history = (
         await db.execute(
             select(Event.kind, Event.at)
-            .where(Event.intake_id == intake.id)
+            .where(Event.intake_id == intake.id, ~Event.kind.startswith("auto_"))
             .order_by(Event.at.desc(), Event.id.desc())
             .limit(20)
         )
@@ -240,6 +240,7 @@ async def item(db, row, draft, intake, now):
         "ai_assisted": bool(manual and row.ai_assisted and not closed),
         "priority": "closed" if closed else "urgent" if row.escalated else "waiting",
         "timeline": [{"event": kind, "at": utc(at)} for kind, at in history],
+        "followup_log": await followup_log.timeline(db, intake.id),
         "version": row.version,
     }
 
