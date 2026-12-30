@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Literal
 
@@ -95,6 +95,12 @@ class Settings(BaseSettings):
     ultraflex_offer_spend_csv: str = ""
     # Optional reviewed platform aggregates. Empty preserves the offer-only reader.
     acquisition_spend_csv: str = ""
+    # Dedicated Google Ads reporting identity. Never use a staff OAuth session.
+    google_ads_enabled: bool = False
+    google_ads_customer_id: str = ""
+    google_ads_search_campaign_id: str = ""
+    google_ads_service_account_email: str = ""
+    google_ads_service_account_json: SecretStr = SecretStr("")
     # Independent, read-only Meta account reporting. No link to advertising writes.
     meta_ads_enabled: bool = False
     meta_ads_account_id: str = ""
@@ -238,6 +244,30 @@ class Settings(BaseSettings):
     # Preview authenticates the owner but never queries a lead.
     owner_briefing_mode: Literal["off", "preview", "live"] = "off"
     concierge_enabled: bool = True
+    # Inbound application support. Independent of SMS, reminders and the owner report.
+    concierge_social_enabled: bool = False
+    concierge_social_key: SecretStr = SecretStr("")
+    concierge_social_messenger: Literal["off", "review", "live"] = "off"
+    concierge_social_instagram: Literal["off", "review", "live"] = "off"
+    concierge_social_whatsapp: Literal["off", "review"] = "off"
+    concierge_social_page_id: str = ""
+    concierge_social_instagram_id: str = ""
+    concierge_social_meta_app_id: str = ""
+    concierge_social_meta_secret: SecretStr = SecretStr("")
+    concierge_social_page_token: SecretStr = SecretStr("")
+    concierge_social_waba_id: str = ""
+    concierge_social_ycloud_secret: SecretStr = SecretStr("")
+    # Explicit, time-bounded production attestation for reviewed assets, free
+    # service, native operator echoes, human coverage and credit-only inference.
+    concierge_social_verified_until: datetime | None = None
+    # Require a fresh, channel-specific provider clearance in addition to
+    # installation-wide checks. A previous app grant cannot clear a restriction.
+    concierge_social_messenger_checked_at: datetime | None = None
+    concierge_social_instagram_checked_at: datetime | None = None
+    concierge_social_messenger_cleared_until: datetime | None = None
+    concierge_social_instagram_cleared_until: datetime | None = None
+    concierge_social_claude: bool = False
+    concierge_social_apply: bool = False
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
     concierge_android_ingress_approved: bool = False
@@ -392,6 +422,16 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     log_level: str = "INFO"
+
+    @field_validator(
+        "concierge_social_messenger_checked_at", "concierge_social_instagram_checked_at"
+    )
+    @classmethod
+    def past_native_check(cls, value: datetime | None) -> datetime | None:
+        """Ignore a scheduled date at configuration load so time cannot activate it."""
+        if value is None or value.utcoffset() is None or value > datetime.now(UTC):
+            return None
+        return value
 
     @field_validator("twilio_validate_signatures", mode="before")
     @classmethod

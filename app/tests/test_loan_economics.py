@@ -494,7 +494,12 @@ def test_new_economics_models_use_a_single_following_migration():
 
     migrations = ScriptDirectory.from_config(Config("alembic.ini"))
     assert migrations.get_revision("0302_loan_economics").down_revision == "0301_loan_collection"
-    assert migrations.get_heads() == ["0354_meta_ads_manager_days"]
+    assert migrations.get_heads() == ["0359_social_inbound"]
+    assert migrations.get_revision("0359_social_inbound").down_revision == "0358_google_spend"
+    assert migrations.get_revision("0358_google_spend").down_revision == "0357_search_counters"
+    assert migrations.get_revision("0357_search_counters").down_revision == "0356_customer_doc_release"
+    assert migrations.get_revision("0356_customer_doc_release").down_revision == "0355_transfer_instructions"
+    assert migrations.get_revision("0355_transfer_instructions").down_revision == "0354_meta_ads_manager_days"
     assert migrations.get_revision("0354_meta_ads_manager_days").down_revision == "0353_field_repeat_requests"
     assert migrations.get_revision("0353_field_repeat_requests").down_revision == "0352_meta_spend"
     assert migrations.get_revision("0352_meta_spend").down_revision == "0351_concierge_claude"

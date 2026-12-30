@@ -24,8 +24,8 @@ def _features() -> str:
     items = [
         ("Track your payments", "Check your balance, due dates and payment history."),
         (
-            "Report a wire transfer",
-            "After you send a wire, upload a PDF or photo of the confirmation. We’ll verify the transfer before applying it to your loan.",
+            "Report a bank transfer",
+            "Check your loan for available wire or ACH instructions. After sending funds through your own bank, upload a PDF or photo of the confirmation. We’ll verify receipt before applying the payment.",
         ),
         ("Message our team", "Ask about a payment or get help with your loan in the portal."),
     ]
@@ -67,7 +67,7 @@ def invitation_template() -> dict[str, str]:
     )
     # The shared renderer clips the preview text at 150 characters, including tags.
     preheader = (
-        LOAN + "Check payments, report wires and get help." + OTHER + "Join your workspace." + END
+        LOAN + "Check payments, report transfers and get help." + OTHER + "Join your workspace." + END
     )
     # Keep both links on Clerk's original invitation destination. A link to the
     # public login page would drop the recipient-specific invitation ticket.

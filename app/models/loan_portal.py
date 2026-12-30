@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -23,11 +24,26 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
 
+class LoanTransferInstructions(Base):
+    """Published per-loan revisions. Never copied into payment or email metadata."""
+
+    __tablename__ = "loan_transfer_instructions"
+    facility_id: Mapped[UUID] = mapped_column(ForeignKey("coverage_closings.id"), primary_key=True)
+    version: Mapped[int] = mapped_column(primary_key=True)
+    reporting_enabled: Mapped[bool] = mapped_column(Boolean)
+    wire_available: Mapped[bool] = mapped_column(Boolean)
+    ach_available: Mapped[bool] = mapped_column(Boolean)
+    encrypted_content: Mapped[bytes | None] = mapped_column(deferred=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_by: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
+
+
 class LoanWireReport(Base):
     __tablename__ = "loan_wire_reports"
     __table_args__ = (
         UniqueConstraint("user_id", "idempotency_key", name="uq_loan_wire_submission"),
         UniqueConstraint("bank_key", name="uq_loan_wire_bank"),
+        CheckConstraint("transfer_method IN ('wire', 'ach')", name="ck_loan_report_method"),
         CheckConstraint("amount_cents > 0 AND (received_cents IS NULL OR received_cents > 0)"),
         CheckConstraint(
             "status IN ('pending','needs_info','declined','duplicate','unapplied','confirmed','reversed')"
@@ -39,6 +55,7 @@ class LoanWireReport(Base):
     facility_id: Mapped[UUID] = mapped_column(ForeignKey("coverage_closings.id"))
     user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"))
     idempotency_key: Mapped[UUID]
+    transfer_method: Mapped[str] = mapped_column(String(8), default="wire", server_default="wire")
     amount_cents: Mapped[int] = mapped_column(BigInteger)
     sent_on: Mapped[date]
     reference: Mapped[str] = mapped_column(String(200))

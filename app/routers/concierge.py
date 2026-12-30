@@ -20,7 +20,14 @@ from app.services import ultraflex_sessions as sessions
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
 from app.services.concierge import alerts as routing
-from app.services.concierge import automatic_consent, desk, followup, response_desk, state
+from app.services.concierge import (
+    automatic_consent,
+    desk,
+    followup,
+    response_desk,
+    social_link,
+    state,
+)
 from app.services.concierge import response as center
 
 
@@ -205,6 +212,37 @@ async def automation(payload: AutomaticPreferences, request: Request, db: DB):
 @router.post(PUBLIC + "/callback")
 async def callback(payload: RequestHelp, request: Request, db: DB):
     return await portal(db, request, payload=payload)
+
+
+class SocialChannel(RequestHelp):
+    channel: Literal["messenger", "instagram"]
+
+
+class SocialConsent(SocialChannel):
+    disclosure_version: Literal["uf-social-v1"]
+    agree: StrictBool
+
+
+def social_enabled():
+    if not social_link.enabled():
+        raise HTTPException(404, "Unavailable.")
+
+
+@router.get(PUBLIC + "/social", dependencies=[Depends(social_enabled)])
+async def social_status(request: Request, db: DB, locale: Language = "en"):
+    return await social_link.portal(db, request, locale=locale)
+
+
+@router.post(PUBLIC + "/social/pair", dependencies=[Depends(social_enabled)])
+async def social_pair(payload: SocialConsent, request: Request, db: DB):
+    return await social_link.portal(db, request, locale=payload.locale, payload=payload)
+
+
+@router.post(PUBLIC + "/social/revoke", dependencies=[Depends(social_enabled)])
+async def social_revoke(payload: SocialChannel, request: Request, db: DB):
+    return await social_link.portal(
+        db, request, locale=payload.locale, payload=payload, revoke=True
+    )
 
 
 @router.get(STAFF, dependencies=[Depends(require_funding_access)])

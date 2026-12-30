@@ -79,7 +79,8 @@ def test_branding_and_ticket_are_shared_but_payment_instructions_are_conditional
         assert ("manage your loan" in result["subject"]) is loan
         for label in [
             "Track your payments",
-            "Report a wire transfer",
+            "Report a bank transfer",
+            "available wire or ACH instructions",
             "PDF or photo",
             "Message our team",
         ]:

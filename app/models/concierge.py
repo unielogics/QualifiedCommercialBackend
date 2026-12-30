@@ -190,3 +190,62 @@ class ClaudeAttempt(Base):
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(24))
+
+
+class SocialPrincipal(Base):
+    """Keyed channel, company asset and sender identity. No provider identifiers."""
+
+    __tablename__ = "concierge_social_principals"
+    __table_args__ = (
+        UniqueConstraint("intake_id", "channel", name="uq_social_file_channel"),
+    )
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(12))
+    intake_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("concierge_conversations.intake_id", ondelete="SET NULL")
+    )
+    linked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    suppressed: Mapped[bool] = mapped_column(default=False)
+    paused: Mapped[bool] = mapped_column(default=False)
+    last_reply_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class SocialReceipt(Base):
+    """Deduplication survives removal of a file or an account association."""
+
+    __tablename__ = "concierge_social_receipts"
+    __table_args__ = (
+        Index("ix_social_principal", "principal_key"),
+        Index("ix_social_work", "state", "received_at"),
+        Index("ix_social_file", "intake_id"),
+    )
+    reference: Mapped[str] = mapped_column(String(64), primary_key=True)
+    principal_key: Mapped[str] = mapped_column(String(64))
+    channel: Mapped[str] = mapped_column(String(12))
+    occurred: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    intent: Mapped[str] = mapped_column(String(16))
+    state: Mapped[str] = mapped_column(String(24))
+    intake_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey("concierge_conversations.intake_id", ondelete="SET NULL")
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    action: Mapped[str | None] = mapped_column(String(20))
+
+
+class SocialPairing(Base):
+    """Latest explicit grant per file and channel. Prior changes remain in Event."""
+
+    __tablename__ = "concierge_social_pairings"
+    intake_id: Mapped[UUID] = mapped_column(
+        Uuid, ForeignKey("concierge_conversations.intake_id", ondelete="CASCADE"), primary_key=True
+    )
+    channel: Mapped[str] = mapped_column(String(12), primary_key=True)
+    code_digest: Mapped[str | None] = mapped_column(String(64), unique=True)
+    binding: Mapped[str] = mapped_column(String(64))
+    locale: Mapped[str] = mapped_column(String(2))
+    disclosure: Mapped[str] = mapped_column(String(32))
+    granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

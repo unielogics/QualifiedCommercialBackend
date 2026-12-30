@@ -58,7 +58,9 @@ from app.models.ai_token_usage import AITokenUsage  # noqa: F401
 from app.models.ai_usage_event import AIUsageEvent  # noqa: F401
 from app.models.analysis_run import AnalysisRun  # noqa: F401
 from app.models.app_settings import AppSettings  # noqa: F401
+from app.models.google_spend import GoogleSpendCache  # noqa: F401
 from app.models.meta_spend import MetaAdsManagerDay, MetaSpendCache  # noqa: F401
+from app.models.ultraflex_search import SearchDay, SearchWindow  # noqa: F401
 from app.models.application_profile import (  # noqa: F401
     ApplicationBankConsent,
     ApplicationCollectionTask,
@@ -283,6 +285,7 @@ from app.models.user import User  # noqa: F401
 from app.models.user_access import UserAccessEvent, UserLoanAccess, UserProductAccess  # noqa: F401
 from app.models import loan_portal_payments  # noqa: F401
 from app.models import loan_portal  # noqa: F401
+from app.models import loan_document_release  # noqa: F401
 from app.models.vector_log import VectorLog  # noqa: F401
 
 from app.models.chatgpt_product_feed import ChatGPTFeedConfig, ChatGPTFeedRun  # noqa: F401

@@ -48,7 +48,16 @@ class Decision:
     status: Status
 
 
-def _request(progress: program.Progress, locale: str, intent: str):
+def _request(progress: program.Progress, locale: str, intent: str, *, social: bool = False):
+    if type(social) is not bool:
+        return None
+    system = _SYSTEM
+    if social:
+        from app.services.concierge.social_guidance import INSTRUCTIONS
+
+        if type(intent) is not str or intent not in ("status", "resume", "next"):
+            return None
+        system = INSTRUCTIONS
     if (
         type(progress) is not program.Progress
         or type(locale) is not str
@@ -90,7 +99,7 @@ def _request(progress: program.Progress, locale: str, intent: str):
             "model": MODEL,
             "service_tier": "standard_only",
             "max_tokens": _MAX_TOKENS,
-            "system": _SYSTEM,
+            "system": system,
             "messages": [{"role": "user", "content": json.dumps(codes)}],
         }
     ).encode("ascii")
@@ -167,6 +176,7 @@ async def choose(
     *,
     api_key: str = "",
     bearer: SecretStr | None = None,
+    social: bool = False,
 ) -> Decision:
     """Rank approved local actions once. No environment credentials, redirects or retries."""
     if bearer is not None:
@@ -183,7 +193,7 @@ async def choose(
             return Decision("", 0, "invalid_auth")
         auth = {"x-api-key": api_key}
     try:
-        request = _request(progress, locale, intent)
+        request = _request(progress, locale, intent, social=social)
     except (TypeError, ValueError, AttributeError):
         request = None
     if request is None:

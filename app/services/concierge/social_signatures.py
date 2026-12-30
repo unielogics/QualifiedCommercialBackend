@@ -1,0 +1,327 @@
+"""Verify plain, customer-originated social webhooks and discard the content locally.
+
+Only the configured Page, Instagram professional account or YCloud WABA is in
+scope. An authenticated sender is not proof of file ownership or consent.
+"""
+
+import hmac
+import json
+import re
+import unicodedata
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from app.services.ai import concierge_progress as program
+from app.services.concierge import social_guidance
+from app.services.concierge.channels import BUSINESS_LINE
+
+_MAX_BYTES = 64 * 1024
+_MAX_MESSAGES = 32
+_FRESH = timedelta(minutes=5)
+_SKEW = timedelta(seconds=15)
+_DIGITS = re.compile(r"[1-9][0-9]{0,19}")
+_MESSAGE_ID = re.compile(r"[a-zA-Z0-9_./$+=:-]{1,512}")
+_STORY_URL = re.compile(
+    r"https://(?:[a-zA-Z0-9-]{1,63}\.){0,6}(?:cdninstagram\.com|fbcdn\.net|lookaside\.fbsbx\.com)"
+    r"/[A-Za-z0-9_~.!$&'()*+,;=:@%/?-]{1,3900}"
+)
+_ECHO = object()
+_OWN_ECHO = object()
+_ATTACHMENT = object()
+_SPANISH = {
+    "estado",
+    "como va mi solicitud",
+    "siguiente",
+    "que falta",
+    "que sigue",
+    "que necesito",
+    "continuar",
+    "reanudar",
+    "retomar",
+    "llamame",
+    "llamenme",
+    "llameme",
+    "quiero una llamada",
+    "por favor llameme",
+    "me pueden llamar",
+    "me puede llamar",
+    "pueden llamarme",
+    "puede llamarme",
+    "alto",
+    "baja",
+    "basta",
+    "cancelar",
+    "cancela",
+    "cancele",
+    "cancelen",
+}
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class Signal:
+    channel: str
+    actor: str
+    reference: str
+    occurred: datetime
+    intent: str
+    locale: str = "en"
+    pair: str = ""
+
+
+def _require(condition):
+    if not condition:
+        raise ValueError
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    _require(len(obj) == len(pairs))
+    return obj
+
+
+def _invalid_number(_):
+    raise ValueError
+
+
+def _shape(obj, required, optional=()):
+    _require(type(obj) is dict and required <= obj.keys() <= required.union(optional))
+
+
+def _verify(channel, raw, signature, secret, now):
+    # Both providers sign the exact bytes, not parsed or re-encoded JSON.
+    if channel == "whatsapp":
+        match = re.fullmatch(r"t=([1-9][0-9]{9}), *s=([0-9a-fA-F]{64})", signature)
+        _require(match)
+        stamp, supplied = match.groups()
+        signed = datetime.fromtimestamp(int(stamp), UTC)
+        _require(abs(now - signed) <= _FRESH)
+        payload = stamp.encode("ascii") + b"." + raw
+    else:
+        match = re.fullmatch(r"sha256=([0-9a-fA-F]{64})", signature)
+        _require(match)
+        supplied = match[1]
+        payload = raw
+    _require(hmac.compare_digest(hmac.digest(secret, payload, "sha256"), bytes.fromhex(supplied)))
+
+
+def _millis(value):
+    _require(type(value) is int and 10**12 <= value < 10**13)
+    return datetime.fromtimestamp(value // 1000, UTC) + timedelta(milliseconds=value % 1000)
+
+
+def _iso(value):
+    _require(
+        re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+            value,
+        )
+    )
+    return datetime.fromisoformat(value).astimezone(UTC)
+
+
+def _story_reply(channel, message):
+    # Only the actual text of a user reply is actionable. Story metadata
+    # proves neither identity nor consent. Never dereference or retain its URL.
+    _require(channel == "instagram")
+    flags = {"is_echo", "is_deleted", "is_self", "is_unsupported"}
+    _shape(message, {"text", "mid", "reply_to"}, flags | {"attachments"})
+    _require(all(message.get(key, False) is False for key in flags))
+    _shape(message["reply_to"], {"story"})
+    story = message["reply_to"]["story"]
+    _shape(story, {"id", "url"})
+    _require(_DIGITS.fullmatch(story["id"]))
+    _require(len(story["url"]) <= 4096 and _STORY_URL.fullmatch(story["url"]))
+
+
+def _meta(data, channel, asset, own_app):
+    _shape(data, {"object", "entry"})
+    _require(data["object"] == ("page" if channel == "messenger" else "instagram"))
+    entries = data["entry"]
+    _require(type(entries) is list and 0 < len(entries) <= _MAX_MESSAGES)
+    count = 0
+    for entry in entries:
+        _shape(entry, {"id", "time", "messaging"})
+        _require(entry["id"] == asset)
+        created = _millis(entry["time"])
+        events = entry["messaging"]
+        _require(type(events) is list and events)
+        count += len(events)
+        _require(count <= _MAX_MESSAGES)
+        for event in events:
+            _shape(event, {"sender", "recipient", "timestamp", "message"})
+            _shape(event["sender"], {"id"})
+            _shape(event["recipient"], {"id"})
+            sender, recipient = event["sender"]["id"], event["recipient"]["id"]
+            message = event["message"]
+            occurred = _millis(event["timestamp"])
+            has_attachment = "attachments" in message
+            if has_attachment:
+                media = message["attachments"]
+                _require(type(media) is list and media and all(type(x) is dict for x in media))
+            if sender == asset:
+                # An outbound echo can only pause work. It never proves human contact.
+                _shape(message, {"mid", "is_echo"}, {"app_id", "text", "metadata", "attachments"})
+                _require(message["is_echo"] is True and _MESSAGE_ID.fullmatch(message["mid"]))
+                _require(_DIGITS.fullmatch(recipient) and recipient != asset)
+                _require(all(type(message.get(field, "")) is str for field in ("metadata", "text")))
+                marker = _ECHO
+                if "app_id" in message:
+                    app_id = message["app_id"]
+                    _require(type(app_id) in (str, int) and _DIGITS.fullmatch(str(app_id)))
+                    if str(app_id) == own_app:
+                        marker = _OWN_ECHO
+                yield recipient, message["mid"], occurred, created, marker
+            else:
+                _require(recipient == asset and _DIGITS.fullmatch(sender))
+                if "reply_to" in message:
+                    _story_reply(channel, message)
+                else:
+                    _shape(message, {"mid"}, {"text", "attachments"})
+                if has_attachment:
+                    yield sender, message["mid"], occurred, created, _ATTACHMENT
+                    # A text sibling can only withdraw permission, never enroll
+                    # someone, trigger a reply, or cause an attachment fetch.
+                    body = message.get("text")
+                    if not (
+                        type(body) is str
+                        and 0 < len(body) <= 4096
+                        and program.classify_inbound(body) == "stop"
+                    ):
+                        continue
+                yield sender, message["mid"], occurred, created, message["text"]
+
+
+def _whatsapp(data, asset):
+    _shape(data, {"id", "type", "apiVersion", "createTime", "whatsappInboundMessage"})
+    _require(data["apiVersion"] == "v2" and data["type"] == "whatsapp.inbound_message.received")
+    _require(re.fullmatch(r"[A-Za-z0-9._:-]{6,128}", data["id"]))
+    message = data["whatsappInboundMessage"]
+    _shape(
+        message,
+        {"id", "wamid", "wabaId", "from", "to", "sendTime", "type", "text"},
+        {"customerProfile", "fromUserId", "fromParentUserId", "context"},
+    )
+    actor = message["from"]
+    _require(message["wabaId"] == asset and message["to"] == BUSINESS_LINE)
+    _require(re.fullmatch(r"\+1[2-9][0-9]{2}[2-9][0-9]{6}", actor) and actor != BUSINESS_LINE)
+    _require(_MESSAGE_ID.fullmatch(message["id"]))
+    _require(re.fullmatch(r"wamid\.[a-zA-Z0-9_./+=:-]{1,506}", message["wamid"]))
+    if "context" in message:
+        context = message["context"]
+        _shape(context, {"id", "from"})
+        _require(context["from"] == BUSINESS_LINE[1:] and _MESSAGE_ID.fullmatch(context["id"]))
+    if "customerProfile" in message:
+        profile = message["customerProfile"]
+        _shape(profile, set(), {"name", "username"})
+        _require(all(type(v) is str for v in profile.values()))
+    for name in ("fromUserId", "fromParentUserId"):
+        if name in message:
+            _require(_MESSAGE_ID.fullmatch(message[name]))
+    _require(message["type"] == "text")
+    _shape(message["text"], {"body"})
+    yield (
+        actor,
+        message["wamid"],
+        _iso(message["sendTime"]),
+        _iso(data["createTime"]),
+        message["text"]["body"],
+    )
+
+
+def _classify(channel, text, key):
+    if text is _ECHO:
+        return "takeover", "en", ""
+    _require(type(text) is str and 0 < len(text) <= 4096 and text.strip() and "\0" not in text)
+    text.encode("utf-8")  # Reject escaped, unpaired surrogates too.
+    if channel != "whatsapp" and (match := re.fullmatch(r"QC ([0-9a-f]{32})", text)):
+        pairing = hmac.digest(key, b"pair:" + channel.encode() + b":" + match[1].encode(), "sha256")
+        return "pair", "en", pairing.hex()
+    intent = program.classify_inbound(text)
+    folded = "".join(
+        ch for ch in unicodedata.normalize("NFD", text.casefold()) if not unicodedata.combining(ch)
+    )
+    phrase = " ".join(folded.strip(" \r\n\t¿?¡!.").split())
+    if intent == "handoff" and (public := social_guidance.classify(text)):
+        return *public, ""
+    return intent, "es" if phrase in _SPANISH else "en", ""
+
+
+def decode(
+    *,
+    channel: str,
+    raw: bytes,
+    signature: str,
+    secret: bytes,
+    key: bytes,
+    asset: str,
+    now: datetime,
+    own_app: str = "",
+) -> tuple[Signal, ...]:
+    """Authenticate before decoding. Caller must atomically deduplicate across deliveries."""
+    try:
+        _require(channel in ("messenger", "instagram", "whatsapp"))
+        _require(type(raw) is bytes and 0 < len(raw) <= _MAX_BYTES)
+        _require(type(signature) is str and len(signature) <= 128)
+        _require(type(secret) is bytes and len(secret) >= 16)
+        _require(type(key) is bytes and len(key) >= 32 and secret != key)
+        _require(_DIGITS.fullmatch(asset) and now.utcoffset() is not None)
+        _require(own_app == "" or _DIGITS.fullmatch(own_app))
+        now = now.astimezone(UTC)
+        _verify(channel, raw, signature, secret, now)
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique,
+            parse_constant=_invalid_number,
+            parse_float=_invalid_number,
+        )
+        events = (
+            _whatsapp(data, asset)
+            if channel == "whatsapp"
+            else _meta(data, channel, asset, own_app)
+        )
+        signals = {}
+        own_echoes_only = True
+        has_media = False
+        for actor, mid, occurred, created, text in events:
+            _require(_MESSAGE_ID.fullmatch(mid))
+            _require(
+                occurred <= now + _SKEW and occurred <= created + _SKEW and created <= now + _SKEW
+            )
+            if text is _OWN_ECHO:
+                if min(occurred, created) < now - _FRESH:
+                    own_echoes_only = False
+                continue
+            own_echoes_only = False
+            if text is _ATTACHMENT:
+                has_media = True
+                continue
+            intent, locale, pair = _classify(channel, text, key)
+            # A fresh, authenticated retry can carry a much older opt-out.
+            if intent != "stop" and min(occurred, created) < now - _FRESH:
+                continue
+            identity = f"{channel}\0{asset}\0{mid}".encode("ascii")
+            ref = hmac.digest(key, identity, "sha256").hex()
+            signal = Signal(channel, actor, ref, occurred, intent, locale, pair)
+            _require(signals.setdefault(ref, signal) == signal)
+        # Never infer a request from a caption or automate a mixed media batch.
+        # Honor a separate explicit opt-out or staff pause in that same delivery.
+        result = tuple(
+            signal
+            for signal in signals.values()
+            if not has_media or signal.intent in ("stop", "takeover")
+        )
+        _require(result or own_echoes_only)
+        return result
+    except (
+        AttributeError,
+        KeyError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        OSError,
+        RecursionError,
+    ):
+        # Do not chain provider-controlled parser errors or retain JSONDecodeError.doc.
+        pass
+    raise ValueError("invalid social event")

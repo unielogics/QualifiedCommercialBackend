@@ -176,6 +176,16 @@ def start_scheduler() -> None:
 
     gmail_push_configured = bool(get_settings().gmail_pubsub_topic)
 
+    if getattr(get_settings(), "google_ads_enabled", False):
+        from app.services.google_ads_sync import refresh_google
+
+        # The second tick is recovery only. A current verified day skips all network I/O.
+        scheduler.add_job(
+            _wrap(refresh_google), "cron", hour="10,16", minute=0, timezone="America/New_York",
+            id="google_account_spend", replace_existing=True, coalesce=True, max_instances=1,
+            misfire_grace_time=3600,
+        )
+
     if getattr(get_settings(), "meta_ads_enabled", False):
         from app.services.meta_spend import refresh_meta
 
@@ -868,6 +878,13 @@ def start_scheduler() -> None:
     from app.services.concierge import alerts as staff_alerts, response as lead_response
     from app.services.concierge.worker import run as concierge_tick
     from app.services.ez_term_drafts import purge_expired
+    from app.services.ultraflex_search import purge_search_windows
+
+    scheduler.add_job(
+        _wrap(purge_search_windows), "interval", minutes=15,
+        next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
+        id="ultraflex_search_expiry", replace_existing=True, coalesce=True, max_instances=1,
+    )
 
     scheduler.add_job(
         _wrap(purge_expired), "interval", hours=1,
@@ -878,7 +895,15 @@ def start_scheduler() -> None:
         _wrap(concierge_tick), "interval", seconds=10, id="concierge_tick",
         replace_existing=True, coalesce=True, max_instances=1,
     )
-    for handler, name in ((lead_response.tick, "lead_response"), (staff_alerts.run, "staff_response_alerts")):
+    response_jobs = [
+        (lead_response.tick, "lead_response"),
+        (staff_alerts.run, "staff_response_alerts"),
+    ]
+    if getattr(get_settings(), "concierge_social_enabled", False):
+        from app.services.concierge.social_inbound import recover as recover_social
+
+        response_jobs.append((recover_social, "social_reply_recovery"))
+    for handler, name in response_jobs:
         scheduler.add_job(
             _wrap(handler), "interval", seconds=3, id=name,
             replace_existing=True, coalesce=True, max_instances=1,

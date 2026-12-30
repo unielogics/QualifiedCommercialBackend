@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -192,11 +192,21 @@ async def test_staged_submission_waits_for_bank_and_uploads_then_records_one_cas
             final["application"]["business"].update(
                 legal_name="Synthetic  Exact, L.L.C.", entity_type="llc", start_month=7, start_year=1999,
             )
+        with monkeypatch.context() as bank:
+            bank.setattr(routes, "_check_bank", AsyncMock(return_value=("not_matched", {})))
+            returned = await client.post(f"{URL}/submit", json=final)
+            assert returned.status_code == 200 and returned.json()["bank_outcome"] == "not_matched"
+            assert "google_submission_nonce" not in returned.json()
+            enqueue.assert_not_awaited()
         submitted = await client.post(f"{URL}/submit", json=final)
         assert submitted.status_code == 200, submitted.text
         assert submitted.json()["bank_outcome"] == "prequalified"
         assert submitted.json()["review"]["target_at"]
-        assert (await client.post(f"{URL}/submit", json=final)).status_code == 200
+        one_time = submitted.json()["google_submission_nonce"]
+        assert UUID(one_time).version == 4 and "no-store" in submitted.headers["cache-control"]
+        replay = await client.post(f"{URL}/submit", json=final)
+        assert replay.status_code == 200 and "google_submission_nonce" not in replay.json()
+        assert one_time not in str(intake.intake_state) + str(enqueue.call_args)
         assert await db.scalar(select(func.count()).select_from(PublicUnderwritingIntake)) == 1
         enqueue.assert_awaited_once()
         await db.refresh(intake)

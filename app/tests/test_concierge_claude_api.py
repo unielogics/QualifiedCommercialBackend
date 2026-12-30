@@ -13,6 +13,28 @@ from app.services.concierge import claude_api as api
 KEY = "synthetic-only-key"
 
 
+@pytest.mark.parametrize("locale", ["en", "es"])
+async def test_native_prompt_never_accepts_proactive_or_arbitrary_actions(
+    locale, progress, transport
+):
+    from app.services.concierge import social_guidance
+
+    calls, _ = transport
+    for intent in ("welcome", "inactive", "send_ad", "human_agent", "follow", "callback", "secret"):
+        denied = await api.choose(progress, locale, intent, social=True, api_key=KEY)
+        assert not denied.text
+    assert not calls
+    result = await api.choose(progress, locale, "status", social=True, api_key=KEY)
+    assert result.status == "ok"
+    (wire,) = calls
+    request = json.loads(wire.content)
+    assert request["system"] == social_guidance.INSTRUCTIONS
+    assert "tools" not in request and "banking" not in str(request)
+    payload = json.loads(request["messages"][0]["content"])
+    assert set(payload) == {"phase", "state", "language", "request", "options"}
+    assert payload["language"] == locale and payload["options"] == ["check", "help"]
+
+
 @pytest.fixture
 def progress():
     return program.Progress(

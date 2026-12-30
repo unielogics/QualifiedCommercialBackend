@@ -71,7 +71,7 @@ async def build_snapshot(db, facility, from_date=None, to_date=None):
     history = [row for row in ledger["history"] if _in_period(row["date"], period)]
     cash = [row for row in history if row["method"] != "client_credit"]
     credits = [row for row in history if row["method"] == "client_credit"]
-    settled = [row for row in cash if (row["method"] in {"manual", "wire"} and row["status"] == "received") or row["status"] == payment_service.COLLECTED_TRANSFER_STATUS]
+    settled = [row for row in cash if (row["method"] in {"manual", "wire", "external_ach"} and row["status"] == "received") or row["status"] == payment_service.COLLECTED_TRANSFER_STATUS]
     pending_states = payment_service.PROCESSING_TRANSFER_STATUSES | {"action_required"}
     late_events = []
     undated_waivers = 0

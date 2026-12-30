@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import defaultdict
 from datetime import UTC
 from decimal import Decimal
 from io import BytesIO
-from types import SimpleNamespace
 
 from fastapi import HTTPException
 from fastapi.responses import Response
@@ -15,11 +13,9 @@ from reportlab.lib import colors
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-from sqlalchemy import and_, func, select
+from sqlalchemy import func, select
 
 from app.config import get_settings
-from app.models.application_offer_delivery import ApplicationOfferDeliveryItem
-from app.models.bucket import BucketFile
 from app.models.coverage_closing import CoverageClosing
 from app.models.loan_portal import LoanReminderPreference, LoanSupportMessage
 from app.models.loan_portal_payments import (
@@ -27,20 +23,16 @@ from app.models.loan_portal_payments import (
     LoanPortalPayment,
     LoanScheduleRevision,
 )
-from app.models.payments import AchMandate, PrivateFundingPaymentPlan
-from app.models.production_package import ProductionPackage, ProductionPackageRevision
-from app.models.servicing_contract import ServicingContract
 from app.services import (
+    loan_document_release,
     loan_portal_wires,
     payments,
-    servicing_documents,
 )
 from app.services import (
     loan_servicing_payments as servicing,
 )
-from app.services.application_offer_deliveries import snapshot_bytes
 from app.services.contact_safety import SUPPORT_EMAIL, is_retired_phone
-from app.services.servicing_portfolio import _term_sheet, facility_identities
+from app.services.servicing_portfolio import facility_identities
 
 
 def download(data, filename, media="application/pdf"):
@@ -63,11 +55,16 @@ async def identities(db, loans):
     return [
         dict(
             id=row[0].id,
-            closing_reference=row[0].closing_reference,
+            closing_reference=customer_reference(row[0]),
             business_name=row.business_name,
         )
         for row in await db.execute(stmt)
     ]
+
+
+def customer_reference(facility):
+    """A stable public identifier, independent of internal funding-party labels."""
+    return "LOAN-" + str(facility.id).replace("-", "").upper()[:16]
 
 
 async def preferences(db, facility, user, payload=None):
@@ -92,7 +89,7 @@ async def ledger(db, facility):
     history = []
     for group in entries.values():
         for item in group:
-            if item.get("allocation_managed") or item["method"] == "wire":
+            if item.get("allocation_managed") or item["method"] in {"wire", "external_ach"}:
                 continue
             safe = {
                 k: item[k]
@@ -137,9 +134,12 @@ async def ledger(db, facility):
                 dict(
                     id=p.id,
                     installment_id=allocated[0].installment_id if allocated else None,
-                    method={"legacy_manual": "manual", "ach": "plaid_ach", "wire": "wire"}[
-                        p.source_kind
-                    ],
+                    method={
+                        "legacy_manual": "manual",
+                        "ach": "plaid_ach",
+                        "wire": "wire",
+                        "external_ach": "external_ach",
+                    }[p.source_kind],
                     amount_cents=p.amount_cents,
                     date=p.received_on,
                     reversed_on=reversed_at.astimezone(payments.FIRM_TIMEZONE).date()
@@ -236,61 +236,11 @@ async def detail(db, facility, user):
     }
 
 
-def _agreements(facility):
-    package, rev = ProductionPackage, ProductionPackageRevision
-    query = (
-        select(
-            package.id, rev.document_title, package.executed_pdf_s3_key, package.executed_pdf_sha256
-        )
-        .join(rev, and_(rev.id == package.frozen_revision_id, rev.package_id == package.id))
-        .where(
-            package.profile_id == facility.profile_id,
-            package.status == "executed",
-            package.voided_at.is_(None),
-            package.executed_at.is_not(None),
-            package.executed_pdf_s3_key.is_not(None),
-            package.executed_pdf_sha256.is_not(None),
-        )
-    )
-    if facility.term_kind == "production_term_sheet":
-        return query.where(package.term_sheet_id == facility.term_sheet_id)
-    return query.where(
-        package.term_sheet_id == facility.servicing_agreement_id,
-        rev.id == facility.servicing_agreement_package_revision_id,
-        func.lower(package.executed_pdf_sha256) == facility.servicing_agreement_sha256,
-    )
-
-
-def _certificates(facility):
-    plan, m = PrivateFundingPaymentPlan, AchMandate
-    return (
-        select(m.id, BucketFile, m.certificate_sha256)
-        .join(plan, plan.id == m.private_plan_id)
-        .join(BucketFile, BucketFile.id == m.certificate_bucket_file_id)
-        .where(
-            plan.servicing_facility_id == facility.id,
-            m.application_profile_id == facility.profile_id,
-            m.certificate_s3_key == BucketFile.s3_key,
-            m.certificate_sha256.is_not(None),
-            BucketFile.deleted_at.is_(None),
-        )
-    )
-
-
 async def documents(db, facility):
     items = {"current": "Current payment schedule", "original": "Original payment schedule"}
-    if await _term_sheet(db, facility):
-        items["terms"] = "Accepted loan terms"
-    for record in await db.execute(
-        select(ServicingContract.id, ServicingContract.title).where(
-            ServicingContract.facility_id == facility.id
-        )
-    ):
-        items[f"filed-{record.id}"] = record.title
-    for r in await db.execute(_agreements(facility)):
-        items[f"agreement-{r.id}"] = r.document_title or "Executed loan agreement"
-    for r in await db.execute(_certificates(facility)):
-        items[f"authorization-{r[0]}"] = "Signed ACH authorization"
+    # A staff filing or signed original is not permission to disclose its
+    # funding-party details. Release only the exact copy reviewed for customers.
+    items.update(await loan_document_release.customer_documents(db, facility))
     for doc in await db.execute(
         select(LoanScheduleRevision.id, LoanScheduleRevision.version)
         .where(LoanScheduleRevision.facility_id == facility.id)
@@ -305,31 +255,8 @@ async def document(db, facility, key):
     if key not in docs:
         raise HTTPException(404, "Loan document not found.")
     kind, _, identifier = key.partition("-")
-    if kind == "terms":
-        # _term_sheet matched the exact profile, offer, source and version.
-        item = await db.get(ApplicationOfferDeliveryItem, facility.offer_item_id)
-        if item is None or item.decision_status != "accepted":
-            raise HTTPException(404, "Accepted terms not found.")
-        raw = await snapshot_bytes(item)
-    elif kind == "filed":
-        from uuid import UUID
-
-        raw = await servicing_documents.filed_contract_pdf(db, facility.id, UUID(identifier))
-    elif kind in ("agreement", "authorization"):
-        if kind == "agreement":
-            record = next(
-                r for r in await db.execute(_agreements(facility)) if str(r.id) == identifier
-            )
-            file = SimpleNamespace(s3_key=record.executed_pdf_s3_key, size_bytes=0)
-            version, digest = None, record.executed_pdf_sha256
-        else:
-            _, file, digest = next(
-                r for r in await db.execute(_certificates(facility)) if str(r[0]) == identifier
-            )
-            version = file.s3_version_id
-        raw, _, _ = await asyncio.to_thread(
-            servicing.read_private_pdf, file, version_id=version, expected_hash=digest.lower()
-        )
+    if kind in {"terms", "filed", "agreement", "authorization"}:
+        raw = await loan_document_release.customer_pdf(db, facility, key)
     else:
         query = select(LoanScheduleRevision).where(LoanScheduleRevision.facility_id == facility.id)
         if kind == "schedule":
@@ -384,7 +311,7 @@ def pdf(facility, title, lines, headers, rows):
     elements = [
         Paragraph("QUALIFIED COMMERCIAL    /    LOAN SERVICING", style["Heading5"]),
         Paragraph(escape(title), style["Title"]),
-        Paragraph(escape(f"Loan {facility.closing_reference or facility.id}"), style["Normal"]),
+        Paragraph(escape(customer_reference(facility)), style["Normal"]),
     ]
     for line in lines:
         elements.append(Paragraph(escape(line), style["Normal"]))
@@ -416,7 +343,9 @@ async def statement(db, facility, start, end):
         raise HTTPException(422, "Choose an activity period ending on or before today.")
     rows = []
     for entry in data["history"]:
-        method = entry["method"].replace("_", " ")
+        method = (
+            "Bank ACH" if entry["method"] == "external_ach" else entry["method"].replace("_", " ")
+        )
         amount = money(entry["amount_cents"])
         if start <= entry["date"] <= end:
             rows.append(
@@ -471,7 +400,7 @@ async def receipt(db, facility, payment_id):
             "Payment receipt" if e["status"] != "reversed" else "Reversed payment",
             [
                 f"Receipt {payment_id}",
-                f"{e['date']}    {e['method'].replace('_', ' ')}    {e['status']}",
+                f"{e['date']}    {'Bank ACH' if e['method'] == 'external_ach' else e['method'].replace('_', ' ')}    {e['status']}",
                 f"Amount received    {money(e['amount_cents'])}",
                 *([f"Reversed on    {e['reversed_on']}"] if e.get("reversed_on") else []),
                 f"Current credit    {money(e['credited_cents'])}",
