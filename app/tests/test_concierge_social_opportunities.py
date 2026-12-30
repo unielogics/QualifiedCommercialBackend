@@ -37,6 +37,21 @@ _TURNS = {
 }
 
 
+@pytest.mark.parametrize(
+    "language,overview,guide",
+    [
+        ("en", "A quick overview", "The guide, please"),
+        ("es", "Un resumen de UltraFlex", "La guía, por favor"),
+    ],
+)
+def test_explicit_followup_controls_the_destination(language, overview, guide):
+    assert social_guidance.classify(overview) == ("program", language)
+    assert social_guidance.classify(guide) == ("playbook", language)
+    assert "http" not in social_guidance.render_public("program", language)
+    assert social_guidance.classify("yes") is None
+    assert not social_guidance.classify(guide + " and funding terms")
+
+
 @pytest.mark.parametrize("channel", ["messenger", "instagram"])
 @pytest.mark.parametrize("language", ["en", "es"])
 async def test_welcome_to_business_goal_without_a_pitch(
