@@ -50,6 +50,7 @@ async def incoming(channel: str, request: Request, tasks: BackgroundTasks):
             secret=route.secret,
             now=now,
             own_app=route.own_app,
+            discovery=service.discovery_enabled(route),
         )
     except (ValueError, ClientDisconnect):
         return _empty(403)

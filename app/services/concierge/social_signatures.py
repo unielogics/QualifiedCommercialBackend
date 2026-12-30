@@ -56,6 +56,96 @@ _SPANISH = {
     "cancelen",
 }
 
+# Additional whole requests for native DMs. Matching only a complete sentence
+# keeps private details, quoted text and mixed requests out of automation.
+_META_REQUESTS = {
+    ("status", "en"): (
+        "how is my application going",
+        "can i check my status",
+        "what's my application status",
+        "any updates on my application",
+    ),
+    ("status", "es"): (
+        "en que va mi solicitud",
+        "cual es el estado de mi solicitud",
+        "hay novedades sobre mi solicitud",
+        "como va mi aplicacion",
+    ),
+    ("next", "en"): (
+        "what should i do next",
+        "what do i need to do next",
+        "what's my next step",
+        "what's missing from my application",
+        "what do i still need to do",
+    ),
+    ("next", "es"): (
+        "cual es el siguiente paso",
+        "cual es mi proximo paso",
+        "que falta en mi solicitud",
+        "que mas necesito para terminar mi solicitud",
+    ),
+    ("resume", "en"): (
+        "how do i resume my application",
+        "i want to continue my application",
+        "can i pick up where i left off",
+        "can you send me the link to resume",
+    ),
+    ("resume", "es"): (
+        "como retomo mi solicitud",
+        "quiero continuar mi solicitud",
+        "como puedo seguir con mi solicitud",
+        "quiero retomar mi solicitud",
+    ),
+    ("callback", "en"): (
+        "could you give me a call",
+        "i'd like a call",
+        "can someone give me a call",
+        "can you call me back",
+        "could someone call me please",
+    ),
+    ("callback", "es"): (
+        "me puedes llamar",
+        "me pueden llamar por favor",
+        "me podrian llamar",
+        "quiero que me llamen",
+        "puedes llamarme",
+        "podrias llamarme",
+    ),
+    ("handoff", "es"): (
+        "persona",
+        "quiero hablar con una persona",
+        "quiero hablar con alguien",
+        "puedo hablar con alguien del equipo",
+        "me comunicas con un asesor",
+    ),
+    ("stop", "en"): (
+        "don't dm me",
+        "do not dm me",
+        "please don't dm me",
+        "please do not dm me",
+        "don't dm me again",
+        "no more dms",
+        "please leave me off your list",
+        "don't write to me",
+        "please don't write to me",
+        "no more messages",
+        "please don't write to me again",
+        "i don't want any more messages",
+    ),
+    ("stop", "es"): (
+        "ya no quiero mensajes",
+        "no mas mensajes por favor",
+        "ya no me escribas",
+        "no vuelvas a escribirme",
+        "no quiero que me escriban",
+        "sacame de la lista",
+        "no mas dm",
+        "no mas dms",
+        "no me mandes mas dm",
+    ),
+}
+_META_LOOKUP = {text: code for code, phrases in _META_REQUESTS.items() for text in phrases}
+
 
 @dataclass(frozen=True, repr=False, slots=True)
 class Signal:
@@ -66,6 +156,7 @@ class Signal:
     intent: str
     locale: str = "en"
     pair: str = ""
+    exact_guide_request: bool = False
 
 
 def _require(condition):
@@ -247,14 +338,20 @@ def _classify(channel, text, key, *, stop_only=False):
         pairing = hmac.digest(key, b"pair:" + channel.encode() + b":" + match[1].encode(), "sha256")
         return "pair", "en", pairing.hex()
     intent = program.classify_inbound(text)
-    _require(not stop_only or intent == "stop")
     folded = "".join(
         ch for ch in unicodedata.normalize("NFD", text.casefold()) if not unicodedata.combining(ch)
     )
     phrase = " ".join(folded.strip(" \r\n\t¿?¡!.").split())
-    if intent == "handoff" and (public := social_guidance.classify(text)):
+    locale = "es" if phrase in _SPANISH else "en"
+    meta = channel in ("messenger", "instagram")
+    if meta and len(text) <= 128 and text.isprintable():
+        request = _META_LOOKUP.get(phrase.replace("’", "'"))
+        if request and (intent == "handoff" or request[0] == "stop"):
+            intent, locale = request
+    _require(not stop_only or intent == "stop")
+    if intent == "handoff" and (public := social_guidance.classify(text, meta=meta)):
         return *public, ""
-    return intent, "es" if phrase in _SPANISH else "en", ""
+    return intent, locale, ""
 
 
 def decode(
@@ -267,6 +364,7 @@ def decode(
     asset: str,
     now: datetime,
     own_app: str = "",
+    discovery: bool = False,
 ) -> tuple[Signal, ...]:
     """Authenticate before decoding. Caller must atomically deduplicate across deliveries."""
     try:
@@ -312,6 +410,16 @@ def decode(
                     continue
                 own_echoes_only = False
                 intent, locale, pair = _classify(channel, text, key, stop_only=limited)
+                if (
+                    discovery is True
+                    and channel in ("messenger", "instagram")
+                    and not limited
+                    and intent == "handoff"
+                ):
+                    from app.services.concierge import social_discovery
+
+                    if topic := social_discovery.classify(text):
+                        intent, locale = topic
             except _INVALID_EVENT:
                 if channel == "whatsapp":
                     raise
@@ -325,7 +433,10 @@ def decode(
                 continue
             identity = f"{channel}\0{asset}\0{mid}".encode("ascii")
             ref = hmac.digest(key, identity, "sha256").hex()
-            signal = Signal(channel, actor, ref, occurred, intent, locale, pair)
+            # A reviewer's one-message demonstration has a narrower grant
+            # than normal public help. Retain a boolean, never the DM.
+            exact = channel == "messenger" and intent == "playbook" and text == "PLAYBOOK"
+            signal = Signal(channel, actor, ref, occurred, intent, locale, pair, exact)
             _require(signals.setdefault(ref, signal) == signal)
         # Do not automate any part of a mixed, quoted or unsupported delivery.
         result = tuple(

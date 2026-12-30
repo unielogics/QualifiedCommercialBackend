@@ -177,7 +177,8 @@ async def test_exact_inbound_pair_to_file_to_preapproved_copy(system, channel):
     x.model.assert_awaited_once()
     x.send.assert_awaited_once()
     assert x.send.await_args.kwargs["channel"] == channel
-    assert "PERSONA" in x.send.await_args.kwargs["text"]
+    assert "IA" in x.send.await_args.kwargs["text"]
+    assert "PERSONA" not in x.send.await_args.kwargs["text"]
     assert _ACTOR not in str(x.model.await_args)
     x.reserve.assert_awaited_once()
     x.settle.assert_awaited_once()
@@ -287,10 +288,10 @@ async def test_delayed_operator_echo_can_only_hold_sender_not_a_new_file(system)
     x.send.assert_not_awaited()
 
 
-async def test_unlinked_greeting_does_not_disable_future_verified_pairing(system):
+async def test_unlinked_exception_does_not_disable_future_verified_pairing(system):
     x = system
     x.bell.return_value = False
-    assert await x.incoming("hello") == 200
+    assert await x.incoming("Could I talk to someone?") == 200
     x.bell.return_value = True
     assert await x.incoming("How do I apply?", "second") == 200
     assert x.bell.await_count == 2
