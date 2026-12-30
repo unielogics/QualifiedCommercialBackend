@@ -27,7 +27,10 @@ use sample app credentials or broaden a Page grant for production.
    `social/revoke` using a fresh version. Do not restore a suppressed sender
    by reissuing a code or by inferring an identity from a name or profile.
 4. Only an explicit, allowlisted application question can get a public start
-   link. This path has a separate switch and a one-day limit. It cannot access
+   link. A direct request for the Funding Playbook, including PLAYBOOK or GUÍA,
+   can receive only that educational link. General program questions get
+   a brief explanation without a link. Public replies have a separate switch
+   and a one-day limit. This path cannot access
    a file or invoke Claude. A verified, linked request about progress or the next
    step can use the existing bounded Claude action selector. Only status codes
    and approved options can cross that boundary. Render bilingual copy locally.
@@ -41,6 +44,60 @@ use sample app credentials or broaden a Page grant for production.
    delivery, a customer reply, a human attempt or a completed callback.
 
 ## Activation and evidence
+
+### Operator rules for Messenger and Instagram
+
+Treat a restriction, missing proof, failed native permission or provider rate
+limit as a hold. Never retry, substitute accounts, reply through another channel
+or send a DM based on a follow, reaction, view, comment or bare ad click. A
+signed Instagram text reply to a Story counts only as an inbound message.
+Discard its Story context without fetching media. Unrecognized formats,
+attachments and other unsupported interactions cannot grant reply authority.
+
+The [Meta Send API](https://developers.facebook.com/docs/messenger-platform/send-messages/)
+describes the ordinary 24-hour window. Some first messages from eligible ads
+can have a longer window under [Meta's Instagram changelog](https://developers.facebook.com/documentation/business-messaging/instagram-messaging/changelog/).
+QC does not assume any exception. The sender must initiate a fresh message
+and the two-minute service target must still be open. There is no automated
+Human Agent tag, marketing tag, follow-up or paid fallback.
+
+Use approved bilingual wording. Do not request, repeat or quote contact
+details, birth dates, IDs, passwords, verification codes, income, balances,
+statements, tax numbers, credit data or other private information in a DM.
+Use the verified form for private work. Do not quote individualized rates,
+amounts or terms, guarantee approval, collect a signature, create urgency
+or make an eligibility decision. Route staff requests and exceptions without
+reporting a completed call or delivery. Treat STOP as immediate withdrawal.
+
+The social selector has separate fixed instructions. No customer chat is
+used to train a model. Restrict tools to the signed turn. Provide Claude
+only the allowlisted state projection and require a recognized action.
+Compare the complete message to the local catalog again at the transport.
+
+### Channel clearance
+
+Verify the exact asset in the provider's native status screen. Record the
+actual timezone-aware check time and a separate expiration for that channel
+using `CONCIERGE_SOCIAL_MESSENGER_CHECKED_AT` and `CONCIERGE_SOCIAL_MESSENGER_CLEARED_UNTIL`,
+or `CONCIERGE_SOCIAL_INSTAGRAM_CHECKED_AT` and `CONCIERGE_SOCIAL_INSTAGRAM_CLEARED_UNTIL`.
+Leave unset if uncertain. Each grant lasts at most 24 hours from the check.
+Earlier requests remain ineligible even if still fresh. An expected
+end date, elapsed time or a valid OAuth token is insufficient to grant access.
+Do not schedule automatic renewal. Remove the clearance immediately upon
+a restriction. Keep the opt-out handler available under approved review
+access without offering new account links.
+
+Provider HTTP 401, 403 or 429 sets a channel-wide hold under a transaction lock
+and requests one private owner bell. The same rule applies to recognized Graph
+[permission, policy and session errors](https://developers.facebook.com/docs/graph-api/guides/error-handling/)
+and [rate limits](https://developers.facebook.com/docs/graph-api/overview/rate-limiting/)
+inside the provider response, including HTTP 400 with a retry hint.
+Check the native account manually.
+Do not reset the hold automatically or discard the table on rollback.
+Resumption requires an authorized operational review of the specific control
+row and renewed permissions. Never clear an applicant's suppression.
+
+### Release checks
 
 - Keep `CONCIERGE_SOCIAL_ENABLED` false until the integration is ready. The
   independent channel modes default to `off`. Use `review` first with a
@@ -59,7 +116,7 @@ use sample app credentials or broaden a Page grant for production.
   approved, isolated credit-only inference identity, sufficient unexpired
   reservation budget and no paid overflow for the file-aware path. Set a short,
   timezone-aware `CONCIERGE_SOCIAL_VERIFIED_UNTIL` only for that verified
-  period. It expires automatically. The application-link and Claude switches
+  period. It expires automatically. The public-answer and Claude switches
   are separate and default off. Test first with an explicitly authorized QA
   recipient. Never count a simulation as provider delivery.
 - WhatsApp supports only `off` and future signed review. It has no send

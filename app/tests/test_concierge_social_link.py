@@ -62,6 +62,10 @@ def settings(monkeypatch):
         "concierge_social_meta_app_id": "10003",
         "concierge_social_messenger": "review",
         "concierge_social_instagram": "review",
+        "concierge_social_messenger_checked_at": datetime.now(UTC) - timedelta(minutes=5),
+        "concierge_social_instagram_checked_at": datetime.now(UTC) - timedelta(minutes=5),
+        "concierge_social_messenger_cleared_until": datetime.now(UTC) + timedelta(hours=1),
+        "concierge_social_instagram_cleared_until": datetime.now(UTC) + timedelta(hours=1),
     }.items():
         monkeypatch.setattr(cfg, key, value)
     return cfg

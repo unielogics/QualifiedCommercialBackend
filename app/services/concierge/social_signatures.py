@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from app.services.ai import concierge_progress as program
+from app.services.concierge import social_guidance
 from app.services.concierge.channels import BUSINESS_LINE
 
 _MAX_BYTES = 64 * 1024
@@ -20,6 +21,10 @@ _FRESH = timedelta(minutes=5)
 _SKEW = timedelta(seconds=15)
 _DIGITS = re.compile(r"[1-9][0-9]{0,19}")
 _MESSAGE_ID = re.compile(r"[a-zA-Z0-9_./$+=:-]{1,512}")
+_STORY_URL = re.compile(
+    r"https://(?:[a-zA-Z0-9-]{1,63}\.){0,6}(?:cdninstagram\.com|fbcdn\.net|lookaside\.fbsbx\.com)"
+    r"/[A-Za-z0-9_~.!$&'()*+,;=:@%/?-]{1,3900}"
+)
 _ECHO = object()
 _OWN_ECHO = object()
 _ATTACHMENT = object()
@@ -49,12 +54,6 @@ _SPANISH = {
     "cancela",
     "cancele",
     "cancelen",
-}
-_APPLY = {
-    "how do i apply": "en",
-    "how can i apply": "en",
-    "como solicito": "es",
-    "como puedo aplicar": "es",
 }
 
 
@@ -121,6 +120,20 @@ def _iso(value):
     return datetime.fromisoformat(value).astimezone(UTC)
 
 
+def _story_reply(channel, message):
+    # Only the actual text of a user reply is actionable. Story metadata
+    # proves neither identity nor consent. Never dereference or retain its URL.
+    _require(channel == "instagram")
+    flags = {"is_echo", "is_deleted", "is_self", "is_unsupported"}
+    _shape(message, {"text", "mid", "reply_to"}, flags | {"attachments"})
+    _require(all(message.get(key, False) is False for key in flags))
+    _shape(message["reply_to"], {"story"})
+    story = message["reply_to"]["story"]
+    _shape(story, {"id", "url"})
+    _require(_DIGITS.fullmatch(story["id"]))
+    _require(len(story["url"]) <= 4096 and _STORY_URL.fullmatch(story["url"]))
+
+
 def _meta(data, channel, asset, own_app):
     _shape(data, {"object", "entry"})
     _require(data["object"] == ("page" if channel == "messenger" else "instagram"))
@@ -161,7 +174,10 @@ def _meta(data, channel, asset, own_app):
                 yield recipient, message["mid"], occurred, created, marker
             else:
                 _require(recipient == asset and _DIGITS.fullmatch(sender))
-                _shape(message, {"mid"}, {"text", "attachments"})
+                if "reply_to" in message:
+                    _story_reply(channel, message)
+                else:
+                    _shape(message, {"mid"}, {"text", "attachments"})
                 if has_attachment:
                     yield sender, message["mid"], occurred, created, _ATTACHMENT
                     # A text sibling can only withdraw permission, never enroll
@@ -226,8 +242,8 @@ def _classify(channel, text, key):
         ch for ch in unicodedata.normalize("NFD", text.casefold()) if not unicodedata.combining(ch)
     )
     phrase = " ".join(folded.strip(" \r\n\t¿?¡!.").split())
-    if intent == "handoff" and phrase in _APPLY:
-        return "apply", _APPLY[phrase], ""
+    if intent == "handoff" and (public := social_guidance.classify(text)):
+        return *public, ""
     return intent, "es" if phrase in _SPANISH else "en", ""
 
 

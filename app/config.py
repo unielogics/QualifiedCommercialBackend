@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import copy
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Literal
 
@@ -260,6 +260,12 @@ class Settings(BaseSettings):
     # Explicit, time-bounded production attestation for reviewed assets, free
     # service, native operator echoes, human coverage and credit-only inference.
     concierge_social_verified_until: datetime | None = None
+    # Require a fresh, channel-specific provider clearance in addition to
+    # installation-wide checks. A previous app grant cannot clear a restriction.
+    concierge_social_messenger_checked_at: datetime | None = None
+    concierge_social_instagram_checked_at: datetime | None = None
+    concierge_social_messenger_cleared_until: datetime | None = None
+    concierge_social_instagram_cleared_until: datetime | None = None
     concierge_social_claude: bool = False
     concierge_social_apply: bool = False
     concierge_automation: bool = False
@@ -416,6 +422,16 @@ class Settings(BaseSettings):
 
     app_env: str = "development"
     log_level: str = "INFO"
+
+    @field_validator(
+        "concierge_social_messenger_checked_at", "concierge_social_instagram_checked_at"
+    )
+    @classmethod
+    def past_native_check(cls, value: datetime | None) -> datetime | None:
+        """Ignore a scheduled date at configuration load so time cannot activate it."""
+        if value is None or value.utcoffset() is None or value > datetime.now(UTC):
+            return None
+        return value
 
     @field_validator("twilio_validate_signatures", mode="before")
     @classmethod

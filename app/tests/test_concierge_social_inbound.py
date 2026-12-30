@@ -55,6 +55,10 @@ async def system(room, staged_app, monkeypatch):  # noqa: F811
         "concierge_social_apply": True,
         "concierge_social_claude": True,
         "concierge_social_verified_until": now + timedelta(hours=1),
+        "concierge_social_messenger_checked_at": now - timedelta(minutes=5),
+        "concierge_social_instagram_checked_at": now - timedelta(minutes=5),
+        "concierge_social_messenger_cleared_until": now + timedelta(hours=1),
+        "concierge_social_instagram_cleared_until": now + timedelta(hours=1),
         "concierge_claude_start_at": now - timedelta(seconds=8),
         "concierge_claude_expires_at": now + timedelta(hours=1),
         "concierge_claude_api_key": SecretStr("fake-model-only"),
@@ -92,6 +96,7 @@ async def system(room, staged_app, monkeypatch):  # noqa: F811
         invalid=False,
         wrong=False,
         echo=False,
+        story=None,
     ):
         asset = PAGE if channel == "messenger" else _ASSET
         data = _event(channel, body, asset=asset if not wrong else "111111")
@@ -99,6 +104,8 @@ async def system(room, staged_app, monkeypatch):  # noqa: F811
         item = entry["messaging"][0]
         item["sender"]["id"] = actor_id
         item["message"]["mid"] = "mid." + mid
+        if story is not None:
+            item["message"]["reply_to"] = {"story": story}
         if echo:
             item["sender"], item["recipient"] = item["recipient"], item["sender"]
             item["message"]["is_echo"] = True
@@ -147,7 +154,7 @@ async def test_explicit_general_question_only_without_file(system, channel, ques
     assert await x.incoming(question, channel=channel) == 200
     assert await x.incoming(question, mid="rapid", channel=channel) == 200
     x.send.assert_awaited_once()
-    assert x.send.await_args.kwargs["text"] == svc._apply(locale)
+    assert x.send.await_args.kwargs["text"] == svc.social_guidance.render_public("apply", locale)
     assert x.send.await_args.kwargs["asset"] == PAGE
     assert x.send.await_args.kwargs["actor"] == _ACTOR
     async with x.factory() as db:
