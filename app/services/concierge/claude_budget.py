@@ -19,7 +19,7 @@ from app.services.concierge.claude_api import RESERVE_MICROS, Status
 CAP_MICROS = 100_000_000
 _CENT = 10_000
 _RETRY = timedelta(seconds=60)
-_THRESHOLDS = ("90", "75", "50")
+_THRESHOLDS = claude_alerts.THRESHOLDS
 _REASONS = ("exhausted", "setup", "budget", "provider", *_THRESHOLDS)
 _HARD_STOPS = {"invalid_auth": "setup", "exhausted": "exhausted", "budget": "budget"}
 
@@ -29,7 +29,24 @@ def _utc(stamp):
     return stamp.replace(tzinfo=stamp.tzinfo or UTC).astimezone(UTC) if stamp else None
 
 
-def _grant():
+def _max_only(cfg, end: datetime) -> bool:
+    """Require an independent verification of provider-side cutoff for this grant.
+
+    This is an operator attestation, not a live read of Anthropic's balance.
+    Production inference also requires an isolated identity in the linked org.
+    """
+    until = getattr(cfg, "concierge_claude_max_only_until", None)
+    if not isinstance(until, datetime) or until.utcoffset() is None or until != end:
+        return False
+    org = getattr(cfg, "concierge_claude_max_organization_id", "")
+    return bool(
+        getattr(cfg, "concierge_claude_wif_enabled", False)
+        and org
+        and org == getattr(cfg, "concierge_claude_wif_organization_id", None)
+    )
+
+
+def _grant(*, settling=False):
     cfg = get_settings()
     end = getattr(cfg, "concierge_claude_expires_at", None)
     opening = getattr(cfg, "concierge_claude_opening_cents", None)
@@ -37,7 +54,10 @@ def _grant():
         return None
     if type(opening) is not int or not 0 <= opening * _CENT <= CAP_MICROS:
         return None
-    return end.astimezone(UTC), opening * _CENT, claude_identity.configured(cfg)
+    verified = _max_only(cfg, end)
+    if not verified and not settling:
+        return None
+    return end.astimezone(UTC), opening * _CENT, verified and claude_identity.configured(cfg)
 
 
 async def _locked(db, grant, *, create):
@@ -88,7 +108,12 @@ def _state(row, grant, now):
         return "unconfigured"
     if now >= grant[0]:
         return "expired"
-    if row.stop_reason or CAP_MICROS - row.opening_micros - row.used_micros < RESERVE_MICROS:
+    # Do not start or resume a model call across the expiry boundary.
+    if (
+        row.stop_reason
+        or grant[0] - now <= timedelta(seconds=15)
+        or CAP_MICROS - row.opening_micros - row.used_micros < RESERVE_MICROS
+    ):
         return "stopped"
     if not grant[2]:
         return "unconfigured"
@@ -111,13 +136,17 @@ async def _notices(db, row, grant, now, *, failure=None):
         pending.discard("setup")
         if failure:
             pending.add(failure)
+        # Keep a missed 20%-remaining warning until a successful owner bell.
+        # A complete cutoff supersedes it with the stronger hard stop above.
+        overdue = "80" in pending
         pending.difference_update(_THRESHOLDS)
         for threshold in _THRESHOLDS:
             if spent * 100 >= int(threshold) * CAP_MICROS:
-                pending.add(threshold)
+                pending.add("80" if overdue else threshold)
                 break
     pending -= sent
-    urgent = bool(row.stop_reason and pending - _codes(row.pending))
+    new = pending - _codes(row.pending)
+    urgent = bool(new and (row.stop_reason or new.intersection({"80", "90"})))
     row.pending = _encode(pending)
     if not pending:
         row.notice_retry_at = None
@@ -159,7 +188,9 @@ async def reserve(db: AsyncSession, now: datetime) -> bool:
 
 async def settle(db: AsyncSession, now: datetime, cost_micros: int | None, status: Status) -> None:
     """Settle a previously held request, including late or uncertain outcomes."""
-    grant = _grant()
+    # Revoking the attestation stops new reservations but must never erase
+    # the cost of a request already dispatched under the previous approval.
+    grant = _grant(settling=True)
     if not grant:
         return
     row = await _locked(db, grant, create=False)

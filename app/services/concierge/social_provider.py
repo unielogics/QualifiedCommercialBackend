@@ -18,7 +18,7 @@ from typing import Literal
 
 import httpx
 
-from app.services.concierge import social_guidance
+from app.services.concierge import social_dialogue, social_guidance
 
 _GRAPH = "https://graph.facebook.com/v27.0"
 _ID = re.compile(r"[1-9][0-9]{0,19}")
@@ -77,13 +77,13 @@ def _approved(text: str) -> bool:
     for locale in ("en", "es"):
         if any(
             text == social_guidance.render_public(intent, locale)
-            for intent in ("apply", "program", "playbook")
+            for intent in social_guidance.PUBLIC_INTENTS
         ) or any(
             text == social_guidance.render_step(locale, action)
             for action in social_guidance.STEP_ACTIONS
         ):
             return True
-    return False
+    return social_dialogue.approved(text)
 
 
 def _unique(pairs):

@@ -266,8 +266,20 @@ class Settings(BaseSettings):
     concierge_social_instagram_checked_at: datetime | None = None
     concierge_social_messenger_cleared_until: datetime | None = None
     concierge_social_instagram_cleared_until: datetime | None = None
+    # Exact reviewed app, Page, native account and permitted audience.
+    # Empty or malformed grants disable pairing and automated responses.
+    concierge_social_messenger_scope: SecretStr = SecretStr("")
+    concierge_social_instagram_scope: SecretStr = SecretStr("")
     concierge_social_claude: bool = False
     concierge_social_apply: bool = False
+    # Only signed, fresh, person-initiated Messenger and Instagram turns.
+    # This does not change the hours of staff, reminders or any other channel.
+    concierge_social_inbound_after_hours: bool = False
+    # Compose public DM replies from approved topic codes. Never fall back to
+    # fixed copy when the model or the credit grant is unavailable.
+    concierge_social_dialogue: bool = False
+    # Only eligible, user-initiated social turns. No subscription to follows.
+    concierge_social_discovery: bool = False
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
     concierge_android_ingress_approved: bool = False
@@ -285,6 +297,10 @@ class Settings(BaseSettings):
     concierge_claude_start_at: datetime | None = None
     concierge_claude_expires_at: datetime | None = None
     concierge_claude_opening_cents: int = Field(default=10000, ge=0, le=10000)
+    # Manual, grant-specific billing verification. The operator must first
+    # verify that the provider blocks any charge beyond the Max allowance.
+    concierge_claude_max_only_until: datetime | None = None
+    concierge_claude_max_organization_id: str = ""
     ultraflex_decision_sla_enabled: bool = False
     ultraflex_soft_pull_confirmed: bool = False
 

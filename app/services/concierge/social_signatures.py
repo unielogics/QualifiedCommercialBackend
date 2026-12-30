@@ -27,7 +27,7 @@ _STORY_URL = re.compile(
 )
 _ECHO = object()
 _OWN_ECHO = object()
-_ATTACHMENT = object()
+_INVALID_EVENT = (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError)
 _SPANISH = {
     "estado",
     "como va mi solicitud",
@@ -56,6 +56,96 @@ _SPANISH = {
     "cancelen",
 }
 
+# Additional whole requests for native DMs. Matching only a complete sentence
+# keeps private details, quoted text and mixed requests out of automation.
+_META_REQUESTS = {
+    ("status", "en"): (
+        "how is my application going",
+        "can i check my status",
+        "what's my application status",
+        "any updates on my application",
+    ),
+    ("status", "es"): (
+        "en que va mi solicitud",
+        "cual es el estado de mi solicitud",
+        "hay novedades sobre mi solicitud",
+        "como va mi aplicacion",
+    ),
+    ("next", "en"): (
+        "what should i do next",
+        "what do i need to do next",
+        "what's my next step",
+        "what's missing from my application",
+        "what do i still need to do",
+    ),
+    ("next", "es"): (
+        "cual es el siguiente paso",
+        "cual es mi proximo paso",
+        "que falta en mi solicitud",
+        "que mas necesito para terminar mi solicitud",
+    ),
+    ("resume", "en"): (
+        "how do i resume my application",
+        "i want to continue my application",
+        "can i pick up where i left off",
+        "can you send me the link to resume",
+    ),
+    ("resume", "es"): (
+        "como retomo mi solicitud",
+        "quiero continuar mi solicitud",
+        "como puedo seguir con mi solicitud",
+        "quiero retomar mi solicitud",
+    ),
+    ("callback", "en"): (
+        "could you give me a call",
+        "i'd like a call",
+        "can someone give me a call",
+        "can you call me back",
+        "could someone call me please",
+    ),
+    ("callback", "es"): (
+        "me puedes llamar",
+        "me pueden llamar por favor",
+        "me podrian llamar",
+        "quiero que me llamen",
+        "puedes llamarme",
+        "podrias llamarme",
+    ),
+    ("handoff", "es"): (
+        "persona",
+        "quiero hablar con una persona",
+        "quiero hablar con alguien",
+        "puedo hablar con alguien del equipo",
+        "me comunicas con un asesor",
+    ),
+    ("stop", "en"): (
+        "don't dm me",
+        "do not dm me",
+        "please don't dm me",
+        "please do not dm me",
+        "don't dm me again",
+        "no more dms",
+        "please leave me off your list",
+        "don't write to me",
+        "please don't write to me",
+        "no more messages",
+        "please don't write to me again",
+        "i don't want any more messages",
+    ),
+    ("stop", "es"): (
+        "ya no quiero mensajes",
+        "no mas mensajes por favor",
+        "ya no me escribas",
+        "no vuelvas a escribirme",
+        "no quiero que me escriban",
+        "sacame de la lista",
+        "no mas dm",
+        "no mas dms",
+        "no me mandes mas dm",
+    ),
+}
+_META_LOOKUP = {text: code for code, phrases in _META_REQUESTS.items() for text in phrases}
+
 
 @dataclass(frozen=True, repr=False, slots=True)
 class Signal:
@@ -66,6 +156,7 @@ class Signal:
     intent: str
     locale: str = "en"
     pair: str = ""
+    exact_guide_request: bool = False
 
 
 def _require(condition):
@@ -134,7 +225,8 @@ def _story_reply(channel, message):
     _require(len(story["url"]) <= 4096 and _STORY_URL.fullmatch(story["url"]))
 
 
-def _meta(data, channel, asset, own_app):
+def _meta(data, channel, asset):
+    # Envelope, asset and batch limits are mandatory for the whole delivery.
     _shape(data, {"object", "entry"})
     _require(data["object"] == ("page" if channel == "messenger" else "instagram"))
     entries = data["entry"]
@@ -149,47 +241,51 @@ def _meta(data, channel, asset, own_app):
         count += len(events)
         _require(count <= _MAX_MESSAGES)
         for event in events:
-            _shape(event, {"sender", "recipient", "timestamp", "message"})
-            _shape(event["sender"], {"id"})
-            _shape(event["recipient"], {"id"})
-            sender, recipient = event["sender"]["id"], event["recipient"]["id"]
-            message = event["message"]
-            occurred = _millis(event["timestamp"])
-            has_attachment = "attachments" in message
-            if has_attachment:
-                media = message["attachments"]
-                _require(type(media) is list and media and all(type(x) is dict for x in media))
-            if sender == asset:
-                # An outbound echo can only pause work. It never proves human contact.
-                _shape(message, {"mid", "is_echo"}, {"app_id", "text", "metadata", "attachments"})
-                _require(message["is_echo"] is True and _MESSAGE_ID.fullmatch(message["mid"]))
-                _require(_DIGITS.fullmatch(recipient) and recipient != asset)
-                _require(all(type(message.get(field, "")) is str for field in ("metadata", "text")))
-                marker = _ECHO
-                if "app_id" in message:
-                    app_id = message["app_id"]
-                    _require(type(app_id) in (str, int) and _DIGITS.fullmatch(str(app_id)))
-                    if str(app_id) == own_app:
-                        marker = _OWN_ECHO
-                yield recipient, message["mid"], occurred, created, marker
-            else:
-                _require(recipient == asset and _DIGITS.fullmatch(sender))
-                if "reply_to" in message:
-                    _story_reply(channel, message)
-                else:
-                    _shape(message, {"mid"}, {"text", "attachments"})
-                if has_attachment:
-                    yield sender, message["mid"], occurred, created, _ATTACHMENT
-                    # A text sibling can only withdraw permission, never enroll
-                    # someone, trigger a reply, or cause an attachment fetch.
-                    body = message.get("text")
-                    if not (
-                        type(body) is str
-                        and 0 < len(body) <= 4096
-                        and program.classify_inbound(body) == "stop"
-                    ):
-                        continue
-                yield sender, message["mid"], occurred, created, message["text"]
+            yield created, event
+
+
+def _meta_event(event, channel, asset, own_app):
+    _shape(event, {"sender", "recipient", "timestamp", "message"})
+    _shape(event["sender"], {"id"})
+    _shape(event["recipient"], {"id"})
+    sender, recipient = event["sender"]["id"], event["recipient"]["id"]
+    message = event["message"]
+    occurred = _millis(event["timestamp"])
+    _require(type(message) is dict)
+    if "attachments" in message:
+        media = message["attachments"]
+        _require(type(media) is list and media and all(type(x) is dict for x in media))
+    # Validate the quoted ID structurally only. Never fetch a message or use its
+    # identifier for attribution, deduplication, pairing or response authority.
+    context = message.get("reply_to")
+    quoted = type(context) is dict and "mid" in context
+    if quoted:
+        _shape(context, {"mid"})
+        _require(_MESSAGE_ID.fullmatch(context["mid"]))
+    if sender == asset:
+        # An outbound echo can only pause work. It never proves human contact.
+        optional = {"app_id", "text", "metadata", "attachments"}
+        if quoted:
+            optional.add("reply_to")
+        _shape(message, {"mid", "is_echo"}, optional)
+        _require(message["is_echo"] is True)
+        _require(_DIGITS.fullmatch(recipient) and recipient != asset)
+        _require(all(type(message.get(field, "")) is str for field in ("metadata", "text")))
+        marker = _ECHO
+        if "app_id" in message:
+            app_id = message["app_id"]
+            _require(type(app_id) in (str, int) and _DIGITS.fullmatch(str(app_id)))
+            if str(app_id) == own_app:
+                marker = _OWN_ECHO
+        return recipient, message["mid"], occurred, marker, quoted
+    _require(recipient == asset and _DIGITS.fullmatch(sender))
+    if quoted:
+        _shape(message, {"mid", "text", "reply_to"}, {"attachments"})
+    elif "reply_to" in message:
+        _story_reply(channel, message)
+    else:
+        _shape(message, {"mid"}, {"text", "attachments"})
+    return sender, message["mid"], occurred, message.get("text"), quoted or "attachments" in message
 
 
 def _whatsapp(data, asset):
@@ -229,12 +325,16 @@ def _whatsapp(data, asset):
     )
 
 
-def _classify(channel, text, key):
+def _classify(channel, text, key, *, stop_only=False):
     if text is _ECHO:
         return "takeover", "en", ""
     _require(type(text) is str and 0 < len(text) <= 4096 and text.strip() and "\0" not in text)
     text.encode("utf-8")  # Reject escaped, unpaired surrogates too.
-    if channel != "whatsapp" and (match := re.fullmatch(r"QC ([0-9a-f]{32})", text)):
+    if (
+        not stop_only
+        and channel != "whatsapp"
+        and (match := re.fullmatch(r"QC ([0-9a-f]{32})", text))
+    ):
         pairing = hmac.digest(key, b"pair:" + channel.encode() + b":" + match[1].encode(), "sha256")
         return "pair", "en", pairing.hex()
     intent = program.classify_inbound(text)
@@ -242,9 +342,16 @@ def _classify(channel, text, key):
         ch for ch in unicodedata.normalize("NFD", text.casefold()) if not unicodedata.combining(ch)
     )
     phrase = " ".join(folded.strip(" \r\n\t¿?¡!.").split())
-    if intent == "handoff" and (public := social_guidance.classify(text)):
+    locale = "es" if phrase in _SPANISH else "en"
+    meta = channel in ("messenger", "instagram")
+    if meta and len(text) <= 128 and text.isprintable():
+        request = _META_LOOKUP.get(phrase.replace("’", "'"))
+        if request and (intent == "handoff" or request[0] == "stop"):
+            intent, locale = request
+    _require(not stop_only or intent == "stop")
+    if intent == "handoff" and (public := social_guidance.classify(text, meta=meta)):
         return *public, ""
-    return intent, "es" if phrase in _SPANISH else "en", ""
+    return intent, locale, ""
 
 
 def decode(
@@ -257,6 +364,7 @@ def decode(
     asset: str,
     now: datetime,
     own_app: str = "",
+    discovery: bool = False,
 ) -> tuple[Signal, ...]:
     """Authenticate before decoding. Caller must atomically deduplicate across deliveries."""
     try:
@@ -275,41 +383,66 @@ def decode(
             parse_constant=_invalid_number,
             parse_float=_invalid_number,
         )
-        events = (
-            _whatsapp(data, asset)
-            if channel == "whatsapp"
-            else _meta(data, channel, asset, own_app)
-        )
+        events = _whatsapp(data, asset) if channel == "whatsapp" else _meta(data, channel, asset)
         signals = {}
         own_echoes_only = True
-        has_media = False
-        for actor, mid, occurred, created, text in events:
-            _require(_MESSAGE_ID.fullmatch(mid))
-            _require(
-                occurred <= now + _SKEW and occurred <= created + _SKEW and created <= now + _SKEW
-            )
-            if text is _OWN_ECHO:
-                if min(occurred, created) < now - _FRESH:
-                    own_echoes_only = False
+        controls_only = False
+        for item in events:
+            try:
+                if channel == "whatsapp":
+                    actor, mid, occurred, created, text = item
+                    limited = False
+                else:
+                    created, event = item
+                    actor, mid, occurred, text, limited = _meta_event(
+                        event, channel, asset, own_app
+                    )
+                _require(_MESSAGE_ID.fullmatch(mid))
+                _require(
+                    occurred <= now + _SKEW
+                    and occurred <= created + _SKEW
+                    and created <= now + _SKEW
+                )
+                controls_only |= limited
+                if text is _OWN_ECHO:
+                    if min(occurred, created) < now - _FRESH:
+                        own_echoes_only = False
+                    continue
+                own_echoes_only = False
+                intent, locale, pair = _classify(channel, text, key, stop_only=limited)
+                if (
+                    discovery is True
+                    and channel in ("messenger", "instagram")
+                    and not limited
+                    and intent == "handoff"
+                ):
+                    from app.services.concierge import social_discovery
+
+                    if topic := social_discovery.classify(text):
+                        intent, locale = topic
+            except _INVALID_EVENT:
+                if channel == "whatsapp":
+                    raise
+                # A malformed sibling cannot authorize anything or swallow a
+                # separately validated withdrawal or staff takeover.
+                controls_only = True
+                own_echoes_only = False
                 continue
-            own_echoes_only = False
-            if text is _ATTACHMENT:
-                has_media = True
-                continue
-            intent, locale, pair = _classify(channel, text, key)
             # A fresh, authenticated retry can carry a much older opt-out.
             if intent != "stop" and min(occurred, created) < now - _FRESH:
                 continue
             identity = f"{channel}\0{asset}\0{mid}".encode("ascii")
             ref = hmac.digest(key, identity, "sha256").hex()
-            signal = Signal(channel, actor, ref, occurred, intent, locale, pair)
+            # A reviewer's one-message demonstration has a narrower grant
+            # than normal public help. Retain a boolean, never the DM.
+            exact = channel == "messenger" and intent == "playbook" and text == "PLAYBOOK"
+            signal = Signal(channel, actor, ref, occurred, intent, locale, pair, exact)
             _require(signals.setdefault(ref, signal) == signal)
-        # Never infer a request from a caption or automate a mixed media batch.
-        # Honor a separate explicit opt-out or staff pause in that same delivery.
+        # Do not automate any part of a mixed, quoted or unsupported delivery.
         result = tuple(
             signal
             for signal in signals.values()
-            if not has_media or signal.intent in ("stop", "takeover")
+            if not controls_only or signal.intent in ("stop", "takeover")
         )
         _require(result or own_echoes_only)
         return result

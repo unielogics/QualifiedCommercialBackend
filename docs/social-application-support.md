@@ -30,8 +30,8 @@ use sample app credentials or broaden a Page grant for production.
    link. A direct request for the Funding Playbook, including PLAYBOOK or GUÍA,
    can receive only that educational link. General program questions get
    a brief explanation without a link. Public replies have a separate switch
-   and a one-day limit. This path cannot access
-   a file or invoke Claude. A verified, linked request about progress or the next
+   and cannot access a file. By default, one local public answer is allowed
+   per day. See the optional dialogue rules below. A verified, linked request about progress or the next
    step can use the existing bounded Claude action selector. Only status codes
    and approved options can cross that boundary. Render bilingual copy locally.
    Financial and ambiguous questions, human requests and exceptions go to
@@ -74,7 +74,94 @@ used to train a model. Restrict tools to the signed turn. Provide Claude
 only the allowlisted state projection and require a recognized action.
 Compare the complete message to the local catalog again at the transport.
 
+### Optional inbound conversation
+
+- Leave `CONCIERGE_SOCIAL_DIALOGUE` off until credit and identity checks
+  pass. It also requires `CONCIERGE_SOCIAL_APPLY`. With both enabled,
+  the public model sees only the language, current and previous topic codes
+  and approved phrase groups. It composes one sentence. Reject any result
+  outside that language and topic. QC supplies the AI introduction and
+  requested link. A timeout, invalid sentence or exhausted budget holds
+  the response. Never forward a DM, name, profile, identifier or file.
+- Every new turn requires a fresh signed request. An unlinked person can
+  ask about the program, request a guide and ask to apply, in any order.
+  A greeting is valid only at the start. Allow each topic at most once
+  per rolling 24 hours and only after confirmed acceptance of the prior
+  turn. Single-recipient pilots retain the one-answer limit. Replays,
+  unresolved responses and staff ownership cannot trigger another reply.
+- Disable dialogue to revert to one locally composed public reply per
+  day. Switch the channel off to halt replies entirely. See the release
+  checks below for the separate coverage and credit controls.
+
+### Conversation beyond an application
+
+Keep `CONCIERGE_SOCIAL_DISCOVERY` off until public replies, dialogue,
+the model, asset access and ordinary customer scope have been reviewed.
+This switch cannot extend a role pilot, connect a different channel or
+start a conversation. It only recognizes direct text requests in supported
+inbound messages. A follower count, a new follow, a reaction or a comment
+never qualifies.
+
+When an unlinked person says they followed, thank them and ask what
+caught their interest. If they are planning a business, expanding, adding
+equipment or inventory, or exploring a partnership, start with their goal.
+Welcome a general introduction and help someone explore without pushing
+an application. A thank-you ends naturally. Use one relevant question at
+most. Never ask about personal circumstances, finances or contact details.
+Only a direct guide or application request can produce its respective link.
+
+Classification uses the complete message locally and passes only a topic
+and language. The previous accepted topic supplies conversational context.
+Every example still requires a distinct signed incoming event. Cap public
+answers at eight distinct topics per rolling day, including the ordinary
+public topics. Hold a repeated topic, an unrecognized question, a changed
+authorization or a disputed delivery. Do not enroll the sender as a lead,
+pair a file or infer interest in another channel from a public conversation.
+Switch off discovery to close this path. Disable the channel to stop all
+replies.
+
 ### Channel clearance
+
+Bind each review to the exact assets in the encrypted settings. Use
+`CONCIERGE_SOCIAL_MESSENGER_SCOPE` or `CONCIERGE_SOCIAL_INSTAGRAM_SCOPE`.
+An empty, malformed or mismatched scope disallows replies and new linking.
+For a controlled pilot the format is
+`channel:app:page:asset:pilot:sender_digest:file_digest`.
+For an approved single public Messenger demonstration, insert
+`guide-only:` immediately before `pilot:`. Keep both digests, use a fictional
+file, enable only the public answer and leave the model and dialogue off.
+This narrower grant rejects all application access. Only a literal incoming
+`PLAYBOOK` can get the English guide during the approved clearance. Verify
+the authorized recipient independently and revoke the pilot after the test.
+Opt-outs and staff takeover still apply. No sender can enroll by messaging.
+Use the Page ID for the Messenger asset or the linked professional account
+ID for the Instagram asset. Prepare one authorized test contact using
+`Route.identity` and one verified synthetic intake using
+`social_scope.file_digest` offline. Never auto-enroll an event, export
+identifiers or record these values in logs. The pilot expires with the
+channel check. Keep the provider limited to a test role throughout.
+
+An authorized sender can request the public Playbook before linking a
+file. The pilot still requires both digests. With dialogue off, the first
+eligible English PLAYBOOK request uses fixed copy and the public guide
+link. It makes no model request and reads no application. Further public
+requests within the pilot cannot trigger a second answer. A file-specific
+request still requires a verified link to the exact authorized test intake.
+
+Do not enable customer scope until proof of the authorized pilot, explicit
+customer activation approval, verified costs and platform review. The
+separate production scope has the form `channel:app:page:asset:customers`.
+Changing the asset, application or Page invalidates the prior scope.
+Recheck official access before recording a new grant.
+
+Honor independently authenticated opt-outs and staff pauses in deliveries
+that also contain unsupported interactions. Quoted messages may withdraw
+permission but cannot open a conversation or link an application. A staff
+callback from a still-verified applicant can reach the internal queue
+during a send hold. It is never permission for a different transport.
+Revalidate pending work after identity exchange and before inference.
+Preserve a provider hold if downstream lead accounting fails and reconcile
+the affected receipt without sending again.
 
 Verify the exact asset in the provider's native status screen. Record the
 actual timezone-aware check time and a separate expiration for that channel
@@ -98,6 +185,19 @@ Resumption requires an authorized operational review of the specific control
 row and renewed permissions. Never clear an applicant's suppression.
 
 ### Release checks
+
+- `CONCIERGE_SOCIAL_INBOUND_AFTER_HOURS` defaults off. Enabling it
+  allows only a verified, fresh Messenger or Instagram inquiry within the
+  firm's inbound policy. A missing or ambiguous policy row or malformed
+  schedule blocks the exception. A firm row without a schedule override
+  uses the standard inbound policy. This switch never extends account
+  clearance, staff coverage, other channels or reminder hours. Test signed
+  requests overnight, during a hold and after clearance expires. Switch it
+  off to restore the normal coverage check.
+- Verify [identity and Max-only credit limits](application-concierge.md#max-credits-and-ec2-workload-identity)
+  for the current grant and check the owner's 20% warning with fictional
+  usage first. The estimate does not track outside consumers. A local budget
+  cannot prevent an upstream billing fallback.
 
 - Keep `CONCIERGE_SOCIAL_ENABLED` false until the integration is ready. The
   independent channel modes default to `off`. Use `review` first with a

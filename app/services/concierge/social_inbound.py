@@ -33,8 +33,10 @@ from app.services.concierge import (
     social_alerts,
     social_guidance,
     social_hold,
+    social_hours,
     social_link,
     social_provider,
+    social_scope,
     state,
 )
 from app.services.sms.optout import record_opt_out
@@ -99,7 +101,8 @@ def cleared(channel, now, occurred=None):
     checked = getattr(cfg, f"concierge_social_{channel}_checked_at", None)
     end = getattr(cfg, f"concierge_social_{channel}_cleared_until", None)
     return bool(
-        isinstance(checked, datetime)
+        social_scope.audience(route(channel)) is not None
+        and isinstance(checked, datetime)
         and checked.utcoffset() is not None
         and isinstance(end, datetime)
         and end.utcoffset() is not None
@@ -109,14 +112,34 @@ def cleared(channel, now, occurred=None):
     )
 
 
+def discovery_enabled(dest):
+    cfg = get_settings()
+    if not (cfg.concierge_social_discovery and cfg.concierge_social_dialogue):
+        return False
+    audience = social_scope.audience(dest)
+    return bool(
+        dest and dest.channel in _META and dest.mode == "live" and audience and not audience.sender
+    )
+
+
 async def _can_answer(db, dest, signal, now):
     cfg = get_settings()
     deadline = cfg.concierge_social_verified_until
+    audience = social_scope.audience(dest)
     return bool(
         response.enabled()
         and dest
+        and audience
+        and audience.permits_sender(dest.identity(signal.actor))
+        and audience.permits_question(signal)
         and dest.mode == "live"
         and dest.channel in _META
+        and signal.channel == dest.channel
+        and signal.intent in (*_REQUESTS, *social_guidance.conversation_topics())
+        and (
+            signal.intent in (*_REQUESTS, *social_guidance.PUBLIC_INTENTS)
+            or discovery_enabled(dest)
+        )
         and cleared(dest.channel, now, signal.occurred)
         and dest.token
         and not cfg.concierge_automation
@@ -125,7 +148,7 @@ async def _can_answer(db, dest, signal, now):
         and deadline.tzinfo
         and now + timedelta(seconds=8) < deadline
         and signal.occurred <= now < signal.occurred + state.SLA - timedelta(seconds=8)
-        and await response.covered(db, now)
+        and await social_hours.permits(db, signal, now)
         and not await social_hold.blocked(db, dest.channel)
     )
 
@@ -215,19 +238,65 @@ async def _notice(db, receipt):
             receipt.state = "unrouted"
 
 
-async def _public_reply_clear(db, receipt):
-    # A recent review request keeps a public link from interrupting staff.
-    # It does not permanently block the sender from verifying a new link.
-    return not await db.scalar(
-        select(SocialReceipt.reference)
-        .where(
-            SocialReceipt.principal_key == receipt.principal_key,
-            SocialReceipt.reference != receipt.reference,
-            SocialReceipt.state.in_(("review", "unrouted", "accepted", "failed", "unknown")),
-            SocialReceipt.received_at >= receipt.received_at - timedelta(hours=24),
-        )
-        .limit(1)
+@dataclass(frozen=True, repr=False, slots=True)
+class PublicTurn:
+    previous: str
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class Composed:
+    route: Route
+    context: PublicTurn
+    line: str
+
+
+def _dialogue(signal, principal):
+    return (
+        get_settings().concierge_social_dialogue
+        and signal.channel in _META
+        and signal.intent in social_guidance.conversation_topics()
+        and not principal.intake_id
+        and not principal.linked_at
     )
+
+
+async def _public_turn(db, receipt):
+    # Read topic codes only. A handoff, ambiguous outcome, or simultaneous
+    # request prevents automation from interrupting staff. Never replay a link.
+    previous = (
+        await db.execute(
+            select(SocialReceipt.intent, SocialReceipt.state, SocialReceipt.updated_at)
+            .where(
+                SocialReceipt.principal_key == receipt.principal_key,
+                SocialReceipt.reference != receipt.reference,
+                SocialReceipt.state.in_(
+                    ("review", "unrouted", "accepted", "failed", "unknown", *_OPEN)
+                ),
+                SocialReceipt.received_at >= receipt.received_at - timedelta(hours=24),
+            )
+            .order_by(SocialReceipt.updated_at.desc())
+            .limit(8)
+        )
+    ).all()
+    if not previous:
+        return PublicTurn("")
+    audience = social_scope.audience(route(receipt.channel))
+    if (
+        not get_settings().concierge_social_dialogue
+        or not audience
+        or audience.sender
+        or receipt.intent == "greeting"
+        or len(previous) >= min(8, len(social_guidance.conversation_topics()))
+        or any(
+            outcome != "accepted"
+            or topic not in social_guidance.conversation_topics()
+            or topic == receipt.intent
+            or state.utc(at) >= state.utc(receipt.occurred)
+            for topic, outcome, at in previous
+        )
+    ):
+        return None
+    return PublicTurn(previous[0][0])
 
 
 async def _bound_file(db, principal):
@@ -311,6 +380,14 @@ async def _file_turn(db, principal, signal, receipt, linked, eligible, now):
 async def receive(db, dest, signal, now):
     if signal.channel != dest.channel:
         return False
+    audience = social_scope.audience(dest)
+    if signal.channel in _META and signal.intent not in ("stop", "takeover"):
+        if (
+            not audience
+            or not audience.permits_sender(dest.identity(signal.actor))
+            or not audience.permits_question(signal)
+        ):
+            return False
     principal = await _sender(db, dest, signal)
     if await db.get(SocialReceipt, signal.reference):
         return False
@@ -360,20 +437,37 @@ async def receive(db, dest, signal, now):
         return False
     if principal.paused:
         return False
+    # Check the binding before fetching even the first draft or file row.
+    # Opt-outs and staff pauses above keep their independent authority.
+    if (
+        principal.intake_id
+        and signal.channel in _META
+        and (not audience or not audience.permits_file(dest, principal.intake_id))
+    ):
+        return False
     receipt.state = "review"
+    # An explicit request for staff to call never authorizes a reply.
+    callback = signal.intent == "callback"
     eligible = (
-        not principal.last_reply_at
-        or state.utc(principal.last_reply_at) + timedelta(seconds=20) <= now
-    ) and await _can_answer(db, dest, signal, now)
+        not callback
+        and (
+            not principal.last_reply_at
+            or state.utc(principal.last_reply_at) + timedelta(seconds=20) <= now
+            or _dialogue(signal, principal)
+        )
+        and await _can_answer(db, dest, signal, now)
+    )
     if signal.channel == "whatsapp":
         linked = await _whatsapp(db, signal, now)
     elif principal.intake_id:
         linked = await _linked(db, principal)
+        verify = social_link.verified_request if callback else social_link.active
         if not (
             linked
+            and principal.channel == signal.channel
             and principal.linked_at
             and state.utc(principal.linked_at) < signal.occurred
-            and await social_link.active(db, principal, *linked, now)
+            and await verify(db, principal, *linked, now)
         ):
             linked = None
     else:
@@ -387,14 +481,15 @@ async def receive(db, dest, signal, now):
     elif (
         eligible
         and get_settings().concierge_social_apply
-        and signal.intent in social_guidance.PUBLIC_INTENTS
+        and signal.intent in social_guidance.conversation_topics()
         and not principal.intake_id
         and not principal.linked_at
-        and await _public_reply_clear(db, receipt)
+        and await _public_turn(db, receipt)
     ):
-        # Answer one explicit public question. Include only the requested link.
-        # No file lookup, challenge, model call or enrollment in reminders.
+        # Every turn requires a separate inbound request. No file lookup,
+        # background follow-up or enrollment in reminders.
         receipt.state = "queued"
+        receipt.action = "dialogue" if get_settings().concierge_social_dialogue else receipt.intent
     else:
         await _notice(db, receipt)
     return receipt.state == "queued"
@@ -465,25 +560,38 @@ async def _current(db, signal, expected):
     if not p or not r or r.state != expected or r.principal_key != p.key:
         return None
     now = _now()
+    audience = social_scope.audience(dest)
     if (
         p.suppressed
         or p.paused
         or p.intake_id != r.intake_id
+        or not audience
+        or (r.intake_id and not audience.permits_file(dest, r.intake_id))
         or p.channel != signal.channel
         or signal.intent != r.intent
         or state.utc(r.occurred) != signal.occurred
         or not await _can_answer(db, dest, signal, now)
-        or (p.last_reply_at and state.utc(p.last_reply_at) > now - timedelta(seconds=20))
+        or (
+            p.last_reply_at
+            and state.utc(p.last_reply_at) > now - timedelta(seconds=20)
+            and not _dialogue(signal, p)
+        )
     ):
         await _finish(db, p, r, "blocked", now)
         return None
     if not r.intake_id:
         if (
             not p.linked_at
-            and r.intent in social_guidance.PUBLIC_INTENTS
+            and r.intent in social_guidance.conversation_topics()
             and get_settings().concierge_social_apply
-            and await _public_reply_clear(db, r)
+            and (r.action == "dialogue") == get_settings().concierge_social_dialogue
+            and (public := await _public_turn(db, r))
         ):
+            if get_settings().concierge_social_dialogue:
+                if not _model_ready(now):
+                    await _finish(db, p, r, "review", now)
+                    return None
+                return dest, p, r, None, public, signal.locale
             return dest, p, r, None, None, signal.locale
         await _finish(db, p, r, "review", now)
         return None
@@ -519,20 +627,19 @@ async def _current(db, signal, expected):
     return None
 
 
-async def _rank(progress, locale, intent):
+async def _rank(progress, locale, intent, *, recheck=None):
     cfg = get_settings()
-    if cfg.concierge_claude_wif_enabled:
-        auth = await claude_identity.acquire(cfg)
-        if isinstance(auth, claude_api.Decision):
-            return auth
-        return await claude_api.choose(progress, locale, intent, bearer=auth, social=True)
-    return await claude_api.choose(
-        progress,
-        locale,
-        intent,
-        api_key=cfg.concierge_claude_api_key.get_secret_value(),
-        social=True,
-    )
+    target = claude_identity.target(cfg)
+    if not target or not recheck:
+        return claude_api.Decision("", 0, "fallback")
+    auth = await claude_identity.acquire(cfg)
+    if isinstance(auth, claude_api.Decision):
+        return auth
+    if not await recheck() or target != claude_identity.target(get_settings()):
+        return claude_api.Decision("", 0, "fallback")
+    if isinstance(progress, PublicTurn):
+        return await claude_api.public_reply(locale, intent, progress.previous, bearer=auth)
+    return await claude_api.choose(progress, locale, intent, bearer=auth, social=True)
 
 
 async def _reserve(signal):
@@ -541,7 +648,7 @@ async def _reserve(signal):
         if not turn:
             return False
         dest, p, r, event, progress, locale = turn
-        if event is None:
+        if event is None and progress is None:
             r.action, r.state, r.updated_at = r.intent, "sending", _now()
             return True
         now = _now()
@@ -549,17 +656,55 @@ async def _reserve(signal):
             await _finish(db, p, r, "review", now)
             return False
         r.state, r.updated_at = "ranking", now
+        binding = (p.key, r.intake_id, event.id if event else None)
+
+    async def recheck():
+        # The identity exchange can outlive consent, the SLA or a staff claim.
+        # Reacquire the original turn, then release locks before any model I/O.
+        async with SessionLocal() as check, check.begin():
+            current = await _current(check, signal, "ranking")
+            if not current:
+                return False
+            route_now, sender, receipt, pending, fresh, language = current
+            budget = await claude_budget.health(check, _now())
+            return (
+                route_now == dest
+                and (sender.key, receipt.intake_id, pending.id if pending else None) == binding
+                and progress == fresh
+                and locale == language
+                and budget["state"] in ("ready", "busy")
+                and budget["held_micros"] >= claude_api.RESERVE_MICROS
+            )
+
     # Commit the unique receipt and the provider budget hold before inference.
     # Unknown costs remain reserved if a process exits before settlement.
-    decision = await _rank(progress, locale, signal.intent)
+    if get_settings().concierge_claude_wif_enabled:
+        decision = await _rank(progress, locale, signal.intent, recheck=recheck)
+    else:
+        decision = await _rank(progress, locale, signal.intent)
     async with SessionLocal() as db, db.begin():
         await claude_budget.settle(db, _now(), decision.cost_micros, decision.status)
     async with SessionLocal() as db, db.begin():
         turn = await _current(db, signal, "ranking")
         if not turn:
             return False
-        _, p, r, event, fresh, language = turn
-        if decision.status == "ok" and progress == fresh and locale == language:
+        current_route, p, r, event, fresh, language = turn
+        if (
+            decision.status == "ok"
+            and progress == fresh
+            and locale == language
+            and current_route == dest
+        ):
+            if isinstance(fresh, PublicTurn):
+                from app.services.concierge import social_dialogue
+
+                if social_dialogue.render(
+                    r.intent, language, decision.text, returning=bool(fresh.previous)
+                ):
+                    r.state, r.updated_at = "sending", _now()
+                    return Composed(dest, fresh, decision.text)
+                await _finish(db, p, r, "review", _now())
+                return False
             for action in lead_guidance.options(fresh, signal.intent):
                 if decision.text == lead_guidance.render(language, action):
                     r.action, r.state, r.updated_at = action, "sending", _now()
@@ -570,7 +715,8 @@ async def _reserve(signal):
 
 async def dispatch(signal):
     try:
-        if not await _reserve(signal):
+        prepared = await _reserve(signal)
+        if not prepared:
             return
         async with SessionLocal() as db, db.begin():
             turn = await _current(db, signal, "sending")
@@ -591,6 +737,19 @@ async def dispatch(signal):
                     await _finish(db, p, r, "review", _now())
                     return
                 text = social_guidance.render_step(locale, r.action)
+            elif isinstance(prepared, Composed) or isinstance(progress, PublicTurn):
+                from app.services.concierge import social_dialogue
+
+                if (
+                    not isinstance(prepared, Composed)
+                    or prepared.context != progress
+                    or dest != prepared.route
+                ):
+                    await _finish(db, p, r, "blocked", _now())
+                    return
+                text = social_dialogue.render(
+                    r.intent, locale, prepared.line, returning=bool(progress.previous)
+                )
             else:
                 text = social_guidance.render_public(signal.intent, locale)
             if not text:
@@ -621,15 +780,23 @@ async def dispatch(signal):
                     free=True,
                 )
 
-            if progress:
+            if event is not None:
                 await scoped_mcp.invoke("send_step", send, progress=progress, locale=locale)
             else:
                 await send()
+            p.last_reply_at = _now()
             if result in ("restricted", "limited"):
                 await social_hold.hold(db, signal.channel, result, _now())
-            elif result not in ("accepted", "failed", "blocked"):
+                # Preserve the provider hold even if downstream lead accounting
+                # fails. Recovery reviews an interrupted receipt without retry.
+                try:
+                    async with db.begin_nested():
+                        await _finish(db, p, r, result, _now())
+                except Exception:
+                    pass
+                return
+            if result not in ("accepted", "failed", "blocked"):
                 result = "unknown"
-            p.last_reply_at = _now()
             await _finish(db, p, r, result, _now())
     except Exception:
         # Never log exception strings containing transient identifiers. The
@@ -666,6 +833,11 @@ async def recover():
             r = await db.get(SocialReceipt, ref, with_for_update=True, populate_existing=True)
             if r and r.state in _OPEN and state.utc(r.updated_at) < now - timedelta(seconds=40):
                 await _finish(db, p, r, "unknown" if r.state == "sending" else "review", now)
+    # Social ranking has its own switch. The draft worker can be off while
+    # this service still needs opening-balance, expiry and pending owner bells.
+    if get_settings().concierge_social_claude:
+        async with SessionLocal() as db, db.begin():
+            await claude_budget.maintain(db, now)
     async with SessionLocal() as db, db.begin():
         old = (
             select(SocialReceipt.reference)

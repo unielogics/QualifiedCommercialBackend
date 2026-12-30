@@ -27,13 +27,17 @@ async def fixture(duty, monkeypatch):
     cfg = duty.cfg
     now = datetime.now(UTC)
     for field, value in {
+        "concierge_claude_max_only_until": now + timedelta(days=3),
+        "concierge_claude_max_organization_id": IDS["organization_id"],
+        "concierge_claude_wif_enabled": True,
+        **{"concierge_claude_wif_" + k: v for k, v in IDS.items()},
         "concierge_claude_enabled": True,
         "concierge_automation": False,
         "concierge_bedrock": False,
         "concierge_claude_start_at": now - timedelta(seconds=5),
         "concierge_claude_expires_at": now + timedelta(days=3),
         "concierge_claude_opening_cents": 100,
-        "concierge_claude_api_key": SecretStr("mock-only"),
+        "concierge_claude_api_key": SecretStr(""),
     }.items():
         monkeypatch.setattr(cfg, field, value)
     monkeypatch.setattr(
@@ -43,6 +47,7 @@ async def fixture(duty, monkeypatch):
         return_value=claude_api.Decision(program._render("es", "help"), 235, "ok")
     )
     monkeypatch.setattr(claude_api, "choose", duty.mock)
+    monkeypatch.setattr(claude_identity, "acquire", AsyncMock(return_value=SecretStr("mock-only")))
     yield duty
     await claude_worker.stop()
 
@@ -166,11 +171,8 @@ async def test_inflight_action_does_not_overwrite_staff_or_undo_stop(fixture, re
 )
 async def test_keyless_hold_and_recheck_before_model(fixture, case, monkeypatch):
     x = fixture
-    monkeypatch.setattr(x.cfg, "concierge_claude_wif_enabled", True)
-    if case != "mixed":
-        x.cfg.concierge_claude_api_key = SecretStr("")
-    for name, value in IDS.items():
-        monkeypatch.setattr(x.cfg, "concierge_claude_wif_" + name, value)
+    if case == "mixed":
+        x.cfg.concierge_claude_api_key = SecretStr("mock-only")
     if case == "budget":
         x.cfg.concierge_claude_opening_cents = 10000
     await enroll(x)
