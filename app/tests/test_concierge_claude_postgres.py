@@ -84,7 +84,7 @@ async def test_postgres_migration_and_competing_last_cent(socket_dir, monkeypatc
     now = datetime.now(UTC)
     end = now + timedelta(days=1)
     opening = budget.CAP_MICROS - budget.RESERVE_MICROS
-    monkeypatch.setattr(budget, "_grant", lambda: (end, opening, True))
+    monkeypatch.setattr(budget, "_grant", lambda **kwargs: (end, opening, True))
     notify = AsyncMock(return_value=True)
     monkeypatch.setattr(budget.claude_alerts, "notify", notify)
 

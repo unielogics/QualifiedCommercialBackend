@@ -12,7 +12,7 @@ from app.services.concierge import alerts
 from app.services.notification_groups import LEAD_ALERT_TARGET
 from app.services.user_access import has_product_access
 
-_THRESHOLDS = {"50", "75", "90"}
+THRESHOLDS = ("90", "80", "75", "50")
 _FAILURES = {
     "budget": (
         "The Claude budget is too low for the next request or the cycle has ended. Review the limit and cycle dates.",
@@ -35,7 +35,7 @@ _FAILURES = {
 
 async def notify(db: AsyncSession, reason: str) -> bool:
     """Create one private bell for the verified primary on duty, with no fallback."""
-    if not isinstance(reason, str) or (reason not in _THRESHOLDS and reason not in _FAILURES):
+    if not isinstance(reason, str) or (reason not in THRESHOLDS and reason not in _FAILURES):
         return False
     cfg = get_settings()
     address = cfg.primary_super_admin_email.strip().lower()
@@ -69,7 +69,16 @@ async def notify(db: AsyncSession, reason: str) -> bool:
         return False
 
     es = owner.ui_locale == "es"
-    if reason in _THRESHOLDS:
+    if reason == "80":
+        title = "Créditos de Claude Max bajos" if es else "Claude Max credits running low"
+        body = (
+            "QC estima que queda un 20% o menos del presupuesto de este ciclo. "
+            "Consulta el saldo compartido en la consola de Claude. No se harán recargas desde QC."
+            if es
+            else "QC estimates 20% or less of this cycle’s budget remains. "
+            "Check the shared balance in Claude Console. QC won’t purchase credits."
+        )
+    elif reason in THRESHOLDS:
         title = "Presupuesto de Claude" if es else "Claude budget"
         body = (
             f"El gasto estimado de Claude alcanzó el {reason}% del presupuesto de este ciclo, incluido el gasto inicial."

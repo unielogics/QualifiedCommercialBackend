@@ -292,6 +292,10 @@ class Settings(BaseSettings):
     concierge_claude_start_at: datetime | None = None
     concierge_claude_expires_at: datetime | None = None
     concierge_claude_opening_cents: int = Field(default=10000, ge=0, le=10000)
+    # Manual, grant-specific billing verification. The operator must first
+    # verify that the provider blocks any charge beyond the Max allowance.
+    concierge_claude_max_only_until: datetime | None = None
+    concierge_claude_max_organization_id: str = ""
     ultraflex_decision_sla_enabled: bool = False
     ultraflex_soft_pull_confirmed: bool = False
 
