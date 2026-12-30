@@ -31,6 +31,8 @@ from app.services.concierge import (
     response,
     scoped_mcp,
     social_alerts,
+    social_guidance,
+    social_hold,
     social_link,
     social_provider,
     state,
@@ -89,6 +91,18 @@ def route(channel):
     return Route(channel, asset, key, secret, app, page, token, mode)
 
 
+def cleared(channel, now):
+    """Each owned native channel needs its own current account-status check."""
+    if channel not in _META:
+        return False
+    end = getattr(get_settings(), f"concierge_social_{channel}_cleared_until", None)
+    return bool(
+        isinstance(end, datetime)
+        and end.utcoffset() is not None
+        and now + timedelta(seconds=8) < end <= now + timedelta(hours=24)
+    )
+
+
 async def _can_answer(db, dest, signal, now):
     cfg = get_settings()
     deadline = cfg.concierge_social_verified_until
@@ -97,6 +111,7 @@ async def _can_answer(db, dest, signal, now):
         and dest
         and dest.mode == "live"
         and dest.channel in _META
+        and cleared(dest.channel, now)
         and dest.token
         and not cfg.concierge_automation
         and not cfg.concierge_bedrock
@@ -105,6 +120,7 @@ async def _can_answer(db, dest, signal, now):
         and now + timedelta(seconds=8) < deadline
         and signal.occurred <= now < signal.occurred + state.SLA - timedelta(seconds=8)
         and await response.covered(db, now)
+        and not await social_hold.blocked(db, dest.channel)
     )
 
 
@@ -365,12 +381,12 @@ async def receive(db, dest, signal, now):
     elif (
         eligible
         and get_settings().concierge_social_apply
-        and signal.intent == "apply"
+        and signal.intent in social_guidance.PUBLIC_INTENTS
         and not principal.intake_id
         and not principal.linked_at
         and await _public_reply_clear(db, receipt)
     ):
-        # A direct question about how to apply permits exactly one public link.
+        # Answer one explicit public question. Include only the requested link.
         # No file lookup, challenge, model call or enrollment in reminders.
         receipt.state = "queued"
     else:
@@ -400,7 +416,11 @@ def _model_ready(now):
 async def _finish(db, p, r, status, now):
     r.state, r.updated_at = status, now
     if not r.intake_id:
-        if status != "accepted" and not p.suppressed and not p.paused:
+        if (
+            status not in ("accepted", "restricted", "limited")
+            and not p.suppressed
+            and not p.paused
+        ):
             if status in ("failed", "unknown"):
                 p.paused = True
             await _notice(db, r)
@@ -454,7 +474,7 @@ async def _current(db, signal, expected):
     if not r.intake_id:
         if (
             not p.linked_at
-            and r.intent == "apply"
+            and r.intent in social_guidance.PUBLIC_INTENTS
             and get_settings().concierge_social_apply
             and await _public_reply_clear(db, r)
         ):
@@ -487,7 +507,7 @@ async def _current(db, signal, expected):
             and lead.assistant_status == "pending"
         ):
             progress = await program.project(db, draft, intake, inactive=row.inactive)
-            if claude_api._request(progress, event.locale, r.intent) is not None:
+            if claude_api._request(progress, event.locale, r.intent, social=True) is not None:
                 return dest, p, r, event, progress, event.locale
     await _finish(db, p, r, "review", now)
     return None
@@ -499,9 +519,13 @@ async def _rank(progress, locale, intent):
         auth = await claude_identity.acquire(cfg)
         if isinstance(auth, claude_api.Decision):
             return auth
-        return await claude_api.choose(progress, locale, intent, bearer=auth)
+        return await claude_api.choose(progress, locale, intent, bearer=auth, social=True)
     return await claude_api.choose(
-        progress, locale, intent, api_key=cfg.concierge_claude_api_key.get_secret_value()
+        progress,
+        locale,
+        intent,
+        api_key=cfg.concierge_claude_api_key.get_secret_value(),
+        social=True,
     )
 
 
@@ -512,7 +536,7 @@ async def _reserve(signal):
             return False
         dest, p, r, event, progress, locale = turn
         if event is None:
-            r.action, r.state, r.updated_at = "apply", "sending", _now()
+            r.action, r.state, r.updated_at = r.intent, "sending", _now()
             return True
         now = _now()
         if not await claude_budget.reserve(db, now):
@@ -538,19 +562,6 @@ async def _reserve(signal):
         return False
 
 
-def _apply(locale):
-    if locale == "es":
-        return (
-            "IA de Qualified Commercial. Inicie su solicitud en el formulario seguro. "
-            "https://qualifiedcommercial.com/es/ultraflex#apply "
-            "PERSONA para ayuda. STOP para cancelar."
-        )
-    return (
-        "Qualified Commercial AI. Start your application in our secure form. "
-        "https://qualifiedcommercial.com/ultraflex#apply HUMAN for staff. STOP to opt out."
-    )
-
-
 async def dispatch(signal):
     try:
         if not await _reserve(signal):
@@ -560,15 +571,25 @@ async def dispatch(signal):
             if not turn:
                 return
             dest, p, r, event, progress, locale = turn
+            # Serialize final sends per owned channel, including across workers.
+            # A competing 403 or 429 must commit its hold before another attempt.
+            if await social_hold.blocked(db, signal.channel, lock=True) or not await _can_answer(
+                db, dest, signal, _now()
+            ):
+                await _finish(db, p, r, "blocked", _now())
+                return
             if event is not None:
                 if r.action not in lead_guidance.options(
                     progress, signal.intent
                 ) or not await response.transition(db, event, "attempted", _now()):
                     await _finish(db, p, r, "review", _now())
                     return
-                text = lead_guidance.render(locale, r.action)
+                text = social_guidance.render_step(locale, r.action)
             else:
-                text = _apply(locale)
+                text = social_guidance.render_public(signal.intent, locale)
+            if not text:
+                await _finish(db, p, r, "review", _now())
+                return
             result = "unknown"
 
             async def send():
@@ -576,6 +597,14 @@ async def dispatch(signal):
                 # Hold the sender and file locks across the single bounded call.
                 # The durable sending state prevents redelivery on a lost response.
                 result = await social_provider.reply(
+                    permit=social_provider.Permit(
+                        channel=signal.channel,
+                        received_at=signal.occurred,
+                        origin="inbound_message",
+                        native_approved=cleared(signal.channel, _now()),
+                        restricted=False,
+                        staff_owned=p.paused,
+                    ),
                     channel=signal.channel,
                     actor=signal.actor,
                     asset=dest.page,
@@ -590,7 +619,9 @@ async def dispatch(signal):
                 await scoped_mcp.invoke("send_step", send, progress=progress, locale=locale)
             else:
                 await send()
-            if result not in ("accepted", "failed", "blocked"):
+            if result in ("restricted", "limited"):
+                await social_hold.hold(db, signal.channel, result, _now())
+            elif result not in ("accepted", "failed", "blocked"):
                 result = "unknown"
             p.last_reply_at = _now()
             await _finish(db, p, r, result, _now())

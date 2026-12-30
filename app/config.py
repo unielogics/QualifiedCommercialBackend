@@ -260,6 +260,10 @@ class Settings(BaseSettings):
     # Explicit, time-bounded production attestation for reviewed assets, free
     # service, native operator echoes, human coverage and credit-only inference.
     concierge_social_verified_until: datetime | None = None
+    # Require a fresh, channel-specific provider clearance in addition to
+    # installation-wide checks. A previous app grant cannot clear a restriction.
+    concierge_social_messenger_cleared_until: datetime | None = None
+    concierge_social_instagram_cleared_until: datetime | None = None
     concierge_social_claude: bool = False
     concierge_social_apply: bool = False
     concierge_automation: bool = False

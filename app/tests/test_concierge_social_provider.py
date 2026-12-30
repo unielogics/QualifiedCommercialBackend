@@ -3,30 +3,42 @@
 import asyncio
 import json
 import logging
+from dataclasses import FrozenInstanceError, asdict, replace
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 import pytest
 
-from app.services.concierge import social_provider
+from app.services.concierge import social_guidance, social_provider
 
 _ACTOR = "900000000000001"
 _PAGE = "900000000000002"
 _TOKEN = "fictional-test-token"
 _REF = "internal-test-reservation"
 _RECEIPT = {"recipient_id": _ACTOR, "message_id": "mid.synthetic$-123"}
+_NOW = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
 
 
 @pytest.fixture
-def params():
+def params(monkeypatch):
+    monkeypatch.setattr(social_provider, "_now", lambda: _NOW)
     return dict(
         channel="messenger",
         actor=_ACTOR,
         asset=_PAGE,
         credential=_TOKEN,
-        text="Open the secure form.",
+        text=social_guidance.render_public("apply", "en"),
         reference=_REF,
         window_open=True,
         free=True,
+        permit=social_provider.Permit(
+            channel="messenger",
+            received_at=_NOW,
+            origin="inbound_message",
+            native_approved=True,
+            restricted=False,
+            staff_owned=False,
+        ),
     )
 
 
@@ -54,17 +66,12 @@ def exchange(monkeypatch):
     return httpx.MockTransport(respond), requests, responses
 
 
-@pytest.mark.parametrize(
-    "channel,body",
-    [
-        ("messenger", "Open the secure form."),
-        ("instagram", "Abra su formulario seguro. ¿Necesita ayuda?"),
-    ],
-)
-async def test_only_scoped_text_sent_once(params, exchange, caplog, channel, body):
+@pytest.mark.parametrize("channel,locale", [("messenger", "en"), ("instagram", "es")])
+async def test_only_scoped_text_sent_once(params, exchange, caplog, channel, locale):
     transport, calls, _ = exchange
     caplog.set_level(logging.DEBUG)
-    params.update(channel=channel, text=body)
+    body = social_guidance.render_public("apply", locale)
+    params.update(channel=channel, text=body, permit=replace(params["permit"], channel=channel))
     assert await social_provider.reply(**params, client=transport) == "accepted"
     (request,) = calls
     assert request.method == "POST"
@@ -85,6 +92,84 @@ async def test_default_transport_is_single_attempt_no_proxy(params, exchange):
     _, calls, _ = exchange
     assert await social_provider.reply(**params) == "accepted"
     assert len(calls) == 1
+
+
+async def test_required_frozen_inbound_permit(params, exchange):
+    transport, calls, _ = exchange
+    permit = params.pop("permit")
+    with pytest.raises(FrozenInstanceError):
+        permit.staff_owned = True
+    assert await social_provider.reply(**params, client=transport) == "blocked"
+    for value in (None, True, asdict(permit)):
+        assert await social_provider.reply(**params, permit=value, client=transport) == "blocked"
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"channel": "instagram"},
+        {"received_at": _NOW.replace(tzinfo=None)},
+        {"received_at": _NOW.isoformat()},
+        {"received_at": _NOW + timedelta(microseconds=1)},
+        {"received_at": _NOW - timedelta(seconds=120)},
+        {"received_at": _NOW - timedelta(hours=23, minutes=59)},
+        {"received_at": _NOW - timedelta(hours=24)},
+        {"received_at": _NOW - timedelta(days=7)},
+        {"origin": "follow"},
+        {"origin": "click"},
+        {"origin": "ad_click"},
+        {"origin": "comment"},
+        {"origin": "HUMAN_AGENT"},
+        {"origin": "sponsored_message"},
+        {"native_approved": False},
+        {"native_approved": 1},
+        {"staff_owned": True},
+        {"staff_owned": 0},
+        {"restricted": True},
+        {"restricted": None},
+    ],
+)
+async def test_ineligible_authorization_never_reaches_transport(params, exchange, change):
+    transport, calls, _ = exchange
+    params["permit"] = replace(params["permit"], **change)
+    assert await social_provider.reply(**params, client=transport) == "blocked"
+    assert not calls
+
+
+async def test_offsets_and_final_deadline_at_network_boundary(params, exchange, monkeypatch):
+    transport, calls, _ = exchange
+    east = timezone(timedelta(hours=-5))
+    start = (_NOW - timedelta(seconds=119, microseconds=999999)).astimezone(east)
+    params["permit"] = replace(params["permit"], received_at=start)
+    assert await social_provider.reply(**params, client=transport) == "accepted"
+    times = iter([_NOW, _NOW + timedelta(microseconds=1)])
+    monkeypatch.setattr(social_provider, "_now", lambda: next(times))
+    assert await social_provider.reply(**params, client=transport) == "blocked"
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("locale", ["en", "es"])
+async def test_exact_approved_copy_only(params, exchange, locale):
+    transport, calls, _ = exchange
+    approved = [
+        social_guidance.render_public(intent, locale) for intent in ("apply", "program", "playbook")
+    ] + [social_guidance.render_step(locale, action) for action in social_guidance.STEP_ACTIONS]
+    for body in approved:
+        params["text"] = body
+        assert await social_provider.reply(**params, client=transport) == "accepted"
+    for altered in (
+        "Send this instead.",
+        "Your loan has been approved.",
+        approved[0] + " ",
+        approved[1] + "\nhttps://example.invalid",
+        approved[2] + "?utm_campaign=private",
+        approved[-1] + _REF,
+        _ACTOR + approved[-1],
+    ):
+        params["text"] = altered
+        assert await social_provider.reply(**params, client=transport) == "blocked"
+    assert len(calls) == len(approved)
 
 
 @pytest.mark.parametrize(
@@ -123,6 +208,8 @@ async def test_default_transport_is_single_attempt_no_proxy(params, exchange):
 )
 async def test_fail_closed_without_a_request(params, exchange, change):
     transport, calls, _ = exchange
+    if "channel" in change:
+        params["permit"] = replace(params["permit"], channel=change["channel"])
     assert await social_provider.reply(**(params | change), client=transport) == "blocked"
     assert not calls
 
@@ -132,8 +219,8 @@ async def test_fail_closed_without_a_request(params, exchange, change):
     [
         (400, {"error": {"code": 100}}, "failed"),
         (401, {"error": {"code": 190}}, "failed"),
-        (403, {"error": {"code": 10}}, "failed"),
-        (429, {"error": {"code": 4}}, "failed"),
+        (403, {"error": {"code": 10}}, "restricted"),
+        (429, {"error": {"code": 4}}, "limited"),
         (400, {"error": {"code": 2, "is_transient": True}}, "unknown"),
         (400, {"error": {"code": True}}, "unknown"),
         (400, {"error": {"code": 100}, **_RECEIPT}, "unknown"),
@@ -151,6 +238,14 @@ async def test_only_confirmed_result_counts(params, exchange, status, data, expe
     transport, calls, responses = exchange
     responses.append(httpx.Response(status, json=data))
     assert await social_provider.reply(**params, client=transport) == expected
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("status,outcome", [(403, "restricted"), (429, "limited")])
+async def test_hold_on_empty_or_non_json_error_without_retry(params, exchange, status, outcome):
+    transport, calls, responses = exchange
+    responses.append(httpx.Response(status, text="Access refused", headers={"Retry-After": "1"}))
+    assert await social_provider.reply(**params, client=transport) == outcome
     assert len(calls) == 1
 
 

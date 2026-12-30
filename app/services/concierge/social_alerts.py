@@ -28,7 +28,7 @@ _COPY = {
 }
 
 
-async def notify(db: AsyncSession, channel: str) -> bool:
+async def notify(db: AsyncSession, channel: str, *, hold: bool = False) -> bool:
     """Join the intake transaction. The caller owns deduplication and commit."""
     if type(channel) is not str or channel not in _COPY:
         return False
@@ -64,6 +64,14 @@ async def notify(db: AsyncSession, channel: str) -> bool:
         return False
 
     es = owner.ui_locale == "es"
+    body = _COPY[channel][int(es)]
+    if hold:
+        name = {"messenger": "Messenger", "instagram": "Instagram", "whatsapp": "WhatsApp"}[channel]
+        body = (
+            f"Respuestas en {name} en pausa. Revise el acceso oficial. No reintente ni cambie de canal."
+            if es
+            else f"{name} replies on hold. Check official account access. Do not retry or switch channels."
+        )
     rows = await notifications.notify_users(
         db,
         recipient_ids={owner.id},
@@ -71,7 +79,7 @@ async def notify(db: AsyncSession, channel: str) -> bool:
         category="messages",
         priority="high",
         title="Nueva solicitud para revisar" if es else "New request to review",
-        body=_COPY[channel][int(es)],
+        body=body,
         target_type=LEAD_ALERT_TARGET,
         email=False,
         push=False,

@@ -27,6 +27,19 @@ async def _list(db, user, scope=None):
     )
 
 
+@pytest.mark.parametrize("locale,marker", [("en", "Do not retry"), ("es", "No reintente")])
+async def test_hold_alert_no_retry_or_rerouting(db, case, locale, marker):
+    case.owner.ui_locale = locale
+    case.pref.channel = "bell"
+    await db.commit()
+    assert await social_alerts.notify(db, "instagram", hold=True)
+    await db.commit()
+    (item,) = (await _list(db, case.owner)).items
+    assert "Instagram" in item.body and marker in item.body
+    assert item.channels == ["in_app"] and not item.deep_link
+    assert (await _list(db, case.colleague)).total == 0
+
+
 @pytest.mark.parametrize("locale,preference", [("en", "both"), ("es", "bell")])
 async def test_owner_bell_only_and_scoped_visibility(db, case, locale, preference):
     case.owner.ui_locale = locale
