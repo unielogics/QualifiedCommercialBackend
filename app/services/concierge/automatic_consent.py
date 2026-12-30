@@ -48,13 +48,16 @@ def _evidence(row, draft, intake, event, version):
 async def _latest(db, row):
     # Read only consent evidence. Never fall back to an earlier grant when
     # the most recent record is invalid, even if the timestamps are identical.
-    events = await db.scalars(
-        select(Event)
-        .where(
+    # Use a fresh, read-only projection on every portal read. Provider receipts,
+    # queued work and session-cached Event instances are not consent evidence.
+    events = await db.execute(
+        select(
+            Event.channel, Event.kind, Event.locale, Event.at, Event.dedupe,
+            Event.disclosure, Event.actor_id,
+        ).where(
             Event.intake_id == row.intake_id,
             Event.kind.in_((_GRANT, _REVOKE)),
         )
-        .execution_options(populate_existing=True)
     )
     winners = {}
     invalid = set()
