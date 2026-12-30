@@ -567,8 +567,35 @@ def _priority_rows(rows, now):
     return sorted(unique.values(), key=lambda r: (_action(r, now)[0], r.when))
 
 
+async def older_pending(db, *, owner_id: UUID, start: datetime) -> int | None:
+    """Live backlog context only for the existing primary reminder recipient."""
+    from app.services import connection_activity, working_capital_alerts
+
+    _, primary = await connection_activity.alert_recipients(db)
+    if (
+        not primary
+        or primary.id != owner_id
+        or not get_settings().working_capital_daily_reminders_enabled
+    ):
+        return None
+    reviews = working_capital_alerts._pending().where(Review.created_at < start)
+    playbooks = working_capital_alerts._pending_playbooks().where(Intake.created_at < start)
+    files = (
+        reviews.with_only_columns(Intake.id, maintain_column_froms=True)
+        .union(playbooks.with_only_columns(Intake.id, maintain_column_froms=True))
+        .subquery()
+    )
+    return await db.scalar(select(func.count()).select_from(files))
+
+
 def render(
-    rows: list[LeadRow], base: str, total: int, *, pending: bool = False, now: datetime
+    rows: list[LeadRow],
+    base: str,
+    total: int,
+    *,
+    pending: bool = False,
+    now: datetime,
+    older: int | None = None,
 ) -> tuple[str, str]:
     """Build the final recipient's action list. No credentials or tracking redirects."""
     if base != STAFF_ORIGIN:
@@ -577,13 +604,27 @@ def render(
     no_new = not pending and not total and all(row.earlier for row in rows)
     heading = "Needs your attention"
     empty = "No new leads or submissions in this reporting window."
+    scope = "Unread checks cover only email linked to your QC files. Texts, WhatsApp and other inboxes aren’t checked."
+    backlog = ""
+    backlog_text = ""
+    if older:
+        url = base + "/pipeline?attention=pending"
+        label = f"{older} older pending " + ("file" if older == 1 else "files")
+        backlog = (
+            f'<p style="font:bold 15px/22px Arial,sans-serif"><a ses:no-track href="{url}" '
+            f'style="color:#00685f">{label} · Review pipeline</a></p>'
+        )
+        backlog_text = f"\n{label} · Review pipeline\n{url}"
     if not ordered:
         message = (
             empty
             if no_new
             else "Open the dashboard to review this activity. Individual details are unavailable."
         )
-        return design.section(heading) + design.note(message), message
+        return (
+            design.section(heading) + backlog + design.note(message) + design.note(scope),
+            f"{heading}{backlog_text}\n{message}\n{scope}",
+        )
 
     visible = ordered[:_LIMIT]
     counts = [_action(r, now)[0] for r in visible]
@@ -602,8 +643,8 @@ def render(
         if pending
         else "One action per file or contact. Unread email on earlier files is separate from new leads."
     )
-    text = [heading, summary, caption]
-    html = [design.section(heading), design.paragraph(summary), design.note(caption)]
+    text = [heading, summary + backlog_text, caption]
+    html = [design.section(heading), design.paragraph(summary), backlog, design.note(caption)]
     for row in visible:
         priority, status, action = _action(row, now)
         color = "#945012" if priority >= 4 else "#9d3232" if priority < 2 else "#00685f"
@@ -650,4 +691,4 @@ def render(
             "padding:12px 19px;background:#00685f;color:#ffffff;border-radius:6px;text-decoration:none;"
             f'font-weight:bold">{label}</a></td></tr></table>'
         )
-    return "".join(html), "\n".join(text)
+    return "".join(html) + design.note(scope), "\n".join([*text, scope])

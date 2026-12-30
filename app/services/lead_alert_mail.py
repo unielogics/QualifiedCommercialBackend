@@ -378,7 +378,8 @@ async def _daily_draft(db: AsyncSession, row: LeadAlertDelivery, aggregate: outb
             return aggregate
         total = sum(int(report[key]) for key in ("files", "contacts", "applications"))
         rows = await lead_digest.daily_rows(db, start, end, owner_id=row.user_id)
-        details = lead_digest.render(rows, origin, total, now=_now())
+        older = await lead_digest.older_pending(db, owner_id=row.user_id, start=start)
+        details = lead_digest.render(rows, origin, total, now=_now(), older=older)
         return _draft(aggregate.to, row, details) or aggregate
     return aggregate
 

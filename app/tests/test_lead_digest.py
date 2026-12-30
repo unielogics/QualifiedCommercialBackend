@@ -273,6 +273,24 @@ async def test_first_verification_after_cutoff_shows_once_even_without_new_files
         assert "No new leads" not in content and "INCOMPLETE" in content
 
 
+async def test_quiet_day_still_flags_older_pending_work_and_unchecked_channels(desk, monkeypatch):
+    from app.services import connection_activity
+    from app.tests.test_working_capital_alerts import _application
+
+    desk.settings.primary_super_admin_email = desk.owner.email
+    desk.settings.working_capital_daily_reminders_enabled = True
+    monkeypatch.setattr(connection_activity, "get_settings", lambda: desk.settings)
+    item = await _application(desk, age=timedelta(days=4), receipt=False)
+    item.intake.created_at = NOW - timedelta(days=4)
+    await _daily(desk, monkeypatch)
+    assert await lead_digest.older_pending(db=desk.db, owner_id=desk.other.id, start=NOW) is None
+    for body in await _message(desk):
+        assert "No new leads" in body and "1 older pending file" in body
+        assert "https://app.qualifiedcommercial.com/pipeline?attention=pending" in body
+        assert "other inboxes aren’t checked" in body
+        assert item.intake.full_name not in body
+
+
 def test_priority_and_action_links_are_bounded():
     rows = [
         lead_digest.LeadRow(NOW, "File", None, "Sample", f"/files/{uuid4()}") for _ in range(22)
