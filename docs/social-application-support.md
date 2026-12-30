@@ -100,6 +100,13 @@ Bind each review to the exact assets in the encrypted settings. Use
 An empty, malformed or mismatched scope disallows replies and new linking.
 For a controlled pilot the format is
 `channel:app:page:asset:pilot:sender_digest:file_digest`.
+For an approved single public Messenger demonstration, insert
+`guide-only:` immediately before `pilot:`. Keep both digests, use a fictional
+file, enable only the public answer and leave the model and dialogue off.
+This narrower grant rejects all application access. Only a literal incoming
+`PLAYBOOK` can get the English guide during the approved clearance. Verify
+the licensed recipient independently and revoke the pilot after the test.
+Opt-outs and staff takeover still apply. No sender can enroll by messaging.
 Use the Page ID for the Messenger asset or the linked professional account
 ID for the Instagram asset. Prepare one authorized test contact using
 `Route.identity` and one verified synthetic intake using

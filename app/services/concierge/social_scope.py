@@ -17,11 +17,27 @@ _PILOT = re.compile(r"pilot:([a-f0-9]{64}):([a-f0-9]{64})")
 class Audience:
     sender: str
     file: str
+    guide_only: bool = False
+
+    def permits_question(self, signal) -> bool:
+        if not self.guide_only:
+            return True
+        cfg = get_settings()
+        return bool(
+            signal.channel == "messenger"
+            and signal.intent == "playbook"
+            and signal.locale == "en"
+            and signal.exact_guide_request
+            and not cfg.concierge_social_dialogue
+            and not cfg.concierge_social_claude
+        )
 
     def permits_sender(self, principal: str) -> bool:
         return self.sender == "" or hmac.compare_digest(self.sender, principal)
 
     def permits_file(self, dest, intake_id) -> bool:
+        if self.guide_only:
+            return False
         if not self.file:
             return True
         if intake_id is None:
@@ -47,5 +63,8 @@ def audience(dest) -> Audience | None:
     target = value[len(prefix) :]
     if target == "customers":
         return Audience("", "")
-    match = _PILOT.fullmatch(target)
-    return Audience(*match.groups()) if match else None
+    guide_only = target.startswith("guide-only:")
+    if guide_only and dest.channel != "messenger":
+        return None
+    match = _PILOT.fullmatch(target.removeprefix("guide-only:"))
+    return Audience(*match.groups(), guide_only=guide_only) if match else None

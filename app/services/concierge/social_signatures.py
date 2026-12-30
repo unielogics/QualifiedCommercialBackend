@@ -156,6 +156,7 @@ class Signal:
     intent: str
     locale: str = "en"
     pair: str = ""
+    exact_guide_request: bool = False
 
 
 def _require(condition):
@@ -421,7 +422,10 @@ def decode(
                 continue
             identity = f"{channel}\0{asset}\0{mid}".encode("ascii")
             ref = hmac.digest(key, identity, "sha256").hex()
-            signal = Signal(channel, actor, ref, occurred, intent, locale, pair)
+            # A reviewer's one-message demonstration has a narrower grant
+            # than normal public help. Retain a boolean, never the DM.
+            exact = channel == "messenger" and intent == "playbook" and text == "PLAYBOOK"
+            signal = Signal(channel, actor, ref, occurred, intent, locale, pair, exact)
             _require(signals.setdefault(ref, signal) == signal)
         # Do not automate any part of a mixed, quoted or unsupported delivery.
         result = tuple(

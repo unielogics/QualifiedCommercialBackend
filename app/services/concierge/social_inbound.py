@@ -121,6 +121,7 @@ async def _can_answer(db, dest, signal, now):
         and dest
         and audience
         and audience.permits_sender(dest.identity(signal.actor))
+        and audience.permits_question(signal)
         and dest.mode == "live"
         and dest.channel in _META
         and signal.channel == dest.channel
@@ -367,7 +368,11 @@ async def receive(db, dest, signal, now):
         return False
     audience = social_scope.audience(dest)
     if signal.channel in _META and signal.intent not in ("stop", "takeover"):
-        if not audience or not audience.permits_sender(dest.identity(signal.actor)):
+        if (
+            not audience
+            or not audience.permits_sender(dest.identity(signal.actor))
+            or not audience.permits_question(signal)
+        ):
             return False
     principal = await _sender(db, dest, signal)
     if await db.get(SocialReceipt, signal.reference):
