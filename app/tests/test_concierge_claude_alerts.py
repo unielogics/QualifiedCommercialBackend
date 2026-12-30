@@ -1,6 +1,6 @@
 """Synthetic SQLite proof for Claude notices. No provider, email or handset."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -10,13 +10,14 @@ from sqlalchemy import select, update
 
 from app.config import get_settings
 from app.enums import Role
-from app.models.concierge import Event, ResponseAlert
+from app.models.concierge import ClaudeCycle, Event, ResponseAlert
 from app.models.lead_alerts import LeadAlertDelivery, LeadAlertPreference
 from app.models.notification import Notification
 from app.models.user import User
 from app.services import communication_events, notifications, push
-from app.services.concierge import claude_alerts
+from app.services.concierge import claude_alerts, claude_budget
 from app.services.notification_groups import LEAD_ALERT_TARGET, recipient_scope
+from app.tests.test_concierge_claude_identity import IDS
 from app.tests.test_file_overview import db as db
 from app.tests.test_file_overview import template_database as template_database
 
@@ -81,7 +82,7 @@ async def test_thresholds_and_failures_are_owner_only_and_in_app(db, case, local
         case.pref.channel = "bell"
         case.cfg.lead_response_push_enabled = False
     await db.commit()
-    reasons = ("50", "75", "90", "budget", "provider", "setup", "exhausted")
+    reasons = ("50", "75", "80", "90", "budget", "provider", "setup", "exhausted")
     for reason in reasons:
         assert await claude_alerts.notify(db, reason) is True
     await db.commit()
@@ -108,6 +109,11 @@ async def test_thresholds_and_failures_are_owner_only_and_in_app(db, case, local
             case.cfg.primary_super_admin_email,
         ):
             assert private not in content
+    (low,) = [r for r in rows if "20%" in r.body]
+    assert low.priority == "high"
+    assert "Claude Max" in low.title
+    assert ("QC estima" if locale == "es" else "QC estimates") in low.body
+    assert ("saldo compartido" if locale == "es" else "shared balance") in low.body
     for level in ("50", "75", "90"):
         (threshold,) = [r for r in rows if f"{level}%" in r.body]
         assert ("gasto inicial" if locale == "es" else "starting spend") in threshold.body
@@ -193,8 +199,42 @@ async def test_no_broadcast_or_substitute_when_owner_unavailable(db, case, chang
         cfg.concierge_enabled = False
     await db.commit()
     assert await claude_alerts.notify(db, "exhausted") is False
+    assert await claude_alerts.notify(db, "80") is False
     assert not await db.scalar(select(Notification))
     case.signal.assert_not_called()
+
+
+async def test_persist_low_balance_until_primary_is_available(db, case, monkeypatch):
+    now = datetime.now(UTC)
+    end = now + timedelta(days=5)
+    cfg = case.cfg
+    for name, value in {
+        "concierge_claude_expires_at": end,
+        "concierge_claude_max_only_until": end,
+        "concierge_claude_max_organization_id": IDS["organization_id"],
+        "concierge_claude_opening_cents": 8000,
+        "concierge_claude_wif_enabled": True,
+        **{"concierge_claude_wif_" + k: v for k, v in IDS.items()},
+    }.items():
+        monkeypatch.setattr(cfg, name, value)
+    case.pref.new_leads = False
+    await db.commit()
+    await claude_budget.maintain(db, now)
+    await db.commit()
+    assert not await db.scalar(select(Notification))
+    assert (await db.scalar(select(ClaudeCycle))).pending == "80"
+    case.signal.assert_not_called()
+    case.pref.new_leads = True
+    await db.commit()
+    for seconds in (59, 60, 61, 120):
+        await claude_budget.maintain(db, now + timedelta(seconds=seconds))
+        await db.commit()
+    (row,) = list(await db.scalars(select(Notification)))
+    assert row.recipient_user_id == case.owner.id and "20%" in row.body
+    assert row.channels == ["in_app"] and not row.pushed_at and not row.emailed_at
+    assert not await db.scalar(select(Notification).where(recipient_scope(case.colleague)))
+    case.signal.assert_called_once()
+    assert (await db.scalar(select(ClaudeCycle))).notices == "80"
 
 
 async def test_reject_unknown_input_and_no_notice_result(db, case, monkeypatch, caplog):

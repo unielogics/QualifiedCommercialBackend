@@ -32,6 +32,8 @@ async def federated(system, monkeypatch):  # noqa: F811
     for name, value in IDS.items():
         monkeypatch.setattr(x.cfg, "concierge_claude_wif_" + name, value)
     monkeypatch.setattr(x.cfg, "concierge_claude_wif_enabled", True)
+    monkeypatch.setattr(x.cfg, "concierge_claude_max_organization_id", IDS["organization_id"])
+    monkeypatch.setattr(x.cfg, "concierge_claude_max_only_until", x.cfg.concierge_claude_expires_at)
     monkeypatch.setattr(x.cfg, "concierge_claude_api_key", SecretStr(""))
     monkeypatch.setattr(x.cfg, "concierge_claude_opening_cents", 0)
     monkeypatch.setattr(svc.claude_budget, "reserve", reserve)
@@ -65,9 +67,59 @@ async def test_unchanged_federated_turn_uses_only_the_reserved_credit(federated)
         assert cycle.used_micros == 273 and not cycle.held_micros
 
 
+@pytest.mark.parametrize("change", ["unverified", "different_org", "expiry"])
+async def test_unverified_billing_skips_identity_model_and_send(federated, change):
+    x = federated
+    if change == "unverified":
+        x.cfg.concierge_claude_max_only_until = None
+    elif change == "expiry":
+        x.cfg.concierge_claude_max_only_until += timedelta(minutes=1)
+    else:
+        x.cfg.concierge_claude_max_organization_id = "00000000-0000-4000-8000-000000000002"
+    assert await x.incoming() == 200
+    x.acquire.assert_not_awaited()
+    x.choose.assert_not_awaited()
+    x.send.assert_not_awaited()
+    async with x.factory() as db:
+        assert not await db.scalar(select(ClaudeCycle))
+
+
+async def test_social_only_retries_low_credit_bell_without_model_or_customer(
+    federated, monkeypatch
+):
+    x = federated
+    assert x.cfg.concierge_social_claude and not x.cfg.concierge_claude_enabled
+    x.cfg.concierge_claude_opening_cents = 8001
+    notify = svc.claude_budget.claude_alerts.notify
+    notify.side_effect = [False, True]
+    now = datetime.now(UTC)
+    for seconds in (0, 59, 60, 61, 180):
+        monkeypatch.setattr(svc, "_now", lambda s=seconds: now + timedelta(seconds=s))
+        await svc.recover()
+        assert notify.await_count == (1 if seconds < 60 else 2)
+    assert [call.args[1] for call in notify.await_args_list] == ["80", "80"]
+    async with x.factory() as db:
+        cycle = await db.scalar(select(ClaudeCycle))
+        assert cycle.notices == "80" and not cycle.pending
+        assert not cycle.used_micros and not cycle.held_micros
+    x.acquire.assert_not_awaited()
+    x.choose.assert_not_awaited()
+    x.send.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "change",
-    ["target", "stop", "takeover", "revoke", "progress", "expired", "paused", "lost_hold"],
+    [
+        "target",
+        "stop",
+        "takeover",
+        "revoke",
+        "progress",
+        "expired",
+        "paused",
+        "lost_hold",
+        "billing",
+    ],
 )
 async def test_change_during_exchange_never_reaches_model(federated, monkeypatch, change):
     x = federated
@@ -75,6 +127,8 @@ async def test_change_during_exchange_never_reaches_model(federated, monkeypatch
     async def exchange(cfg):
         if change == "target":
             cfg.concierge_claude_wif_workspace_id = "wrkspc_different"
+        elif change == "billing":
+            cfg.concierge_claude_max_only_until = None
         elif change == "stop":
             assert await x.incoming("STOP", "stop") == 200
         elif change == "expired":
