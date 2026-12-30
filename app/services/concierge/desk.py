@@ -16,6 +16,40 @@ from app.services.concierge.channels import Channels
 from app.services.concierge.state import utc
 
 PAGE = 25
+_SOCIAL = {
+    "messenger": (
+        "Review the Messenger conversation in Meta Business Suite.",
+        "Revise la conversación de Messenger en Meta Business Suite.",
+    ),
+    "instagram": (
+        "Review the Instagram conversation in Meta Business Suite.",
+        "Revise la conversación de Instagram en Meta Business Suite.",
+    ),
+    "whatsapp": (
+        "Review the conversation in WhatsApp Business.",
+        "Revise la conversación en WhatsApp Business.",
+    ),
+}
+
+
+async def social_review(db, row, locale):
+    """Keep a pending social turn on its original channel, even after a claim."""
+    if not row or not row.reply_at:
+        return None
+    # The inbound writer stamps reply_at and the event together. A new SMS
+    # supersedes the old turn, while a staff action or consent edit does not.
+    channel = await db.scalar(
+        select(Event.channel)
+        .where(
+            Event.intake_id == row.intake_id,
+            Event.kind == "inbound",
+            Event.at == row.reply_at,
+            Event.answered_at.is_(None),
+            Event.channel.in_(tuple(_SOCIAL)),
+        )
+        .limit(1)
+    )
+    return _SOCIAL[channel][int(locale == "es")] if channel else None
 
 
 async def alerts(db, now):
@@ -148,7 +182,8 @@ async def item(db, row, draft, intake, now):
         )
     ).all()
     owner = await db.get(User, row.owner_id) if row.owner_id else None
-    preferred = "whatsapp" if row.whatsapp else "sms" if row.sms else None
+    review = await social_review(db, row, row.locale)
+    preferred = None if review else "whatsapp" if row.whatsapp else "sms" if row.sms else None
     status = (
         "suppressed"
         if suppressed
@@ -161,10 +196,12 @@ async def item(db, row, draft, intake, now):
     awaiting = not closed and not progress.review and bool(row.due_at)
     # Unclaimed suggestions belong exclusively to the duty-scoped response
     # queue. A manual suggestion here still requires a staff claim.
-    manual = row.suggestion if row.owner_id else None
+    manual = row.suggestion if row.owner_id and not review else None
     return {
         "intake_id": intake.id,
-        "can_record_sms": bool(awaiting and await _manual_welcome(db, row, draft, progress, now)),
+        "can_record_sms": bool(
+            awaiting and not review and await _manual_welcome(db, row, draft, progress, now)
+        ),
         "profile_id": draft.profile_id,
         "owner_id": row.owner_id,
         "owner_name": owner.name if owner else None,
@@ -199,7 +236,7 @@ async def item(db, row, draft, intake, now):
         "draft": ""
         if closed or not preferred or progress.review or (not awaiting and not row.inactive) or utc(draft.expires_at) <= now
         else manual or program.draft_text(progress, row.locale, row.intent),
-        "guidance": program.explain(progress, row.locale),
+        "guidance": review if review and not closed else program.explain(progress, row.locale),
         "ai_assisted": bool(manual and row.ai_assisted and not closed),
         "priority": "closed" if closed else "urgent" if row.escalated else "waiting",
         "timeline": [{"event": kind, "at": utc(at)} for kind, at in history],
@@ -263,6 +300,8 @@ async def action(db, intake_id, user, payload, now):
     name = payload.action
     if name not in ("claim", "handoff", "escalate") and row.owner_id != user.id:
         raise HTTPException(409, "Claim this request first.")
+    if name in ("suggest", "sms_recorded", "retry") and await social_review(db, row, row.locale):
+        raise HTTPException(409, "Review the request on its original channel.")
     from app.services.concierge import response
     await response.legacy_action(db, row, user, name, now)
     if name == "escalate":
@@ -322,7 +361,7 @@ async def action(db, intake_id, user, payload, now):
             )
             .with_for_update()
         )
-        if not failed or row.status != "dead_letter":
+        if not failed or failed.channel in _SOCIAL or row.status != "dead_letter":
             raise HTTPException(409, "Only confirmed non-acceptance can be recovered.")
         # Recovery restores a supervised draft. Never auto-resend from a staff action.
         failed.state, row.status = "draft", "paused"

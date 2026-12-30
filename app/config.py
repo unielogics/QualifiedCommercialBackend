@@ -244,6 +244,24 @@ class Settings(BaseSettings):
     # Preview authenticates the owner but never queries a lead.
     owner_briefing_mode: Literal["off", "preview", "live"] = "off"
     concierge_enabled: bool = True
+    # Inbound application support. Independent of SMS, reminders and the owner report.
+    concierge_social_enabled: bool = False
+    concierge_social_key: SecretStr = SecretStr("")
+    concierge_social_messenger: Literal["off", "review", "live"] = "off"
+    concierge_social_instagram: Literal["off", "review", "live"] = "off"
+    concierge_social_whatsapp: Literal["off", "review"] = "off"
+    concierge_social_page_id: str = ""
+    concierge_social_instagram_id: str = ""
+    concierge_social_meta_app_id: str = ""
+    concierge_social_meta_secret: SecretStr = SecretStr("")
+    concierge_social_page_token: SecretStr = SecretStr("")
+    concierge_social_waba_id: str = ""
+    concierge_social_ycloud_secret: SecretStr = SecretStr("")
+    # Explicit, time-bounded production attestation for reviewed assets, free
+    # service, native operator echoes, human coverage and credit-only inference.
+    concierge_social_verified_until: datetime | None = None
+    concierge_social_claude: bool = False
+    concierge_social_apply: bool = False
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
     concierge_android_ingress_approved: bool = False
