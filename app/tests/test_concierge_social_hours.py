@@ -2,14 +2,17 @@
 
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 
+from app.models.ai_playbook import AIPlaybookTemplate
 from app.services.ai import working_hours
 from app.services.concierge import social_hours as hours
 from app.services.concierge import social_inbound as svc
+from app.tests._sqlite_schema import sqlite_session
+from app.tests.test_concierge_social_inbound import database as database
 from app.tests.test_concierge_social_inbound import (
-    database,  # noqa: F401
     room,  # noqa: F401
     staged_app,  # noqa: F401
 )
@@ -53,11 +56,44 @@ def test_unknown_or_damaged_hours_block(bad):
     assert not hours._allowed(bad, "instagram", WEEKEND)
 
 
-@pytest.mark.parametrize("rows", [[], [{}, {}]])
-async def test_missing_or_ambiguous_firm_cannot_authorize(rows):
-    db = AsyncMock()
-    db.scalars.return_value = Mock(all=Mock(return_value=rows))
-    assert await hours._firm(db) is None
+@pytest.mark.parametrize(
+    "statuses,allowed",
+    [
+        ((), False),
+        (("draft",), False),
+        (("archived",), False),
+        (("published", "published"), False),
+        (("published", "draft"), False),
+        (("archived", "published"), False),
+        (("published",), True),
+    ],
+)
+async def test_only_one_active_published_policy_can_authorize(
+    database, tmp_path, monkeypatch, statuses, allowed
+):
+    monkeypatch.setattr(
+        hours, "get_settings", lambda: Mock(concierge_social_inbound_after_hours=True)
+    )
+
+    def policy(status, *, active=True, key="communication"):
+        return AIPlaybookTemplate(
+            name="Synthetic coverage",
+            owner_type="funding",
+            owner_id=uuid4(),
+            playbook_type="cadence",
+            product_key=key,
+            rules={},
+            status=status,
+            is_active=active,
+        )
+
+    async with sqlite_session(database, tmp_path) as db:
+        db.add_all([policy("published", active=False), policy("published", key="follow_up")])
+        db.add_all([policy(status) for status in statuses])
+        await db.flush()
+        assert await hours._firm(db) == ({} if allowed else None)
+        for channel in ("messenger", "instagram"):
+            assert await hours.permits(db, Mock(channel=channel), WEEKEND) is allowed
 
 
 @pytest.fixture

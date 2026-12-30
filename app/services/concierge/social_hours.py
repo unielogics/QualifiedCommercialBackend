@@ -14,8 +14,8 @@ from app.services.concierge import response
 async def _firm(db):
     # An empty override on a known firm row differs from a missing policy or
     # failed read. The general hours loader intentionally merges and defaults.
-    rows = await db.scalars(
-        select(Playbook.rules)
+    rows = await db.execute(
+        select(Playbook.status, Playbook.rules)
         .where(
             Playbook.owner_type == "funding",
             Playbook.playbook_type == "cadence",
@@ -25,7 +25,11 @@ async def _firm(db):
         .limit(2)
     )
     records = rows.all()
-    return records[0] if len(records) == 1 else None
+    # is_active is the legacy soft-delete flag. Check publication after
+    # counting active rows so a conflicting draft cannot be silently ignored.
+    if len(records) != 1 or records[0].status != "published":
+        return None
+    return records[0].rules
 
 
 def _allowed(rules, channel, now):
