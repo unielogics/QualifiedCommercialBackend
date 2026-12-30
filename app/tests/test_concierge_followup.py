@@ -83,7 +83,7 @@ async def queued(x):
 
 @pytest.mark.parametrize(
     "selected,expected",
-    [(["email"], "email"), (["sms"], "sms"), (["whatsapp", "sms", "email"], "whatsapp")],
+    [(["email"], "email"), (["sms"], "sms"), (["whatsapp", "sms", "email"], "sms")],
 )
 async def test_one_check_in_logged_on_exact_file(pilot, selected, expected):
     x = pilot
@@ -170,6 +170,46 @@ async def test_no_send_on_change_after_reservation(pilot, reason, monkeypatch):
     await x.db.commit()
     x.route.submit.assert_not_awaited()
     assert not await followup.reserve(x.db, now + timedelta(minutes=5))
+
+
+async def test_reply_only_option_is_independent_of_reminder_approval(pilot, monkeypatch):
+    x = pilot
+    monkeypatch.setattr(x.cfg, "concierge_reminders_approved", False)
+    current = (await x.client.get(HELP)).json()
+    assert current["automation"] == {"channels": [], "available": ["whatsapp"]}
+    assert (await x.client.post(PATH, json=payload(current, ["sms"]))).status_code == 409
+    await joined(x, ["whatsapp"])
+    await worker.maintain(x.db, x.due)
+    await x.db.commit()
+    assert not await followup.reserve(x.db, x.due)
+    monkeypatch.setattr(x.cfg, "concierge_automation", False)
+    assert not followup.available(x.draft)
+    x.route.submit.assert_not_awaited()
+
+
+async def test_whatsapp_inbound_grant_never_prompts_after_inactivity(pilot):
+    x = pilot
+    await joined(x, ["whatsapp"])
+    await worker.maintain(x.db, x.due)
+    await x.db.commit()
+    assert not await followup.reserve(x.db, x.due)
+    assert not await worker.reserve(x.db, x.due)
+    x.route.free_reminder.assert_not_awaited()
+    x.route.submit.assert_not_awaited()
+
+
+async def test_existing_whatsapp_job_cancelled_even_with_two_grants(pilot):
+    x = pilot
+    await joined(x, ["sms", "whatsapp"])
+    await queued(x)
+    event = await x.db.get(Event, x.job[0])
+    assert event.channel == "sms"
+    event.channel = "whatsapp"
+    await x.db.commit()
+    await followup.dispatch(x.db, x.job, x.due + SEC)
+    await x.db.commit()
+    assert (await x.db.get(Event, x.job[0])).state == "cancelled"
+    x.route.submit.assert_not_awaited()
 
 
 async def test_unknown_submission_never_retries_or_falls_back(pilot):

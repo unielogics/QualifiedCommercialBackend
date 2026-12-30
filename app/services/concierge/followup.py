@@ -16,7 +16,10 @@ from app.services.concierge import followup_log, lead_guidance, state
 from app.services.concierge.channels import Outcome
 
 KIND = "auto_reminder"
-PRIORITY = ("whatsapp", "sms", "email")
+# US application re-engagement is a marketing template even if requested.
+# Keep WhatsApp available for inbound support, never this timer. A separate
+# SMS or email reminder permission is necessary, including for existing jobs.
+PRIORITY = ("sms", "email")
 LEASE = timedelta(seconds=60)
 
 
@@ -34,20 +37,27 @@ class Transport:
         return Outcome("blocked")
 
 
-def enabled():
+def assistance_enabled():
     cfg = get_settings()
     return bool(
         cfg.concierge_enabled
-        and cfg.concierge_reminders_approved
         and cfg.concierge_automation
         and getattr(cfg, "lead_response_enabled", False)
     )
 
 
+def enabled():
+    return assistance_enabled() and get_settings().concierge_reminders_approved
+
+
 def available(draft):
-    if not enabled():
+    if not assistance_enabled():
         return set()
     offered = set(Transport().offered()) & consent.CHANNELS
+    if not get_settings().concierge_reminders_approved:
+        # This version offers SMS and email together with one possible reminder.
+        # WhatsApp grants are exclusively for answers to inbound questions.
+        offered -= set(PRIORITY)
     if not draft.email_verified_at:
         offered.discard("email")
     return offered
@@ -92,7 +102,7 @@ async def _eligible(db, row, draft, intake, now):
     grants = await consent.effective_grants(db, row, draft, intake, now)
     return {
         channel: grant for channel, grant in grants.items()
-        if now - state.utc(grant.at) >= state.INACTIVITY
+        if channel in PRIORITY and now - state.utc(grant.at) >= state.INACTIVITY
     }
 
 
@@ -182,7 +192,7 @@ async def dispatch(db, ticket, now):
         or event.state != "reserved"
     ):
         return
-    if not linked:
+    if not linked or event.channel not in PRIORITY:
         event.state, event.next_at = "cancelled", None
         return
     row, draft, intake = linked
