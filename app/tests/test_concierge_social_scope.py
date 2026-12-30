@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime
 from time import perf_counter
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -80,6 +81,30 @@ async def test_pilot_scope_excludes_other_files_and_consumers(system):
     x.send.assert_not_awaited()
     x.model.assert_not_awaited()
     x.bell.assert_not_awaited()
+
+
+@pytest.mark.parametrize("phase", ["before_request", "before_callback", "after_queue"])
+async def test_pilot_file_gate_precedes_draft_lookup(system, monkeypatch, phase):
+    x = system
+    await pilot(x, "messenger")
+    await x.connect()
+    queued = AsyncMock()
+    dispatch = svc.dispatch
+    monkeypatch.setattr(svc, "dispatch", queued)
+    if phase == "after_queue":
+        assert await x.incoming("next") == 200
+        queued.assert_awaited_once()
+    await pilot(x, "messenger", file_id=uuid4())
+    lookup = AsyncMock(side_effect=AssertionError("pilot crossed file boundary"))
+    monkeypatch.setattr(svc, "_linked", lookup)
+    if phase == "after_queue":
+        await dispatch(*queued.await_args.args)
+    else:
+        assert await x.incoming("Call me" if phase == "before_callback" else "next") == 200
+        queued.assert_not_awaited()
+    lookup.assert_not_awaited()
+    x.model.assert_not_awaited()
+    x.send.assert_not_awaited()
 
 
 async def test_audience_change_before_dispatch_and_stop(system, monkeypatch):

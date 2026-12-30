@@ -316,8 +316,8 @@ async def _file_turn(db, principal, signal, receipt, linked, eligible, now):
 async def receive(db, dest, signal, now):
     if signal.channel != dest.channel:
         return False
+    audience = social_scope.audience(dest)
     if signal.channel in _META and signal.intent not in ("stop", "takeover"):
-        audience = social_scope.audience(dest)
         if not audience or not audience.permits_sender(dest.identity(signal.actor)):
             return False
     principal = await _sender(db, dest, signal)
@@ -368,6 +368,14 @@ async def receive(db, dest, signal, now):
             await response.pause(db, row, now)
         return False
     if principal.paused:
+        return False
+    # Check the binding before fetching even the first draft or file row.
+    # Opt-outs and staff pauses above keep their independent authority.
+    if (
+        principal.intake_id
+        and signal.channel in _META
+        and (not audience or not audience.permits_file(dest, principal.intake_id))
+    ):
         return False
     receipt.state = "review"
     # An explicit request for staff to call never authorizes a reply.
@@ -482,10 +490,13 @@ async def _current(db, signal, expected):
     if not p or not r or r.state != expected or r.principal_key != p.key:
         return None
     now = _now()
+    audience = social_scope.audience(dest)
     if (
         p.suppressed
         or p.paused
         or p.intake_id != r.intake_id
+        or not audience
+        or (r.intake_id and not audience.permits_file(dest, r.intake_id))
         or p.channel != signal.channel
         or signal.intent != r.intent
         or state.utc(r.occurred) != signal.occurred
