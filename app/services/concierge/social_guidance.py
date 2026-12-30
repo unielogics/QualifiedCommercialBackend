@@ -20,6 +20,19 @@ INSTRUCTIONS = (
 PublicIntent = Literal["program", "playbook", "apply", "greeting"]
 Locale = Literal["en", "es"]
 PUBLIC_INTENTS = ("program", "playbook", "apply", "greeting")
+
+
+def conversation_topics() -> tuple[str, ...]:
+    """Broader topics require verified model access. There is no static fallback."""
+    from app.config import get_settings
+    from app.services.concierge.social_discovery import TOPICS
+
+    cfg = get_settings()
+    if cfg.concierge_social_dialogue and cfg.concierge_social_discovery:
+        return PUBLIC_INTENTS + TOPICS
+    return PUBLIC_INTENTS
+
+
 STEP_ACTIONS = (
     "guide",
     "check",

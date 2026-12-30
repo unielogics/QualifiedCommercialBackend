@@ -214,8 +214,8 @@ async def public_reply(locale: str, intent: str, previous: str, *, bearer: Secre
     if (
         any(type(v) is not str for v in (intent, locale, previous))
         or locale not in ("en", "es")
-        or intent not in social_guidance.PUBLIC_INTENTS
-        or previous not in ("", *social_guidance.PUBLIC_INTENTS)
+        or intent not in social_guidance.conversation_topics()
+        or previous not in ("", *social_guidance.conversation_topics())
     ):
         return Decision("", 0, "fallback")
     system = social_dialogue.instruction(intent, locale)

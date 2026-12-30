@@ -278,6 +278,8 @@ class Settings(BaseSettings):
     # Compose public DM replies from approved topic codes. Never fall back to
     # fixed copy when the model or the credit grant is unavailable.
     concierge_social_dialogue: bool = False
+    # Only eligible, user-initiated social turns. No subscription to follows.
+    concierge_social_discovery: bool = False
     concierge_automation: bool = False
     concierge_sms_1951_approved: bool = False
     concierge_android_ingress_approved: bool = False

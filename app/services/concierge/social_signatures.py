@@ -364,6 +364,7 @@ def decode(
     asset: str,
     now: datetime,
     own_app: str = "",
+    discovery: bool = False,
 ) -> tuple[Signal, ...]:
     """Authenticate before decoding. Caller must atomically deduplicate across deliveries."""
     try:
@@ -409,6 +410,16 @@ def decode(
                     continue
                 own_echoes_only = False
                 intent, locale, pair = _classify(channel, text, key, stop_only=limited)
+                if (
+                    discovery is True
+                    and channel in ("messenger", "instagram")
+                    and not limited
+                    and intent == "handoff"
+                ):
+                    from app.services.concierge import social_discovery
+
+                    if topic := social_discovery.classify(text):
+                        intent, locale = topic
             except _INVALID_EVENT:
                 if channel == "whatsapp":
                     raise

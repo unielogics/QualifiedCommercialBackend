@@ -112,6 +112,16 @@ def cleared(channel, now, occurred=None):
     )
 
 
+def discovery_enabled(dest):
+    cfg = get_settings()
+    if not (cfg.concierge_social_discovery and cfg.concierge_social_dialogue):
+        return False
+    audience = social_scope.audience(dest)
+    return bool(
+        dest and dest.channel in _META and dest.mode == "live" and audience and not audience.sender
+    )
+
+
 async def _can_answer(db, dest, signal, now):
     cfg = get_settings()
     deadline = cfg.concierge_social_verified_until
@@ -125,7 +135,11 @@ async def _can_answer(db, dest, signal, now):
         and dest.mode == "live"
         and dest.channel in _META
         and signal.channel == dest.channel
-        and signal.intent in (*_REQUESTS, *social_guidance.PUBLIC_INTENTS)
+        and signal.intent in (*_REQUESTS, *social_guidance.conversation_topics())
+        and (
+            signal.intent in (*_REQUESTS, *social_guidance.PUBLIC_INTENTS)
+            or discovery_enabled(dest)
+        )
         and cleared(dest.channel, now, signal.occurred)
         and dest.token
         and not cfg.concierge_automation
@@ -240,7 +254,7 @@ def _dialogue(signal, principal):
     return (
         get_settings().concierge_social_dialogue
         and signal.channel in _META
-        and signal.intent in social_guidance.PUBLIC_INTENTS
+        and signal.intent in social_guidance.conversation_topics()
         and not principal.intake_id
         and not principal.linked_at
     )
@@ -261,7 +275,7 @@ async def _public_turn(db, receipt):
                 SocialReceipt.received_at >= receipt.received_at - timedelta(hours=24),
             )
             .order_by(SocialReceipt.updated_at.desc())
-            .limit(len(social_guidance.PUBLIC_INTENTS))
+            .limit(8)
         )
     ).all()
     if not previous:
@@ -272,10 +286,10 @@ async def _public_turn(db, receipt):
         or not audience
         or audience.sender
         or receipt.intent == "greeting"
-        or len(previous) >= len(social_guidance.PUBLIC_INTENTS)
+        or len(previous) >= min(8, len(social_guidance.conversation_topics()))
         or any(
             outcome != "accepted"
-            or topic not in social_guidance.PUBLIC_INTENTS
+            or topic not in social_guidance.conversation_topics()
             or topic == receipt.intent
             or state.utc(at) >= state.utc(receipt.occurred)
             for topic, outcome, at in previous
@@ -467,7 +481,7 @@ async def receive(db, dest, signal, now):
     elif (
         eligible
         and get_settings().concierge_social_apply
-        and signal.intent in social_guidance.PUBLIC_INTENTS
+        and signal.intent in social_guidance.conversation_topics()
         and not principal.intake_id
         and not principal.linked_at
         and await _public_turn(db, receipt)
@@ -568,7 +582,7 @@ async def _current(db, signal, expected):
     if not r.intake_id:
         if (
             not p.linked_at
-            and r.intent in social_guidance.PUBLIC_INTENTS
+            and r.intent in social_guidance.conversation_topics()
             and get_settings().concierge_social_apply
             and (r.action == "dialogue") == get_settings().concierge_social_dialogue
             and (public := await _public_turn(db, r))

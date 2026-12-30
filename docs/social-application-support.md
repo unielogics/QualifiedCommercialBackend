@@ -93,6 +93,33 @@ Compare the complete message to the local catalog again at the transport.
   day. Switch the channel off to halt replies entirely. See the release
   checks below for the separate coverage and credit controls.
 
+### Conversation beyond an application
+
+Keep `CONCIERGE_SOCIAL_DISCOVERY` off until public replies, dialogue,
+the model, asset access and ordinary customer scope have been reviewed.
+This switch cannot extend a role pilot, connect a different channel or
+start a conversation. It only recognizes direct text requests in supported
+inbound messages. A follower count, a new follow, a reaction or a comment
+never qualifies.
+
+When an unlinked person says they followed, thank them and ask what
+caught their interest. If they are planning a business, expanding, adding
+equipment or inventory, or exploring a partnership, start with their goal.
+Welcome a general introduction and help someone explore without pushing
+an application. A thank-you ends naturally. Use one relevant question at
+most. Never ask about personal circumstances, finances or contact details.
+Only a direct guide or application request can produce its respective link.
+
+Classification uses the complete message locally and passes only a topic
+and language. The previous accepted topic supplies conversational context.
+Every example still requires a distinct signed incoming event. Cap public
+answers at eight distinct topics per rolling day, including the ordinary
+public topics. Hold a repeated topic, an unrecognized question, a changed
+authorization or a disputed delivery. Do not enroll the sender as a lead,
+pair a file or infer interest in another channel from a public conversation.
+Switch off discovery to close this path. Disable the channel to stop all
+replies.
+
 ### Channel clearance
 
 Bind each review to the exact assets in the encrypted settings. Use
@@ -105,7 +132,7 @@ For an approved single public Messenger demonstration, insert
 file, enable only the public answer and leave the model and dialogue off.
 This narrower grant rejects all application access. Only a literal incoming
 `PLAYBOOK` can get the English guide during the approved clearance. Verify
-the licensed recipient independently and revoke the pilot after the test.
+the authorized recipient independently and revoke the pilot after the test.
 Opt-outs and staff takeover still apply. No sender can enroll by messaging.
 Use the Page ID for the Messenger asset or the linked professional account
 ID for the Instagram asset. Prepare one authorized test contact using
