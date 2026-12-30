@@ -196,11 +196,15 @@ async def item(db, lead, intake, user, now):
                 and not progress.review
                 and utc(draft.expires_at) > now
             ):
-                resume = scoped_mcp.resume_url(locale)
+                review = await desk.social_review(db, row, locale)
+                if review:
+                    guidance = review
+                else:
+                    resume = scoped_mcp.resume_url(locale)
                 if row and row.status not in ("closed", "suppressed", "review", "dead_letter"):
                     if row.callback_requested:
                         channel = "callback"
-                    elif row.whatsapp or row.sms:
+                    elif not review and (row.whatsapp or row.sms):
                         channel = "whatsapp" if row.whatsapp else "sms"
                         draft_text = claude_worker.display_draft(row, progress, locale)
     history = await db.execute(

@@ -895,7 +895,15 @@ def start_scheduler() -> None:
         _wrap(concierge_tick), "interval", seconds=10, id="concierge_tick",
         replace_existing=True, coalesce=True, max_instances=1,
     )
-    for handler, name in ((lead_response.tick, "lead_response"), (staff_alerts.run, "staff_response_alerts")):
+    response_jobs = [
+        (lead_response.tick, "lead_response"),
+        (staff_alerts.run, "staff_response_alerts"),
+    ]
+    if getattr(get_settings(), "concierge_social_enabled", False):
+        from app.services.concierge.social_inbound import recover as recover_social
+
+        response_jobs.append((recover_social, "social_reply_recovery"))
+    for handler, name in response_jobs:
         scheduler.add_job(
             _wrap(handler), "interval", seconds=3, id=name,
             replace_existing=True, coalesce=True, max_instances=1,
