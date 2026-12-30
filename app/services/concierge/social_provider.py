@@ -27,6 +27,10 @@ _MAX_BYTES = 16_384
 _DEADLINE = 6
 _NATIVE_WINDOW = timedelta(hours=24)
 _REPLY_TARGET = timedelta(seconds=120)
+# Graph returns permission and throttle errors in the envelope as well as
+# through HTTP status codes. Do not interpret error messages or retry hints.
+_RATE_ERRORS = frozenset({4, 17, 32, 341, 613, 80001, 80002, 80006})
+_ACCESS_ERRORS = frozenset({3, 10, 102, 190, 368})
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,12 +96,12 @@ def _unique(pairs):
 async def _receipt(response: httpx.Response, actor: str) -> str:
     status = response.status_code
     # A hold applies even when a provider or edge returns an empty/non-JSON body.
-    if status == 403:
+    if status in (401, 403):
         return "restricted"
     if status == 429:
         return "limited"
     if (
-        status not in (200, 400, 401, 404)
+        status not in (200, 400, 404)
         or "content-range" in response.headers
         or response.headers.get("content-encoding", "identity").lower() != "identity"
     ):
@@ -115,6 +119,22 @@ async def _receipt(response: httpx.Response, actor: str) -> str:
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     if type(data) is not dict:
         return "unknown"
+    error = data.get("error")
+    if type(error) is dict:
+        code = error.get("code")
+        if type(code) is int:
+            if code in _RATE_ERRORS:
+                return "limited"
+            if code in _ACCESS_ERRORS or 200 <= code <= 299:
+                return "restricted"
+            if (
+                status != 200
+                and set(data) == {"error"}
+                and code > 0
+                and error.get("is_transient", False) is False
+            ):
+                return "failed"
+        return "unknown"
     if status == 200:
         mid = data.get("message_id")
         if (
@@ -124,10 +144,6 @@ async def _receipt(response: httpx.Response, actor: str) -> str:
             and re.fullmatch(r"[!-~]{1,2048}", mid)
         ):
             return "accepted"
-    elif set(data) == {"error"} and type(data["error"]) is dict:
-        code = data["error"].get("code")
-        if type(code) is int and code > 0 and data["error"].get("is_transient", False) is False:
-            return "failed"
     return "unknown"
 
 

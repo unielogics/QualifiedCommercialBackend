@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from sqlalchemy import select
 
+from app.config import Settings
 from app.models.concierge import SocialReceipt
 from app.services.concierge import social_inbound as svc
 from app.services.concierge.social_signatures import decode
@@ -120,6 +121,38 @@ async def test_failed_channel_holds_all_senders_and_never_switches_transport(sys
     assert x.send.await_args.kwargs["channel"] == "instagram"
     x.model.assert_not_awaited()
     assert not (await x.client.get(ROOT)).json()["channels"]["instagram"]["available"]
+
+
+def test_expiry_cannot_become_clearance_by_waiting(monkeypatch):
+    now = datetime.now(UTC)
+    end = now + timedelta(days=30)
+    cfg = Settings(
+        _env_file=None,
+        concierge_social_instagram_checked_at=end - timedelta(hours=1),
+        concierge_social_instagram_cleared_until=end,
+        concierge_social_messenger_checked_at=now,
+        concierge_social_messenger_cleared_until=end,
+    )
+    monkeypatch.setattr(svc, "get_settings", lambda: cfg)
+    assert cfg.concierge_social_instagram_checked_at is None
+    for channel in ("instagram", "messenger"):
+        assert not svc.cleared(channel, now)
+        assert not svc.cleared(channel, end - timedelta(minutes=5))
+
+
+async def test_fresh_message_before_actual_check_stays_on_hold(system):
+    x = system
+    now = datetime.now(UTC)
+    x.cfg.concierge_social_instagram_checked_at = now - timedelta(seconds=5)
+    assert (
+        await x.incoming(
+            "GUÍA", channel="instagram", story=STORY, timestamp=now - timedelta(seconds=15)
+        )
+        == 200
+    )
+    x.send.assert_not_awaited()
+    x.model.assert_not_awaited()
+    x.bell.assert_awaited_once()
 
 
 @pytest.mark.parametrize("offset", [None, -5, 1, 90000])

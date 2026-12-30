@@ -14,7 +14,9 @@ KEY = "synthetic-only-key"
 
 
 @pytest.mark.parametrize("locale", ["en", "es"])
-async def test_native_prompt_never_accepts_proactive_or_arbitrary_actions(locale, progress, transport):
+async def test_native_prompt_never_accepts_proactive_or_arbitrary_actions(
+    locale, progress, transport
+):
     from app.services.concierge import social_guidance
 
     calls, _ = transport

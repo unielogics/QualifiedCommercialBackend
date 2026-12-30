@@ -76,17 +76,23 @@ Compare the complete message to the local catalog again at the transport.
 
 ### Channel clearance
 
-Set a separate timezone-aware `CONCIERGE_SOCIAL_MESSENGER_CLEARED_UNTIL` or
-`CONCIERGE_SOCIAL_INSTAGRAM_CLEARED_UNTIL` only after verifying restored
-access to the exact asset in the provider's native status screen. Leave unset
-if uncertain. Each grant lasts at most 24 hours from the check. An expected
+Verify the exact asset in the provider's native status screen. Record the
+actual timezone-aware check time and a separate expiration for that channel
+using `CONCIERGE_SOCIAL_MESSENGER_CHECKED_AT` and `CONCIERGE_SOCIAL_MESSENGER_CLEARED_UNTIL`,
+or `CONCIERGE_SOCIAL_INSTAGRAM_CHECKED_AT` and `CONCIERGE_SOCIAL_INSTAGRAM_CLEARED_UNTIL`.
+Leave unset if uncertain. Each grant lasts at most 24 hours from the check.
+Earlier requests remain ineligible even if still fresh. An expected
 end date, elapsed time or a valid OAuth token is insufficient to grant access.
 Do not schedule automatic renewal. Remove the clearance immediately upon
 a restriction. Keep the opt-out handler available under approved review
 access without offering new account links.
 
-Provider HTTP 403 or 429 sets a channel-wide hold under a transaction lock
-and requests one private owner bell. Check the native account manually.
+Provider HTTP 401, 403 or 429 sets a channel-wide hold under a transaction lock
+and requests one private owner bell. The same rule applies to recognized Graph
+[permission, policy and session errors](https://developers.facebook.com/docs/graph-api/guides/error-handling/)
+and [rate limits](https://developers.facebook.com/docs/graph-api/overview/rate-limiting/)
+inside the provider response, including HTTP 400 with a retry hint.
+Check the native account manually.
 Do not reset the hold automatically or discard the table on rollback.
 Resumption requires an authorized operational review of the specific control
 row and renewed permissions. Never clear an applicant's suppression.

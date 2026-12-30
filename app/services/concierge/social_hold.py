@@ -64,7 +64,7 @@ async def blocked(db: AsyncSession, channel: str, *, lock: bool = False) -> bool
 
 
 async def hold(db: AsyncSession, channel: str, reason: str, now: datetime) -> bool:
-    """Record only the first 403/429 in a hold. The caller owns commit."""
+    """Record only the first channel restriction or throttle. The caller owns commit."""
     if (
         type(channel) is not str
         or channel not in _CHANNELS

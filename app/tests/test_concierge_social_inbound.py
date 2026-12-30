@@ -55,6 +55,8 @@ async def system(room, staged_app, monkeypatch):  # noqa: F811
         "concierge_social_apply": True,
         "concierge_social_claude": True,
         "concierge_social_verified_until": now + timedelta(hours=1),
+        "concierge_social_messenger_checked_at": now - timedelta(minutes=5),
+        "concierge_social_instagram_checked_at": now - timedelta(minutes=5),
         "concierge_social_messenger_cleared_until": now + timedelta(hours=1),
         "concierge_social_instagram_cleared_until": now + timedelta(hours=1),
         "concierge_claude_start_at": now - timedelta(seconds=8),

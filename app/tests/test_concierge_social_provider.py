@@ -218,7 +218,9 @@ async def test_fail_closed_without_a_request(params, exchange, change):
     "status,data,expected",
     [
         (400, {"error": {"code": 100}}, "failed"),
-        (401, {"error": {"code": 190}}, "failed"),
+        (401, {"error": {"code": 190}}, "restricted"),
+        (200, {"error": {"code": 368}, **_RECEIPT}, "restricted"),
+        (404, {"error": {"code": 10}}, "restricted"),
         (403, {"error": {"code": 10}}, "restricted"),
         (429, {"error": {"code": 4}}, "limited"),
         (400, {"error": {"code": 2, "is_transient": True}}, "unknown"),
@@ -241,7 +243,23 @@ async def test_only_confirmed_result_counts(params, exchange, status, data, expe
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("status,outcome", [(403, "restricted"), (429, "limited")])
+@pytest.mark.parametrize(
+    "code,outcome",
+    [(v, "restricted") for v in (3, 10, 102, 190, 200, 230, 299, 368)]
+    + [(v, "limited") for v in (4, 17, 32, 341, 613, 80001, 80002, 80006)],
+)
+async def test_native_graph_error_overrides_retry_hint(params, exchange, caplog, code, outcome):
+    transport, calls, responses = exchange
+    error = {"code": code, "is_transient": True, "message": "private-provider-text"}
+    responses.append(httpx.Response(400, json={"error": error}, headers={"Retry-After": "1"}))
+    assert await social_provider.reply(**params, client=transport) == outcome
+    assert len(calls) == 1
+    assert "private-provider-text" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "status,outcome", [(401, "restricted"), (403, "restricted"), (429, "limited")]
+)
 async def test_hold_on_empty_or_non_json_error_without_retry(params, exchange, status, outcome):
     transport, calls, responses = exchange
     responses.append(httpx.Response(status, text="Access refused", headers={"Retry-After": "1"}))

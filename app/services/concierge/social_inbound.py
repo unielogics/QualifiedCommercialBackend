@@ -91,15 +91,21 @@ def route(channel):
     return Route(channel, asset, key, secret, app, page, token, mode)
 
 
-def cleared(channel, now):
+def cleared(channel, now, occurred=None):
     """Each owned native channel needs its own current account-status check."""
     if channel not in _META:
         return False
-    end = getattr(get_settings(), f"concierge_social_{channel}_cleared_until", None)
+    cfg = get_settings()
+    checked = getattr(cfg, f"concierge_social_{channel}_checked_at", None)
+    end = getattr(cfg, f"concierge_social_{channel}_cleared_until", None)
     return bool(
-        isinstance(end, datetime)
+        isinstance(checked, datetime)
+        and checked.utcoffset() is not None
+        and isinstance(end, datetime)
         and end.utcoffset() is not None
-        and now + timedelta(seconds=8) < end <= now + timedelta(hours=24)
+        and checked <= now
+        and (occurred is None or checked <= occurred <= now)
+        and now + timedelta(seconds=8) < end <= checked + timedelta(hours=24)
     )
 
 
@@ -111,7 +117,7 @@ async def _can_answer(db, dest, signal, now):
         and dest
         and dest.mode == "live"
         and dest.channel in _META
-        and cleared(dest.channel, now)
+        and cleared(dest.channel, now, signal.occurred)
         and dest.token
         and not cfg.concierge_automation
         and not cfg.concierge_bedrock
@@ -572,7 +578,7 @@ async def dispatch(signal):
                 return
             dest, p, r, event, progress, locale = turn
             # Serialize final sends per owned channel, including across workers.
-            # A competing 403 or 429 must commit its hold before another attempt.
+            # A competing channel hold must commit before another attempt.
             if await social_hold.blocked(db, signal.channel, lock=True) or not await _can_answer(
                 db, dest, signal, _now()
             ):
@@ -601,7 +607,7 @@ async def dispatch(signal):
                         channel=signal.channel,
                         received_at=signal.occurred,
                         origin="inbound_message",
-                        native_approved=cleared(signal.channel, _now()),
+                        native_approved=cleared(signal.channel, _now(), signal.occurred),
                         restricted=False,
                         staff_owned=p.paused,
                     ),
