@@ -33,6 +33,7 @@ from app.services.concierge import (
     social_alerts,
     social_guidance,
     social_hold,
+    social_hours,
     social_link,
     social_provider,
     social_scope,
@@ -122,6 +123,8 @@ async def _can_answer(db, dest, signal, now):
         and audience.permits_sender(dest.identity(signal.actor))
         and dest.mode == "live"
         and dest.channel in _META
+        and signal.channel == dest.channel
+        and signal.intent in (*_REQUESTS, *social_guidance.PUBLIC_INTENTS)
         and cleared(dest.channel, now, signal.occurred)
         and dest.token
         and not cfg.concierge_automation
@@ -130,7 +133,7 @@ async def _can_answer(db, dest, signal, now):
         and deadline.tzinfo
         and now + timedelta(seconds=8) < deadline
         and signal.occurred <= now < signal.occurred + state.SLA - timedelta(seconds=8)
-        and await response.covered(db, now)
+        and await social_hours.permits(db, signal, now)
         and not await social_hold.blocked(db, dest.channel)
     )
 
@@ -549,23 +552,15 @@ async def _current(db, signal, expected):
 
 async def _rank(progress, locale, intent, *, recheck=None):
     cfg = get_settings()
-    if cfg.concierge_claude_wif_enabled:
-        target = claude_identity.target(cfg)
-        if not target or not recheck:
-            return claude_api.Decision("", 0, "fallback")
-        auth = await claude_identity.acquire(cfg)
-        if isinstance(auth, claude_api.Decision):
-            return auth
-        if not await recheck() or target != claude_identity.target(get_settings()):
-            return claude_api.Decision("", 0, "fallback")
-        return await claude_api.choose(progress, locale, intent, bearer=auth, social=True)
-    return await claude_api.choose(
-        progress,
-        locale,
-        intent,
-        api_key=cfg.concierge_claude_api_key.get_secret_value(),
-        social=True,
-    )
+    target = claude_identity.target(cfg)
+    if not target or not recheck:
+        return claude_api.Decision("", 0, "fallback")
+    auth = await claude_identity.acquire(cfg)
+    if isinstance(auth, claude_api.Decision):
+        return auth
+    if not await recheck() or target != claude_identity.target(get_settings()):
+        return claude_api.Decision("", 0, "fallback")
+    return await claude_api.choose(progress, locale, intent, bearer=auth, social=True)
 
 
 async def _reserve(signal):
@@ -731,6 +726,11 @@ async def recover():
             r = await db.get(SocialReceipt, ref, with_for_update=True, populate_existing=True)
             if r and r.state in _OPEN and state.utc(r.updated_at) < now - timedelta(seconds=40):
                 await _finish(db, p, r, "unknown" if r.state == "sending" else "review", now)
+    # Social ranking has its own switch. The draft worker can be off while
+    # this service still needs opening-balance, expiry and pending owner bells.
+    if get_settings().concierge_social_claude:
+        async with SessionLocal() as db, db.begin():
+            await claude_budget.maintain(db, now)
     async with SessionLocal() as db, db.begin():
         old = (
             select(SocialReceipt.reference)

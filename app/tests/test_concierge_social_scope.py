@@ -14,6 +14,7 @@ from sqlalchemy import select
 from app.models.concierge import ResponseLead, SocialPrincipal, SocialReceipt
 from app.services.concierge import social_inbound as svc
 from app.services.concierge.social_scope import audience, file_digest
+from app.tests.test_concierge_claude_identity import IDS, TOKEN
 from app.tests.test_concierge_social_inbound import (
     database,  # noqa: F401
     room,  # noqa: F401
@@ -135,7 +136,14 @@ async def test_scoped_pilot_round_trip(system, monkeypatch, channel, language, c
     x = system
     file_id = await pilot(x, channel)
     await x.connect(channel, language)
-    x.cfg.concierge_claude_opening_cents = 0
+    for name, value in IDS.items():
+        monkeypatch.setattr(x.cfg, "concierge_claude_wif_" + name, value)
+    monkeypatch.setattr(x.cfg, "concierge_claude_wif_enabled", True)
+    monkeypatch.setattr(x.cfg, "concierge_claude_api_key", SecretStr(""))
+    monkeypatch.setattr(x.cfg, "concierge_claude_opening_cents", 0)
+    monkeypatch.setattr(x.cfg, "concierge_claude_max_organization_id", IDS["organization_id"])
+    monkeypatch.setattr(x.cfg, "concierge_claude_max_only_until", x.cfg.concierge_claude_expires_at)
+    monkeypatch.setattr(svc.claude_identity, "acquire", AsyncMock(return_value=SecretStr(TOKEN)))
     monkeypatch.setattr(svc, "_rank", _RANK)
     monkeypatch.setattr(svc.claude_budget, "reserve", _RESERVE)
     monkeypatch.setattr(svc.claude_budget, "settle", _SETTLE)

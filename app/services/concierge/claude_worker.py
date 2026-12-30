@@ -236,21 +236,16 @@ async def _rank(work):
     if not await _current(work):
         return fallback
     cfg = get_settings()
-    if cfg.concierge_claude_wif_enabled:
-        target = claude_identity.target(cfg)
-        bearer = await claude_identity.acquire(cfg)
-        if isinstance(bearer, claude_api.Decision):
-            return bearer
-        # STOP, takeover, progress or the budget may have changed during exchange.
-        if not await _current(work) or target != claude_identity.target(get_settings()):
-            return fallback
-        return await claude_api.choose(work.progress, work.locale, work.intent, bearer=bearer)
-    return await claude_api.choose(
-        work.progress,
-        work.locale,
-        work.intent,
-        api_key=cfg.concierge_claude_api_key.get_secret_value(),
-    )
+    target = claude_identity.target(cfg)
+    if not target:
+        return fallback
+    bearer = await claude_identity.acquire(cfg)
+    if isinstance(bearer, claude_api.Decision):
+        return bearer
+    # STOP, takeover, progress or the budget may have changed during exchange.
+    if not await _current(work) or target != claude_identity.target(get_settings()):
+        return fallback
+    return await claude_api.choose(work.progress, work.locale, work.intent, bearer=bearer)
 
 
 async def run():

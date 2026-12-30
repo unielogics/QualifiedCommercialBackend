@@ -32,6 +32,7 @@ from app.tests.test_lead_response import URL
 async def test_combined(mcp, monkeypatch):  # noqa: F811
     x = mcp.d
     now = datetime.now(UTC)
+    org = str(uuid4())
     for name, value in {
         "owner_briefing_mode": "live",
         "concierge_claude_enabled": True,
@@ -43,7 +44,9 @@ async def test_combined(mcp, monkeypatch):  # noqa: F811
         "concierge_claude_api_key": SecretStr(""),
         "concierge_claude_wif_enabled": True,
         "concierge_claude_wif_federation_rule_id": "fdrl_test",
-        "concierge_claude_wif_organization_id": str(uuid4()),
+        "concierge_claude_wif_organization_id": org,
+        "concierge_claude_max_organization_id": org,
+        "concierge_claude_max_only_until": now + timedelta(days=1),
         "concierge_claude_wif_service_account_id": "svac_test",
         "concierge_claude_wif_workspace_id": "wrkspc_test",
     }.items():
