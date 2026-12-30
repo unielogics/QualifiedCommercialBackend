@@ -126,6 +126,19 @@ row and renewed permissions. Never clear an applicant's suppression.
 
 ### Release checks
 
+- `CONCIERGE_SOCIAL_INBOUND_AFTER_HOURS` defaults off. Enabling it
+  allows only a verified, fresh Messenger or Instagram inquiry within the
+  firm's inbound policy. A missing or ambiguous policy row or malformed
+  schedule blocks the exception. A firm row without a schedule override
+  uses the standard inbound policy. This switch never extends account
+  clearance, staff coverage, other channels or reminder hours. Test signed
+  requests overnight, during a hold and after clearance expires. Switch it
+  off to restore the normal coverage check.
+- Verify [identity and Max-only credit limits](application-concierge.md#max-credits-and-ec2-workload-identity)
+  for the current grant and check the owner's 20% warning with fictional
+  usage first. The estimate does not track outside consumers. A local budget
+  cannot prevent an upstream billing fallback.
+
 - Keep `CONCIERGE_SOCIAL_ENABLED` false until the integration is ready. The
   independent channel modes default to `off`. Use `review` first with a
   private role account and synthetic application. Never expose production data
