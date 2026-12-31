@@ -1,0 +1,379 @@
+"""One explicitly requested purpose, carried into a *new* protected UltraFlex draft.
+
+Only the private, sender-restricted verifier may call stage after a fresh signed
+request to prepare this exact choice. No HTTP ingestion, message body, contact
+grant, lender call or send. The caller owns the transaction for every action.
+"""
+
+import re
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+from fastapi import HTTPException
+from sqlalchemy import delete, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
+
+from app.config import get_settings
+from app.models.application_profile import ApplicationProfile
+from app.models.client import Client
+from app.models.concierge import Conversation, DraftSuggestion, ResponseLead
+from app.models.loan import Loan
+from app.models.public_underwriting_intake import PublicUnderwritingIntake as Intake
+from app.models.sms_opt_out import SmsOptOut
+from app.models.ultraflex_draft import UltraFlexDraft as Draft
+from app.program_display import ULTRAFLEX_PROGRAM_KEY
+from app.schemas.ultraflex_draft import DraftLoan, SaveDraft
+from app.services import ultraflex_sessions as sessions
+from app.services.ai import concierge_progress as program
+from app.services.communication_scope import canonical_phone, phone_identity_sql
+from app.services.concierge import state, whatsapp_context
+from app.services.concierge.channels import BUSINESS_LINE
+from app.services.contact_safety import is_retired_phone
+from app.services.file_clients import NO_DIRECT_CONTACT
+from app.services.ultraflex_verification import digest
+
+DISCLOSURE = "uf-draft-v1"
+TTL = timedelta(minutes=45)
+PURPOSES = frozenset(
+    ("expansion", "purchase_inventory", "equipment_technology", "marketing_campaign")
+)
+_DIGEST = re.compile("[a-f0-9]{64}")
+_PENDING = ("pending", "reviewed")
+
+
+def _phone(value):
+    return (
+        type(value) is str
+        and re.fullmatch(r"\+1[2-9][0-9]{2}[2-9][0-9]{6}", value)
+        and value != BUSINESS_LINE
+        and not is_retired_phone(value)
+    )
+
+
+def _timestamp(value):
+    return isinstance(value, datetime) and value.utcoffset() is not None
+
+
+async def prune(db, now):
+    """Bounded expiry also removes abandoned requests that never acquired a file."""
+    ids = (
+        select(DraftSuggestion.recipient_key)
+        .where(DraftSuggestion.expires_at <= now)
+        .order_by(DraftSuggestion.expires_at)
+        .limit(50)
+        .with_for_update(skip_locked=True)
+    )
+    await db.execute(
+        delete(DraftSuggestion)
+        .where(DraftSuggestion.recipient_key.in_(ids))
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def stage(
+    db, *, phone_e164: str, purpose: str, event_key: str, occurred: datetime, now: datetime
+) -> bool:
+    """An internal invocation attests to explicit request, sender enrollment and signature."""
+    if not (
+        get_settings().concierge_enabled
+        and _phone(phone_e164)
+        and type(purpose) is str
+        and purpose in PURPOSES
+        and type(event_key) is str
+        and _DIGEST.fullmatch(event_key)
+        and _timestamp(occurred)
+        and _timestamp(now)
+        and occurred <= now < occurred + state.SLA
+    ):
+        return False
+    await state.lock_recipient(db, phone_e164)
+    context = await whatsapp_context.resolve_context(db, phone_e164, occurred=occurred, now=now)
+    if context.match != "new" or context.blocked or context.human_hold:
+        return False
+    key = state.key(phone_e164)
+    previous = await db.get(DraftSuggestion, key, with_for_update=True, populate_existing=True)
+    if previous:
+        if state.utc(previous.expires_at) > now or previous.event_key == event_key:
+            return False
+        await db.delete(previous)
+        await db.flush()
+    # The unique event and recipient constraints also cover competing workers.
+    created = await db.scalar(
+        insert(DraftSuggestion)
+        .values(
+            recipient_key=key,
+            event_key=event_key,
+            purpose=purpose,
+            status="pending",
+            occurred_at=occurred,
+            expires_at=occurred + TTL,
+        )
+        .on_conflict_do_nothing()
+        .returning(DraftSuggestion.recipient_key)
+    )
+    return created == key
+
+
+async def revoke(db, *, phone_e164: str, now: datetime) -> bool:
+    """A stop or manual takeover also wins against a delayed, pre-file event."""
+    if not _phone(phone_e164) or not _timestamp(now):
+        return False
+    await state.lock_recipient(db, phone_e164)
+    key = state.key(phone_e164)
+    item = await db.get(DraftSuggestion, key, with_for_update=True, populate_existing=True)
+    if not item:
+        item = DraftSuggestion(recipient_key=key, occurred_at=now)
+        db.add(item)
+    elif item.status in ("accepted", "dismissed"):
+        return True
+    item.status, item.decided_at, item.expires_at = "revoked", now, now + TTL
+    item.purpose = item.review_id = item.review_binding = None
+    await db.flush()
+    return True
+
+
+async def _lineage(db, draft, intake, phone, occurred):
+    # Do not filter by product, archive or dealer before testing uniqueness.
+    # The new direct application creates one client. A pre-existing client or
+    # any other tenant, file or conversation must never inherit the suggestion.
+    if await db.scalar(
+        select(Draft.id)
+        .where(Draft.id != draft.id, phone_identity_sql(Draft.phone) == phone)
+        .limit(1)
+    ):
+        return False
+    if await db.scalar(
+        select(Intake.id)
+        .where(
+            Intake.id != intake.id,
+            or_(Intake.client_id == intake.client_id, phone_identity_sql(Intake.phone) == phone),
+        )
+        .limit(1)
+    ):
+        return False
+    if await db.scalar(
+        select(Conversation.intake_id)
+        .where(
+            Conversation.intake_id != intake.id,
+            Conversation.recipient_key == state.key(phone),
+        )
+        .limit(1)
+    ):
+        return False
+    if await db.scalar(select(Loan.id).where(Loan.client_id == intake.client_id).limit(1)):
+        return False
+    profiles = (
+        await db.execute(
+            select(
+                ApplicationProfile.id,
+                ApplicationProfile.funding_category,
+                ApplicationProfile.dealer_id,
+            )
+            .where(ApplicationProfile.client_id == intake.client_id)
+            .limit(2)
+        )
+    ).all()
+    if profiles != [(draft.profile_id, ULTRAFLEX_PROGRAM_KEY, None)]:
+        return False
+    client = (
+        await db.execute(
+            select(
+                Client.created_at,
+                Client.contact_permission,
+                Client.broker_id,
+                Client.user_id,
+            ).where(Client.id == intake.client_id)
+        )
+    ).one_or_none()
+    return bool(
+        client
+        and not client.broker_id
+        and not client.user_id
+        and client.contact_permission != NO_DIRECT_CONTACT
+        and occurred < state.utc(client.created_at)
+    )
+
+
+async def eligible(db, draft, intake, row, progress, now, *, lock=False):
+    """Read-only offer. An absent Conversation is normal without messaging opt-in."""
+    phone = canonical_phone(draft.phone)
+    loan = draft.loan or {}
+    if (
+        not _phone(phone)
+        or draft.applicant_role != "owner"
+        or draft.submitted_at
+        or progress.review
+        or progress.submitted
+        or loan.get("purpose") not in (None, "")
+        or loan.get("use_of_funds") not in (None, [])
+        or not draft.sms_verified_at
+        or not draft.pin_configured_at
+        or not draft.session_expires_at
+        or now >= state.utc(draft.session_expires_at)
+        or not draft.expires_at
+        or now >= state.utc(draft.expires_at)
+        or draft.id != intake.id
+        or intake.source_kind != "public_form"
+        or intake.broker_id
+        or intake.referral_partner_company_id
+        or intake.completed_at
+        or intake.archived_at
+        or intake.delete_requested_at
+    ):
+        return None
+    item = await db.get(
+        DraftSuggestion, state.key(phone), with_for_update=lock, populate_existing=True
+    )
+    if not item or item.status not in _PENDING or item.purpose not in PURPOSES:
+        return None
+    occurred = state.utc(item.occurred_at)
+    if (
+        not item.event_key
+        or not _DIGEST.fullmatch(item.event_key)
+        or not occurred < now < state.utc(item.expires_at) <= occurred + TTL
+        or not occurred < state.utc(draft.created_at) <= now
+        or not occurred < state.utc(intake.created_at) <= now
+        or not occurred < state.utc(draft.sms_verified_at) <= now
+        or not occurred < state.utc(draft.pin_configured_at) <= now
+    ):
+        return None
+    try:
+        sessions.require_applicant_confirmation(draft)
+    except HTTPException:
+        return None
+    if (
+        await state.blocked(db, row, draft, intake)
+        # A later re-opt-in cannot resurrect an older authorization.
+        or await db.scalar(
+            select(SmsOptOut.id).where(
+                SmsOptOut.phone_e164 == phone, SmsOptOut.cleared_at >= occurred
+            )
+        )
+        or await whatsapp_context._sender_hold(db, phone)
+        or not await _lineage(db, draft, intake, phone, occurred)
+        or (
+            row
+            and (
+                row.program != state.PROGRAM
+                or row.status not in ("draft", "accepted", "delivered")
+                or row.handoff
+                or row.owner_id
+                or row.callback_requested
+            )
+        )
+    ):
+        return None
+    lead = await db.get(ResponseLead, intake.id, with_for_update=lock, populate_existing=True)
+    if lead and (
+        lead.status != "open"
+        or lead.owner_id
+        or lead.mode == "callback"
+        or lead.attempted_at
+        or lead.connected_at
+        or lead.submitted_at
+        or lead.callback_requested_at
+    ):
+        return None
+    link = await whatsapp_context.verified_room(db, draft, now)
+    if not link or not occurred < state.utc(link.passcode_set_by_client_at) <= now:
+        return None
+    return item
+
+
+def _binding(item, draft, intake, locale):
+    # Bind the reviewed values, language, file and authenticated session, never
+    # the cookie itself. Session rotation always requires a new review.
+    return digest(
+        DISCLOSURE,
+        item.recipient_key,
+        item.event_key,
+        item.purpose,
+        item.review_id,
+        draft.id,
+        intake.client_id,
+        draft.profile_id,
+        draft.room_link_id,
+        draft.revision,
+        draft.session_hash,
+        state.scope(draft),
+        locale,
+    )
+
+
+async def _consume(db, item, now, *, applying):
+    """Atomic compare-and-set. A failing draft save rolls this back too."""
+    key = await db.scalar(
+        update(DraftSuggestion)
+        .where(
+            DraftSuggestion.recipient_key == item.recipient_key,
+            DraftSuggestion.status == "reviewed",
+            DraftSuggestion.review_id == item.review_id,
+            DraftSuggestion.review_binding == item.review_binding,
+            DraftSuggestion.expires_at > now,
+        )
+        .values(status="accepted" if applying else "dismissed", decided_at=now)
+        .returning(DraftSuggestion.recipient_key)
+        .execution_options(synchronize_session=False)
+    )
+    return key == item.recipient_key
+
+
+def _conflict(locale):
+    message = (
+        "Actualiza tu solicitud y vuelve a revisar la sugerencia."
+        if locale == "es"
+        else "Refresh your application and review the suggestion again."
+    )
+    raise HTTPException(409, message)
+
+
+async def portal(db, request, payload):
+    draft = await sessions.authorize(db, request, lock=True)
+    sessions.require_banking_access(draft)
+    scope = state.scope(draft)
+    if scope != payload.scope or draft.revision != payload.revision:
+        _conflict(payload.locale)
+    await state.lock_recipient(db, draft.phone)
+    intake = await sessions._active_intake(db, draft, lock=True)
+    row = await db.get(Conversation, intake.id, with_for_update=True, populate_existing=True)
+    try:
+        progress = await program.project(db, draft, intake)
+    except ValueError:
+        _conflict(payload.locale)
+    now = datetime.now(UTC)
+    item = await eligible(db, draft, intake, row, progress, now, lock=True)
+    now = datetime.now(UTC)
+    if not item or now >= min(state.utc(item.expires_at), state.utc(draft.session_expires_at)):
+        _conflict(payload.locale)
+    result = {"scope": scope, "revision": draft.revision, "applied": False}
+    if payload.action == "review":
+        item.status, item.reviewed_at, item.review_id = "reviewed", now, uuid4()
+        item.locale, item.disclosure = payload.locale, DISCLOSURE
+        item.review_binding = _binding(item, draft, intake, payload.locale)
+        await db.flush()
+        return {**result, "purpose": item.purpose, "review_id": str(item.review_id)}
+    if not (
+        item.status == "reviewed"
+        and str(item.review_id) == payload.review_id
+        and item.disclosure == DISCLOSURE
+        and item.locale == payload.locale
+        and item.reviewed_at
+        and state.utc(item.reviewed_at) <= now
+        and item.review_binding == _binding(item, draft, intake, payload.locale)
+    ):
+        _conflict(payload.locale)
+    applying = payload.action == "accept"
+    if not await _consume(db, item, now, applying=applying):
+        _conflict(payload.locale)
+    if not applying:
+        return result
+    purpose = item.purpose
+    await sessions.save(
+        db,
+        draft,
+        SaveDraft(
+            revision=payload.revision,
+            loan=DraftLoan(purpose=purpose, use_of_funds=[purpose]),
+        ),
+    )
+    return {**result, "revision": draft.revision, "applied": True, "purpose": purpose}

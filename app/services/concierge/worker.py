@@ -12,7 +12,7 @@ from app.models.concierge import Conversation, Event
 from app.services.ai import agent_settings
 from app.services.ai import concierge_progress as program
 from app.services.communication_scope import canonical_phone
-from app.services.concierge import followup, response, scoped_mcp, state
+from app.services.concierge import draft_suggestion, followup, response, scoped_mcp, state
 from app.services.concierge.channels import Channels, Outcome
 
 log = logging.getLogger(__name__)
@@ -22,6 +22,7 @@ BATCH = 12
 
 
 async def maintain(db, now):
+    await draft_suggestion.prune(db, now)
     due = (
         await db.scalars(
             select(Conversation)

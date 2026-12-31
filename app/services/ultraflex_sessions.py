@@ -315,6 +315,11 @@ async def sync_progress(db, draft, *, intake=None, contact_confirmed=False):
 
 async def _claim_contact_pair(db, email, phone, *, exclude=None):
     if db.get_bind().dialect.name == "postgresql":
+        # Serialize new direct files against a concurrent reviewed purpose
+        # import, including a second start with a different email.
+        from app.services.concierge.state import lock_recipient
+
+        await lock_recipient(db, phone)
         digest = verification.digest("protected-contact", email, phone)
         key = int.from_bytes(bytes.fromhex(digest[:16]), "big", signed=True)
         await db.execute(select(func.pg_advisory_xact_lock(key)))

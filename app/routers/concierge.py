@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,7 @@ from app.services.concierge import alerts as routing
 from app.services.concierge import (
     automatic_consent,
     desk,
+    draft_suggestion,
     followup,
     response_desk,
     social_link,
@@ -74,6 +75,28 @@ class AutomaticPreferences(RequestHelp):
 class WhatsAppReminder(RequestHelp):
     disclosure_version: Literal["uf-wa-reminder-v1"]
     agree: StrictBool
+
+
+class DraftChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope: str = Field(pattern="^[a-f0-9]{64}$")
+    revision: int = Field(ge=1)
+    locale: Language
+    action: Literal["review", "accept", "dismiss"]
+    disclosure_version: Literal["uf-draft-v1"]
+    review_id: str | None = Field(
+        default=None,
+        pattern="^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
+    )
+
+    @model_validator(mode="after")
+    def decision(self):
+        if self.action == "review":
+            if "review_id" in self.model_fields_set:
+                raise ValueError("A new review cannot include a previous review ID.")
+        elif not self.review_id:
+            raise ValueError("Review the suggestion first.")
+        return self
 
 
 class StaffAction(Revision):
@@ -197,8 +220,12 @@ async def portal(db, request, locale=None, payload=None):
             or bool(locale and row and locale != row.locale)
         ),
     )
+    offer = not payload and not suppressed and await draft_suggestion.eligible(
+        db, draft, intake, row, progress, datetime.now(UTC)
+    )
     return {
         "scope": scope,
+        **({"draft_suggestion": True} if offer else {}),
         **({"whatsapp_reminder": choice} if choice else {}),
         **({"automation": {"channels": sorted(granted), "available": sorted(available)}}
            if available or granted or automatic else {}),
@@ -219,6 +246,11 @@ async def portal(db, request, locale=None, payload=None):
 @router.get(PUBLIC)
 async def read(request: Request, db: DB, locale: Language | None = None):
     return await portal(db, request, locale)
+
+
+@router.post(PUBLIC + "/draft-suggestion")
+async def choose_draft_suggestion(payload: DraftChoice, request: Request, db: DB):
+    return await draft_suggestion.portal(db, request, payload)
 
 
 @router.post(PUBLIC + "/preferences")
