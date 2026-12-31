@@ -244,6 +244,9 @@ class Settings(BaseSettings):
     # Preview authenticates the owner but never queries a lead.
     owner_briefing_mode: Literal["off", "preview", "live"] = "off"
     concierge_enabled: bool = True
+    # Offer the separate inbound WhatsApp AI disclosure in a protected application.
+    # This does not activate a sender, a model, or a reminder.
+    concierge_whatsapp_inbound_consent: bool = False
     # Inbound application support. Independent of SMS, reminders and the owner report.
     concierge_social_enabled: bool = False
     concierge_social_key: SecretStr = SecretStr("")
