@@ -51,15 +51,29 @@ def enabled():
 
 
 def available(draft):
-    if not assistance_enabled():
-        return set()
-    offered = set(Transport().offered()) & consent.CHANNELS
-    if not get_settings().concierge_reminders_approved:
-        # This version offers SMS and email together with one possible reminder.
-        # WhatsApp grants are exclusively for answers to inbound questions.
-        offered -= set(PRIORITY)
-    if not draft.email_verified_at:
-        offered.discard("email")
+    cfg = get_settings()
+    offered = set()
+    if assistance_enabled():
+        offered = set(Transport().offered()) & consent.CHANNELS
+        if not cfg.concierge_reminders_approved:
+            offered -= set(PRIORITY)
+        if not draft.email_verified_at:
+            offered.discard("email")
+    # Independently offer the inbound-only disclosure, without enabling the
+    # global worker or making WhatsApp a candidate for an inactivity reminder.
+    if (
+        getattr(cfg, "concierge_whatsapp_inbound_consent", False)
+        and cfg.concierge_enabled and cfg.lead_response_enabled
+        and draft.pin_configured_at and draft.sms_verified_at
+        and not draft.submitted_at
+    ):
+        now = datetime.now(UTC)
+        if (
+            state.utc(draft.created_at) <= state.utc(draft.pin_configured_at) <= now
+            and state.utc(draft.created_at) <= state.utc(draft.sms_verified_at) <= now
+            and now < state.utc(draft.expires_at)
+        ):
+            offered.add("whatsapp")
     return offered
 
 
