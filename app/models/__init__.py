@@ -296,6 +296,7 @@ from app.models.ez_term_draft import EzTermDraft  # noqa: F401
 from app.models.field_desk_handoff import FieldDeskHandoff  # noqa: F401
 from app.models.ultraflex_draft import UltraFlexDraft  # noqa: F401
 from app.models import concierge  # noqa: F401
+from app.models import whatsapp_credit  # noqa: F401
 from app.models.ultraflex_owner_authorization import UltraFlexOwnerAuthorization  # noqa: F401
 from app.models.coverage_plan_package import CoveragePlanPackage  # noqa: F401
 from app.models.funding_opportunity import FundingOpportunityEvaluation, FundingOpportunityState  # noqa: F401

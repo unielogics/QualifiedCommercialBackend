@@ -27,6 +27,7 @@ from app.services.concierge import (
     response_desk,
     social_link,
     state,
+    whatsapp_reminder,
 )
 from app.services.concierge import response as center
 
@@ -70,6 +71,11 @@ class AutomaticPreferences(RequestHelp):
     channels: list[Literal["sms", "whatsapp", "email"]] = Field(max_length=3)
 
 
+class WhatsAppReminder(RequestHelp):
+    disclosure_version: Literal["uf-wa-reminder-v1"]
+    agree: StrictBool
+
+
 class StaffAction(Revision):
     action: Literal[
         "claim",
@@ -100,6 +106,7 @@ async def portal(db, request, locale=None, payload=None):
     scope = state.scope(draft)
     suppressed = await state.blocked(db, row, draft, intake)
     automatic = isinstance(payload, AutomaticPreferences)
+    reminder = isinstance(payload, WhatsAppReminder)
     granted = await followup.selections(db, row)
     available = followup.available(draft) if not (
         suppressed or progress.review or progress.submitted
@@ -120,6 +127,10 @@ async def portal(db, request, locale=None, payload=None):
             revoking = selected <= granted
             if selected - granted - available:
                 raise HTTPException(409, "Automatic contact is unavailable.")
+        if reminder:
+            revoking = not payload.agree
+            if not revoking and (not row or progress.review):
+                raise HTTPException(409, "Reminder unavailable.")
         if not revoking and (suppressed or progress.submitted):
             raise HTTPException(409, "Contact is unavailable.")
         if (
@@ -130,7 +141,8 @@ async def portal(db, request, locale=None, payload=None):
                 .where(
                     Event.intake_id == intake.id,
                     Event.at > now - timedelta(hours=1),
-                    Event.kind.in_(("preferences", "callback_requested", "auto_grant")),
+                    Event.kind.in_(("preferences", "callback_requested", "auto_grant",
+                                    whatsapp_reminder.GRANT)),
                 )
             )
             >= 12
@@ -149,7 +161,9 @@ async def portal(db, request, locale=None, payload=None):
             await db.flush()
         if row:
             previous = row.version
-            if automatic:
+            if reminder:
+                await whatsapp_reminder.save(db, row, draft, intake, payload.agree, locale, now)
+            elif automatic:
                 changed = await automatic_consent.save(
                     db, row, draft, intake, selected, locale, now
                 )
@@ -163,7 +177,7 @@ async def portal(db, request, locale=None, payload=None):
             else:
                 await state.request_callback(db, row, now)
             await db.flush()
-            if row.version != previous and not revoking:
+            if row.version != previous and not revoking and not reminder:
                 is_callback = not isinstance(payload, (Preferences, AutomaticPreferences))
                 lead = await center.ingest(
                     db,
@@ -176,8 +190,13 @@ async def portal(db, request, locale=None, payload=None):
                 if lead and (lead.owner_id or lead.status == "closed"):
                     await center.sync_conversation(db, row, lead, now)
     rules = await agent_settings.load_firm_communication_rules(db)
+    choice = await whatsapp_reminder.control(
+        db, row, draft, intake, datetime.now(UTC), explicit=reminder,
+        restricted=suppressed or progress.submitted or progress.review,
+    )
     return {
         "scope": scope,
+        **({"whatsapp_reminder": choice} if choice else {}),
         **({"automation": {"channels": sorted(granted), "available": sorted(available)}}
            if available or granted or automatic else {}),
         "version": row.version if row else 0,
@@ -206,6 +225,11 @@ async def preferences(payload: Preferences, request: Request, db: DB):
 
 @router.post(PUBLIC + "/automation")
 async def automation(payload: AutomaticPreferences, request: Request, db: DB):
+    return await portal(db, request, payload=payload)
+
+
+@router.post(PUBLIC + "/whatsapp-reminder")
+async def reminder_preference(payload: WhatsAppReminder, request: Request, db: DB):
     return await portal(db, request, payload=payload)
 
 

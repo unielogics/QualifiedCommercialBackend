@@ -229,6 +229,10 @@ async def save(db, row, draft, intake, selected: set[str], locale, now) -> bool:
     # explicitly grant again to bind a new scope.
     if add and await _eligible(db, row, draft, intake, add, now) != add:
         raise HTTPException(409, "Contact is unavailable.")
+    if "whatsapp" in remove:
+        from app.services.concierge import whatsapp_reminder
+
+        await whatsapp_reminder.revoke(db, row, now)
     for kind, channels in ((_REVOKE, remove), (_GRANT, add)):
         for channel in sorted(channels):
             event = state.record(db, row, kind, now, disclosure=DISCLOSURE)

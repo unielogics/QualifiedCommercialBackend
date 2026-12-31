@@ -79,7 +79,7 @@ async def _sender_hold(db, phone):
     return None
 
 
-async def _match(db, phone):
+async def _identity(db, phone):
     # Count before scoping. Filtering out other products, tenants, archived
     # files or unverified starts first could make a shared number look unique.
     if await db.scalar(
@@ -119,7 +119,15 @@ async def _match(db, phone):
         Intake.broker_id.is_(None),
         Intake.referral_partner_company_id.is_(None),
         ApplicationProfile.funding_category == ULTRAFLEX_PROGRAM_KEY,
-    ).options(
+    )
+    return query
+
+
+async def _match(db, phone):
+    query = await _identity(db, phone)
+    if isinstance(query, WhatsAppContext):
+        return query
+    query = query.options(
         raiseload("*"),
         load_only(
             Draft.email, Draft.phone, Draft.intake_id, Draft.bucket_id, Draft.profile_id,
@@ -135,6 +143,14 @@ async def _match(db, phone):
         ),
     ).execution_options(populate_existing=True)
     return (await db.execute(query)).one_or_none() or WhatsAppContext()
+
+
+async def matches_file(db, phone, intake_id):
+    """Same collision and lineage checks as inbound, without loading customer fields."""
+    query = await _identity(db, phone)
+    if isinstance(query, WhatsAppContext):
+        return False
+    return (await db.execute(query.with_only_columns(Conversation.intake_id))).scalar_one_or_none() == intake_id
 
 
 async def _held(db, row):
@@ -204,16 +220,8 @@ async def _resolve(db, phone, now, occurred):
     grant = grants.get("whatsapp")
     if not grant or grant.locale != row.locale or state.utc(grant.at) >= occurred:
         return WhatsAppContext(match="unverified", whatsapp=True)
-    # Check a non-revoked room without fetching its token or passcode.
-    link = (await db.execute(
-        select(
-            BucketUploadLink.status, BucketUploadLink.expires_at, BucketUploadLink.completed_at,
-            BucketUploadLink.allow_multiple_sessions, BucketUploadLink.passcode_set_by_client_at,
-        ).where(
-            BucketUploadLink.id == draft.room_link_id, BucketUploadLink.bucket_id == draft.bucket_id
-        )
-    )).one_or_none()
-    if not link or not link.passcode_set_by_client_at or not link_is_usable(link, now=now):
+    link = await verified_room(db, draft, now)
+    if not link:
         return WhatsAppContext()
     saved = datetime.fromisoformat(intake.intake_state[PROGRESS_KEY]["last_saved_at"])
     if saved.utcoffset() is None or not state.utc(draft.created_at) <= saved <= now:
@@ -244,6 +252,21 @@ async def _resolve(db, phone, now, occurred):
             grant.dedupe, state.utc(draft.session_expires_at).isoformat(), progress.next_step,
         ),
     )
+
+
+async def verified_room(db, draft, now):
+    """Check a non-revoked room without fetching its token or passcode."""
+    link = (await db.execute(
+        select(
+            BucketUploadLink.status, BucketUploadLink.expires_at, BucketUploadLink.completed_at,
+            BucketUploadLink.allow_multiple_sessions, BucketUploadLink.passcode_set_by_client_at,
+        ).where(
+            BucketUploadLink.id == draft.room_link_id, BucketUploadLink.bucket_id == draft.bucket_id
+        )
+    )).one_or_none()
+    return link if (
+        link and link.passcode_set_by_client_at and link_is_usable(link, now=now)
+    ) else None
 
 
 async def resolve_context(

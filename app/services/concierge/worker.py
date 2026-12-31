@@ -145,7 +145,9 @@ async def dispatch(db, reservation, now, *, channels=None):
         await state.lock_recipient(db, canonical_phone(phone))
     linked = await state.file_for(db, intake_id, lock=True)
     event = await db.get(Event, event_id, with_for_update=True, populate_existing=True)
-    if not event or event.intake_id != intake_id or event.state != "reserved":
+    if not event or event.intake_id != intake_id or event.state != "reserved" or event.kind not in (
+        "welcome", "inbound", "inactive"
+    ):
         return
     event.next_at = None
     if not linked:
@@ -255,7 +257,10 @@ async def dispatch(db, reservation, now, *, channels=None):
 
 
 async def receipt(db, provider, reference, status, now):
-    if not reference or status not in ("delivered", "failed"):
+    if (
+        not reference or status not in ("delivered", "failed")
+        or not isinstance(provider, str) or provider.startswith("auto:")
+    ):
         return
     match = await db.scalar(
         select(Event.intake_id).where(Event.provider == provider, Event.receipt == reference)

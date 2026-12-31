@@ -16,9 +16,8 @@ from app.services.concierge import followup_log, lead_guidance, state
 from app.services.concierge.channels import Outcome
 
 KIND = "auto_reminder"
-# US application re-engagement is a marketing template even if requested.
-# Keep WhatsApp available for inbound support, never this timer. A separate
-# SMS or email reminder permission is necessary, including for existing jobs.
+# Existing automation grants authorize only SMS/email reminders. A separate
+# WhatsApp opt-in and approved zero-cost template share their one-file cap.
 PRIORITY = ("sms", "email")
 LEASE = timedelta(seconds=60)
 
@@ -122,6 +121,10 @@ async def _eligible(db, row, draft, intake, now):
 
 async def inactive(db, row, draft, intake, now):
     """Called under the conversation lock from the normal ten-second worker."""
+    from app.services.concierge import whatsapp_reminder
+
+    if await whatsapp_reminder.schedule(db, row, draft, intake, now):
+        return True
     if not await selections(db, row):
         return False
     if not row.idle_at or now < state.utc(row.idle_at):
@@ -170,11 +173,14 @@ async def inactive(db, row, draft, intake, now):
 
 
 async def reserve(db, now):
+    from app.services.concierge import whatsapp_reminder
+
     event = await db.scalar(
         select(Event)
         .where(
             Event.kind == KIND,
             Event.dedupe == KIND,
+            Event.disclosure.is_distinct_from(whatsapp_reminder.DISCLOSURE),
             Event.next_at <= now,
             Event.state.in_(("pending", "reserved")),
         )
@@ -191,6 +197,8 @@ async def reserve(db, now):
 
 
 async def dispatch(db, ticket, now):
+    from app.services.concierge import whatsapp_reminder
+
     event_id, file_id = ticket
     phone = await db.scalar(
         select(state.Draft.phone).where(state.Draft.intake_id == file_id).with_for_update()
@@ -203,6 +211,7 @@ async def dispatch(db, ticket, now):
         event.intake_id != file_id
         or event.kind != KIND
         or event.dedupe != KIND
+        or event.disclosure == whatsapp_reminder.DISCLOSURE
         or event.state != "reserved"
     ):
         return
