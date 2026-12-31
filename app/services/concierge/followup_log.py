@@ -2,7 +2,7 @@
 
 Only a trusted adapter may report a result or receipt. It must authenticate the
 provider, account and callback before passing the original outbound reference.
-The only adapter admitted in this release is the offline synthetic fixture.
+YCloud receipts require the signed WhatsApp boundary and exact recipient.
 The caller owns the transaction and the authorization check for the timeline.
 """
 
@@ -16,11 +16,11 @@ from app.services.concierge import state
 from app.services.ultraflex_verification import digest
 
 _CHANNELS = ("sms", "whatsapp", "email")
-_PROVIDERS = {"synthetic": _CHANNELS}
+_PROVIDERS = {"synthetic": _CHANNELS, "ycloud": ("whatsapp",)}
 _REFERENCE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._:-]{0,159}")
 _RESULTS = ("accepted", "blocked", "uncertain", "failed")
 _OUTCOMES = {"auto_" + s: s for s in (*_RESULTS, "delivered", "reply")}
-_MARKERS = ("auto_grant", "auto_revoke", "auto_reminder")
+_MARKERS = ("auto_grant", "auto_revoke", "auto_reminder", "wa_reminder_on", "wa_reminder_off")
 _RESPONSES = (
     "inbound", "sms_recorded", "callback_requested", "callback_done",
     "response_claim", "response_takeover", "response_release", "response_close",
@@ -112,12 +112,17 @@ async def record_result(db, row, event, now, *, status, provider="", reference="
     return await _append(db, row, event, status, now)
 
 
-async def receipt(db, *, channel, provider, reference, status, now):
+async def receipt(db, *, channel, provider, reference, status, now, verified=False, recipient=None):
     """Record independent delivery and first linked reply evidence, never a body."""
     binding = _binding(channel, provider, reference)
     if (
         not binding or not isinstance(now, datetime) or now.utcoffset() is None
         or type(status) is not str or status not in ("delivered", "failed", "reply", "received")
+        or (provider == "ycloud" and (
+            verified is not True or status not in ("delivered", "failed")
+            or type(recipient) is not str
+            or not re.fullmatch(r"\+1[2-9][0-9]{2}[2-9][0-9]{6}", recipient)
+        ))
     ):
         return False
     name, key = binding
@@ -136,6 +141,9 @@ async def receipt(db, *, channel, provider, reference, status, now):
     if (
         (event.provider, event.receipt, event.channel) != (name, key, channel)
         or event.state not in ("accepted", "delivered")
+        or (provider == "ycloud" and (
+            row.recipient_key != state.key(recipient) or event.disclosure != "uf-wa-reminder-v1"
+        ))
     ):
         return False
     accepted = await db.scalar(select(Event.at).where(

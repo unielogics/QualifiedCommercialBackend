@@ -247,6 +247,10 @@ class Settings(BaseSettings):
     # Offer the separate inbound WhatsApp AI disclosure in a protected application.
     # This does not activate a sender, a model, or a reminder.
     concierge_whatsapp_inbound_consent: bool = False
+    # Separate, optional consent to one unattended WhatsApp reminder. Approval
+    # of a specific zero-cost template is an independent dispatch switch.
+    concierge_whatsapp_reminder_consent: bool = False
+    concierge_whatsapp_reminder_approved: bool = False
     # Inbound application support. Independent of SMS, reminders and the owner report.
     concierge_social_enabled: bool = False
     concierge_social_key: SecretStr = SecretStr("")

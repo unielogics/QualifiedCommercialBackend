@@ -35,7 +35,9 @@ _FAILURES = {
 
 async def notify(db: AsyncSession, reason: str) -> bool:
     """Create one private bell for the verified primary on duty, with no fallback."""
-    if not isinstance(reason, str) or (reason not in THRESHOLDS and reason not in _FAILURES):
+    if not isinstance(reason, str) or (
+        reason not in THRESHOLDS and reason not in _FAILURES and reason != "prepaid"
+    ):
         return False
     cfg = get_settings()
     address = cfg.primary_super_admin_email.strip().lower()
@@ -76,6 +78,17 @@ async def notify(db: AsyncSession, reason: str) -> bool:
             "Consulta el saldo compartido en la consola de Claude. No se harán recargas desde QC."
             if es
             else "QC estimates 20% or less of this cycle’s budget remains. "
+            "Check the shared balance in Claude Console. QC won’t purchase credits."
+        )
+    elif reason == "prepaid":
+        title = (
+            "Créditos prepagados de Claude bajos" if es else "Claude prepaid credits running low"
+        )
+        body = (
+            "QC estima que queda un 20% o menos del saldo prepagado inicial. "
+            "Consulta el saldo compartido en la consola de Claude. QC no hará recargas."
+            if es
+            else "QC estimates 20% or less of the original prepaid balance remains. "
             "Check the shared balance in Claude Console. QC won’t purchase credits."
         )
     elif reason in THRESHOLDS:

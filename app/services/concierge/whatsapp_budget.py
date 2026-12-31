@@ -33,6 +33,9 @@ class WorkerIdentity:
     organization_id: str
     workspace_id: str
     expires_at: datetime
+    # Only the separate controller allocation path requires a broker-bound
+    # fingerprint. Legacy Max-only admission is unchanged.
+    credential_id: str = ""
 
 
 @dataclass(frozen=True, slots=True, repr=False)

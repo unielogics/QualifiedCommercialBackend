@@ -176,8 +176,10 @@ async def cancel(db, row):
 
 async def stop(db, row, now, *, submitted=False):
     await cancel(db, row)
-    from app.services.concierge import response
+    from app.services.concierge import response, whatsapp_reminder
 
+    if row.whatsapp:
+        await whatsapp_reminder.revoke(db, row, now)
     await response.pause(db, row, now, revoked=not submitted)
     row.idle_at = row.due_at = None
     row.callback_requested, row.handoff = False, True
@@ -230,6 +232,10 @@ async def preferences(db, row, payload, now, *, restricted=False):
     if (row.sms, row.whatsapp) == (payload.sms, payload.whatsapp):
         return
     await cancel(db, row)
+    if row.whatsapp and (not payload.whatsapp or row.locale != payload.locale):
+        from app.services.concierge import whatsapp_reminder
+
+        await whatsapp_reminder.revoke(db, row, now)
     row.sms, row.whatsapp, row.locale = payload.sms, payload.whatsapp, payload.locale
     record(db, row, "preferences", now, disclosure=DISCLOSURE)
     if restricted:
@@ -296,6 +302,12 @@ async def saved(db, draft, intake, now):
         row.status, row.handoff, row.idle_at = "review", True, None
         record(db, row, "review", now)
         return
+    if row.whatsapp and (row.inactive or (row.idle_at and utc(row.idle_at) <= now)):
+        # Returning after abandonment cancels even an off-hours check-in that
+        # has not reached the dispatch queue. Earlier inbound consent remains.
+        from app.services.concierge import whatsapp_reminder
+
+        await whatsapp_reminder.revoke(db, row, now)
     if row.inactive:
         await cancel(db, row)
         row.inactive = False
