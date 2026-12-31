@@ -51,6 +51,9 @@ async def setup(duty, monkeypatch, locale="es"):
     assert x.saved["version"] == data["version"] + 1
     assert x.saved["whatsapp"] and x.saved["automation"]["channels"] == ["whatsapp"]
     assert (await x.client.get(HELP)).json()[CAP] == x.saved[CAP]
+    other = "en" if locale == "es" else "es"
+    switched = (await x.client.get(HELP, params={"locale": other})).json()
+    assert switched[CAP] == {**OFFER, "selected": True, "available": False}
     x.due = state.utc(x.row.idle_at)
     # The response center must have genuinely handled the original request.
     await worker.answered(x.db, x.row, x.now)
@@ -153,6 +156,7 @@ async def test_public_flow_one_template_only_with_separate_receipt(duty, monkeyp
     "withdrawal", "channel", "auto", "stop", "resumed", "submitted", "expired", "handoff",
     "collision", "moved", "suppression", "new_activity", "wrong_target", "tampered",
     "billing", "approval", "after_hours", "timeout", "unverified_reference", "expired_lease",
+    "stop_during_preflight", "lease_during_preflight",
 ])
 async def test_recheck_and_terminal_no_replay(duty, monkeypatch, cause):
     x = await setup(duty, monkeypatch)
@@ -161,7 +165,7 @@ async def test_recheck_and_terminal_no_replay(duty, monkeypatch, cause):
     if cause == "withdrawal":
         monkeypatch.setattr(x.cfg, "concierge_whatsapp_reminder_consent", False)
         current = (await x.client.get(HELP)).json()
-        result = await x.client.post(PATH, json=payload(current, False))
+        result = await x.client.post(PATH, json=payload(current, False, "en"))
         assert result.json()[CAP] == {**OFFER, "available": False}
         assert result.json()["whatsapp"] and result.json()["automation"]["channels"] == ["whatsapp"]
     elif cause == "channel":
@@ -204,6 +208,15 @@ async def test_recheck_and_terminal_no_replay(duty, monkeypatch, cause):
         }
     elif cause == "billing":
         x.transport.free_template.return_value = 1  # strict bool only
+    elif cause == "stop_during_preflight":
+        async def stop(**_):
+            await record_opt_out(x.db, phone_e164=PHONE, source="whatsapp_reply")
+            return True
+
+        x.transport.free_template.side_effect = stop
+    elif cause == "lease_during_preflight":
+        readings = iter([0])
+        monkeypatch.setattr(wa, "monotonic", lambda: next(readings, followup.LEASE.total_seconds()))
     elif cause == "approval":
         monkeypatch.setattr(x.cfg, "concierge_whatsapp_reminder_approved", False)
     elif cause == "after_hours":
@@ -258,7 +271,6 @@ async def test_quiet_hours_then_resume_retires_reminder_without_replaying(duty, 
     await state.saved(x.db, x.draft, x.intake, x.due + SEC)
     await x.db.commit()
     assert not x.row.inactive and x.row.whatsapp
-    assert await wa._selection(x.db, x.row)
     assert (await wa._selection(x.db, x.row)).kind == wa.REVOKE
     await worker.maintain(x.db, state.utc(x.row.idle_at))
     assert not await wa.claim_due(x.db, state.utc(x.due) + state.INACTIVITY + SEC)

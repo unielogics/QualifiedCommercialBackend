@@ -192,7 +192,10 @@ async def portal(db, request, locale=None, payload=None):
     rules = await agent_settings.load_firm_communication_rules(db)
     choice = await whatsapp_reminder.control(
         db, row, draft, intake, datetime.now(UTC), explicit=reminder,
-        restricted=suppressed or progress.submitted or progress.review,
+        restricted=(
+            suppressed or progress.submitted or progress.review
+            or bool(locale and row and locale != row.locale)
+        ),
     )
     return {
         "scope": scope,

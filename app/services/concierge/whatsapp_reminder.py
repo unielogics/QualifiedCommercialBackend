@@ -9,6 +9,7 @@ A service conversation is neither reminder consent nor evidence of cost.
 import asyncio
 import re
 from datetime import datetime, timedelta
+from time import monotonic
 
 from fastapi import HTTPException
 from sqlalchemy import select, update
@@ -243,10 +244,23 @@ async def claim_due(db, now):
     return event.id, event.intake_id
 
 
+async def _current(db, linked, event, now):
+    row, draft, intake = linked
+    selected = await _selection(db, row)
+    return bool(
+        selected and event.state == "reserved" and event.next_at and not event.attempts
+        and state.utc(selected.at) < state.utc(event.at) <= now < state.utc(event.next_at)
+        and row.inactive and not row.idle_at and event.whatsapp and event.locale == row.locale
+        and now - state.utc(event.at) < state.SLA
+        and await _eligible(db, row, draft, intake, selected, now)
+    )
+
+
 async def dispatch(db, ticket, now, transport):
     """Recheck under the ordinary lock order. Never send text, URLs or file fields."""
     if not isinstance(now, datetime) or now.utcoffset() is None:
         return
+    started = monotonic()
     event_id, file_id = ticket
     mobile = await db.scalar(
         select(state.Draft.phone).where(state.Draft.intake_id == file_id).with_for_update()
@@ -264,17 +278,11 @@ async def dispatch(db, ticket, now, transport):
     if not linked or not phone:
         event.state, event.next_at = "cancelled", None
         return
-    row, draft, intake = linked
+    row = linked[0]
     if not event.next_at or now >= state.utc(event.next_at) or event.attempts:
         await followup_log.record_result(db, row, event, now, status="uncertain")
         return
-    selected = await _selection(db, row)
-    if (
-        not selected or state.utc(selected.at) >= state.utc(event.at)
-        or not row.inactive or row.idle_at or not event.whatsapp or event.locale != row.locale
-        or not timedelta(0) <= now - state.utc(event.at) < state.SLA
-        or not await _eligible(db, row, draft, intake, selected, now)
-    ):
+    if not await _current(db, linked, event, now):
         event.state, event.next_at = "cancelled", None
         return
     kwargs = {"recipient": phone, "template": TEMPLATE, "locale": event.locale}
@@ -282,9 +290,18 @@ async def dispatch(db, ticket, now, transport):
     if _approved() and await _office(db, now):
         try:
             async with asyncio.timeout(12):
-                if await transport.free_template(**kwargs, now=now) is True and _approved():
-                    event.attempts = 1
-                    result = await transport.submit(**kwargs, key=event.id)
+                if await transport.free_template(**kwargs, now=now) is True:
+                    # Provider checks can take time. Do not reuse permission from
+                    # before that await, even if the local lease looked fresh.
+                    fresh = await state.file_for(db, file_id, lock=True)
+                    at = now + timedelta(seconds=monotonic() - started)
+                    if (
+                        fresh and canonical_phone(fresh[1].phone) == phone
+                        and await _current(db, fresh, event, at)
+                        and await _office(db, at) and _approved()
+                    ):
+                        event.attempts = 1
+                        result = await transport.submit(**kwargs, key=event.id)
         except Exception:
             result = Outcome("unknown" if event.attempts else "blocked")
     if (
