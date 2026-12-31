@@ -630,11 +630,16 @@ async def test_enrolled_owner_rechecks_binding_after_review(staged_app, change):
 def _migration(connection):
     path = Path(__file__).resolve().parents[2] / "alembic/versions/0361_draft_suggestion.py"
     migration = runpy.run_path(str(path))
+    extension = runpy.run_path(str(path.with_name("0362_owner_draft_details.py")))
+    assert extension["down_revision"] == migration["revision"]
     with Operations.context(MigrationContext.configure(connection)):
         migration["upgrade"]()
         migration["downgrade"]()
         assert not sa.inspect(connection).get_table_names()
         migration["upgrade"]()
+        extension["upgrade"]()
+        extension["downgrade"]()
+        extension["upgrade"]()
         actual = sa.inspect(connection).get_columns(DraftSuggestion.__tablename__)
         assert {col["name"]: col["nullable"] for col in actual} == {
             col.name: col.nullable for col in DraftSuggestion.__table__.columns

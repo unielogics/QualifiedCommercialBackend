@@ -3,7 +3,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, ForeignKey, Index, String, UniqueConstraint, Uuid
+from sqlalchemy import DateTime, ForeignKey, Index, LargeBinary, String, UniqueConstraint, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -18,6 +18,11 @@ class DraftSuggestion(Base):
     event_key: Mapped[str | None] = mapped_column(String(64), unique=True)
     contact_binding: Mapped[str | None] = mapped_column(String(64))
     purpose: Mapped[str | None] = mapped_column(String(32))
+    encrypted_details: Mapped[bytes | None] = mapped_column(LargeBinary)
+    pilot_draft_id: Mapped[UUID | None] = mapped_column(Uuid)
+    pilot_opt_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pilot_revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pilot_reserved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     status: Mapped[str] = mapped_column(String(16))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)

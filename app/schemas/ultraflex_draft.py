@@ -142,20 +142,24 @@ class DraftOwner(StrictModel):
 
 class QuickStart(StrictModel):
     """An initial point of contact, never an assertion of ownership or authorization."""
-    business_name: str = Field(min_length=2, max_length=180)
+    business_name: str | None = Field(default=None, min_length=2, max_length=180)
+    owner_draft: bool = Field(default=False, strict=True)
     first_name: str = Field(min_length=1, max_length=40, pattern=APPLICANT_NAME_PATTERN)
     last_name: str = Field(min_length=1, max_length=80, pattern=APPLICANT_NAME_PATTERN)
 
     @field_validator("first_name", "last_name", "business_name")
     @classmethod
     def normalize_words(cls, value):
-        return " ".join(value.split())
+        return " ".join(value.split()) if value else value
 
     @model_validator(mode="after")
     def personal_contact(self):
         if not is_person_name_pair(self.first_name, self.last_name):
             raise ValueError("Enter a personal contact name.")
-        if not any(char.isalnum() for char in self.business_name):
+        if self.owner_draft:
+            if "business_name" in self.model_fields_set:
+                raise ValueError("Review the business name after verifying your contact details.")
+        elif not self.business_name or not any(char.isalnum() for char in self.business_name):
             raise ValueError("Enter the business name.")
         return self
 
@@ -213,9 +217,9 @@ class StartDraft(StrictModel):
     def identifiable_contact(self):
         if self.quick_start and (
             self.application_flow != "banking_first" or self.verification_flow != "sms_first"
-            or self.amount_requested is None
+            or self.quick_start.owner_draft != (self.amount_requested is None)
         ):
-            raise ValueError("Quick starts require an amount and the protected banking-first flow.")
+            raise ValueError("Use the protected start and include an amount only for a regular quick start.")
         if self.application_flow == "banking_first":
             if self.applicant_role is not None or self.contact.full_name:
                 raise ValueError("Confirm the applicant’s name and role after banking.")
