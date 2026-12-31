@@ -24,9 +24,10 @@ from app.models.ultraflex_draft import UltraFlexDraft as Draft
 from app.program_display import ULTRAFLEX_PROGRAM_KEY
 from app.schemas.ultraflex_draft import DraftLoan, SaveDraft
 from app.services import ultraflex_sessions as sessions
+from app.services import ultraflex_verification as verification
 from app.services.ai import concierge_progress as program
 from app.services.communication_scope import canonical_phone, phone_identity_sql
-from app.services.concierge import state, whatsapp_context
+from app.services.concierge import draft_contact, state, whatsapp_context
 from app.services.concierge.channels import BUSINESS_LINE
 from app.services.contact_safety import is_retired_phone
 from app.services.file_clients import NO_DIRECT_CONTACT
@@ -70,12 +71,30 @@ async def prune(db, now):
     )
 
 
+async def enrolled_available(db, *, phone_e164: str, now: datetime) -> bool:
+    """Private preflight only. Nothing about a contact is returned or staged."""
+    if not (get_settings().concierge_enabled and _phone(phone_e164) and _timestamp(now)):
+        return False
+    context = await whatsapp_context.resolve_context(db, phone_e164, occurred=now, now=now)
+    if context.match != "ambiguous" or context.human_hold:
+        return False
+    if await db.scalar(
+        select(DraftSuggestion.recipient_key).where(
+            DraftSuggestion.recipient_key == state.key(phone_e164), DraftSuggestion.expires_at > now
+        )
+    ):
+        return False
+    return bool(await draft_contact.binding(db, phone_e164, now, "preflight"))
+
+
 async def stage(
-    db, *, phone_e164: str, purpose: str, event_key: str, occurred: datetime, now: datetime
+    db, *, phone_e164: str, purpose: str, event_key: str, occurred: datetime, now: datetime,
+    enrolled_owner: bool = False,
 ) -> bool:
     """An internal invocation attests to explicit request, sender enrollment and signature."""
     if not (
         get_settings().concierge_enabled
+        and type(enrolled_owner) is bool
         and _phone(phone_e164)
         and type(purpose) is str
         and purpose in PURPOSES
@@ -88,7 +107,18 @@ async def stage(
         return False
     await state.lock_recipient(db, phone_e164)
     context = await whatsapp_context.resolve_context(db, phone_e164, occurred=occurred, now=now)
-    if context.match != "new" or context.blocked or context.human_hold:
+    contact_binding = None
+    if enrolled_owner:
+        # The private caller has already compared the full enrolled sender
+        # digest. A missing or changed contact cannot fall back to a new lead.
+        if context.match != "ambiguous" or context.human_hold:
+            return False
+        contact_binding = await draft_contact.binding(
+            db, phone_e164, occurred, event_key, lock=True
+        )
+        if not contact_binding:
+            return False
+    elif context.match != "new" or context.blocked or context.human_hold:
         return False
     key = state.key(phone_e164)
     previous = await db.get(DraftSuggestion, key, with_for_update=True, populate_existing=True)
@@ -103,6 +133,7 @@ async def stage(
         .values(
             recipient_key=key,
             event_key=event_key,
+            contact_binding=contact_binding,
             purpose=purpose,
             status="pending",
             occurred_at=occurred,
@@ -127,7 +158,7 @@ async def revoke(db, *, phone_e164: str, now: datetime) -> bool:
     elif item.status in ("accepted", "dismissed"):
         return True
     item.status, item.decided_at, item.expires_at = "revoked", now, now + TTL
-    item.purpose = item.review_id = item.review_binding = None
+    item.purpose = item.review_id = item.review_binding = item.contact_binding = None
     await db.flush()
     return True
 
@@ -194,7 +225,7 @@ async def _lineage(db, draft, intake, phone, occurred):
     )
 
 
-async def eligible(db, draft, intake, row, progress, now, *, lock=False):
+async def eligible(db, draft, intake, row, progress, now, *, lock=False, prompt=False):
     """Read-only offer. An absent Conversation is normal without messaging opt-in."""
     phone = canonical_phone(draft.phone)
     loan = draft.loan or {}
@@ -241,10 +272,28 @@ async def eligible(db, draft, intake, row, progress, now, *, lock=False):
         sessions.require_applicant_confirmation(draft)
     except HTTPException:
         return None
+    if item.contact_binding is not None:
+        # A suppressed Field Desk identity remains suppressed everywhere.
+        # No conversation, preference or contact permission is created here.
+        if (
+            row is not None
+            or not intake.client_id or intake.client_contact_suppressed
+            or await state.is_opted_out(db, phone)
+            or (not draft.email_verified_at and not (prompt and verification.is_sms_first(draft)))
+            or (
+                draft.email_verified_at
+                and not occurred < state.utc(draft.email_verified_at) <= now
+            )
+            or item.contact_binding != await draft_contact.binding(
+                db, phone, occurred, item.event_key, draft=draft, intake=intake, lock=lock
+            )
+        ):
+            return None
+    elif await state.blocked(db, row, draft, intake):
+        return None
     if (
-        await state.blocked(db, row, draft, intake)
         # A later re-opt-in cannot resurrect an older authorization.
-        or await db.scalar(
+        await db.scalar(
             select(SmsOptOut.id).where(
                 SmsOptOut.phone_e164 == phone, SmsOptOut.cleared_at >= occurred
             )
@@ -280,6 +329,18 @@ async def eligible(db, draft, intake, row, progress, now, *, lock=False):
     return item
 
 
+async def offer(db, draft, intake, row, progress, now):
+    """Email verification is optional. Only an exact dual match reveals a choice."""
+    item = await eligible(db, draft, intake, row, progress, now, prompt=True)
+    if not item:
+        return {}
+    if item.contact_binding is None:
+        return {"draft_suggestion": True}
+    if not draft.email_verified_at:
+        return {"draft_verify_email": True}
+    return {"draft_suggestion": True, "draft_email_bound": True}
+
+
 def _binding(item, draft, intake, locale):
     # Bind the reviewed values, language, file and authenticated session, never
     # the cookie itself. Session rotation always requires a new review.
@@ -287,6 +348,7 @@ def _binding(item, draft, intake, locale):
         DISCLOSURE,
         item.recipient_key,
         item.event_key,
+        item.contact_binding,
         item.purpose,
         item.review_id,
         draft.id,

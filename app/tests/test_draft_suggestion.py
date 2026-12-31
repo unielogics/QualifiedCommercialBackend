@@ -16,8 +16,15 @@ from alembic.operations import Operations
 from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.dealer_os.models import (
+    DealerApplicationContact,
+    DealerBusiness,
+    DealerRepCompany,
+    DealerRepContact,
+)
 from app.models.client import Client
 from app.models.concierge import Conversation, DraftSuggestion, Event
+from app.models.dealer_prospect import DealerProspect
 from app.models.ultraflex_draft import UltraFlexDraft as Draft
 from app.routers import concierge
 from app.services import ultraflex_sessions as sessions
@@ -412,6 +419,212 @@ async def test_representative_never_sees_or_claims(staged_app):  # noqa: F811
         body = await open_room(app, db, client, otp, role="representative")
         assert "draft_suggestion" not in (await client.get(HELP)).json()
         assert (await client.post(PATH, json=body)).status_code == 409
+
+
+async def _field_contact(db):
+    stamp = datetime.now(UTC) - timedelta(days=1)
+    company = DealerRepCompany(
+        name="Fictional CRM Company", status="active", created_at=stamp, updated_at=stamp,
+        owner_user_id=uuid4(),
+    )
+    db.add(company)
+    await db.flush()
+    contact = DealerRepContact(
+        full_name="Fictional Contact", email=START["contact"]["email"].upper(),
+        company_id=company.id, owner_user_id=company.owner_user_id,
+        phone_e164=PHONE, created_at=stamp, updated_at=stamp,
+    )
+    db.add(contact)
+    await db.commit()
+    return contact, company
+
+
+async def _enroll(db):
+    contact, company = await _field_contact(db)
+    data = request_data()
+    assert await service.enrolled_available(db, phone_e164=PHONE, now=data["now"])
+    assert not await service.stage(db, **data)
+    assert not await service.stage(db, **data, enrolled_owner=1)
+    assert await service.stage(db, **data, enrolled_owner=True)
+    await db.commit()
+    assert not await service.enrolled_available(db, phone_e164=PHONE, now=data["now"])
+    item = await db.scalar(sa.select(DraftSuggestion))
+    assert len(item.contact_binding) == 64
+    assert not await service.stage(db, **data, enrolled_owner=True)
+    return contact, company
+
+
+def _flags(data):
+    return {key: value for key, value in data.items() if key.startswith("draft_")}
+
+
+@pytest.mark.parametrize("exact", [True, False])
+async def test_enrolled_owner_prompt_never_confirms_an_unverified_address(staged_app, exact):  # noqa: F811
+    app, db, _, otp = staged_app
+    app.include_router(concierge.router, prefix="/api/v1")
+    contact, company = await _enroll(db)
+    identifiers = [str(contact.id), str(company.id), contact.full_name, company.name, contact.email]
+    original = contact.updated_at
+    async with browser(app) as client:
+        start = START if exact else {**START, "contact": {"email": "other@example.com", "phone": PHONE}}
+        body = await open_room(app, db, client, otp, start=start)
+        before = await client.get(HELP)
+        assert before.json()["suppressed"] is True
+        assert _flags(before.json()) == {"draft_verify_email": True}
+        assert not any(value in before.text for value in [*identifiers, "expansion"])
+        assert (await client.post(PATH, json=body)).status_code == 409
+        verified = await verify(client, otp, "email")
+        body["revision"] = verified["revision"]
+        after = await client.get(HELP)
+        assert after.json()["suppressed"] is True
+        assert not any(value in after.text for value in [*identifiers, "expansion"])
+        if exact:
+            assert _flags(after.json()) == {"draft_suggestion": True, "draft_email_bound": True}
+            preferences = {
+                "scope": body["scope"], "version": after.json()["version"], "locale": "es",
+                "sms": False, "whatsapp": True, "disclosure_version": state.DISCLOSURE,
+            }
+            assert (await client.post(HELP + "/preferences", json=preferences)).status_code == 409
+            assert (await client.post(PATH, json={**body, "enrolled_owner": True})).status_code == 422
+            accept = await review(SimpleNamespace(client=client, body=body))
+            assert (await client.post(PATH, json=accept)).json()["applied"] is True
+            assert (await client.get(URL)).json()["loan"]["use_of_funds"] == ["expansion"]
+            await db.refresh(contact)
+            assert state.utc(contact.updated_at) == state.utc(original)
+            assert not contact.dealer_id and str(contact.company_id) == identifiers[1]
+        else:
+            assert _flags(after.json()) == {}
+            assert (await client.post(PATH, json=body)).status_code == 409
+            assert not (await client.get(URL)).json()["loan"].get("purpose")
+        assert (await client.get(HELP)).json()["suppressed"] is True
+        assert not await db.scalar(sa.select(Conversation.intake_id))
+        assert not await db.scalar(sa.select(Event.id))
+        assert otp.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "conflict", (
+        "no_contact", "no_email", "archived", "dealer", "company", "stop", "rep_stop",
+        "same_email", "same_phone", "historical_link", "client", "other_file", "handset",
+    ),
+)
+async def test_enrollment_requires_only_one_unchanged_contact(staged_app, conflict):  # noqa: F811
+    _, db, _, _ = staged_app
+    contact, company = await _field_contact(db)
+    data = request_data()
+    if conflict == "no_contact":
+        await db.delete(contact)
+    elif conflict == "no_email":
+        contact.email = None
+    elif conflict == "archived":
+        contact.archived_at = data["now"]
+    elif conflict == "dealer":
+        contact.dealer_id = uuid4()
+    elif conflict == "company":
+        company.status = "archived"
+    elif conflict == "stop":
+        await record_opt_out(db, phone_e164=PHONE)
+    elif conflict == "rep_stop":
+        contact.sms_opted_out_at = data["now"]
+    elif conflict in ("same_phone", "same_email"):
+        db.add(DealerRepContact(
+            full_name="Fictional duplicate",
+            email=contact.email.lower() if conflict == "same_email" else "other@example.com",
+            phone_e164=PHONE if conflict == "same_phone" else OTHER,
+        ))
+    elif conflict == "historical_link":
+        dealer = DealerBusiness(name="Archived application", archived_at=data["now"])
+        db.add(dealer)
+        await db.flush()
+        db.add(DealerApplicationContact(dealer_id=dealer.id, contact_id=contact.id))
+    elif conflict == "client":
+        db.add(Client(name="Other client", email=contact.email.lower(), phone=OTHER))
+    elif conflict == "other_file":
+        db.add(DealerBusiness(name="Other file", phone=PHONE, archived_at=data["now"]))
+    else:
+        assert await service.revoke(db, phone_e164=PHONE, now=data["now"])
+    await db.commit()
+    assert not await service.enrolled_available(db, phone_e164=PHONE, now=data["now"])
+    assert not await service.stage(db, **data, enrolled_owner=True)
+
+
+@pytest.mark.parametrize(
+    "reason", ["wrong_owner", "missing_owner", "wrong_contact", "duplicate", "converted", "hold"]
+)
+async def test_field_workspace_and_prospect_restrictions(staged_app, reason):  # noqa: F811
+    _, db, _, _ = staged_app
+    contact, company = await _field_contact(db)
+    stamp = contact.created_at
+    related = {
+        "owner_user_id": contact.owner_user_id, "primary_contact_id": contact.id,
+        "company_id": company.id, "stage_definition_id": uuid4(), "phone_normalized": PHONE,
+        "email_normalized": contact.email.lower(), "created_at": stamp, "updated_at": stamp,
+    }
+    prospect = DealerProspect(**related, dealer_name_normalized="fictional")
+    db.add(prospect)
+    await db.commit()
+    data = request_data()
+    assert await service.enrolled_available(db, phone_e164=PHONE, now=data["now"])
+    if reason == "wrong_owner":
+        company.owner_user_id, company.updated_at = uuid4(), stamp + timedelta(seconds=1)
+    elif reason == "missing_owner":
+        company.owner_user_id, company.updated_at = None, stamp + timedelta(seconds=1)
+    elif reason == "wrong_contact":
+        prospect.primary_contact_id = uuid4()
+    elif reason == "duplicate":
+        db.add(DealerProspect(**related, dealer_name_normalized="another"))
+    elif reason == "converted":
+        prospect.converted_at = stamp
+    else:
+        prospect.do_not_contact = True
+    await db.commit()
+    assert not await service.enrolled_available(db, phone_e164=PHONE, now=data["now"])
+    assert not await service.stage(db, **data, enrolled_owner=True)
+
+
+@pytest.mark.parametrize(
+    "change", (
+        "contact", "email", "owner", "company", "archived", "stop", "withdrawal",
+        "stale_verification", "duplicate_client", "client_email", "new_file",
+    ),
+)
+async def test_enrolled_owner_rechecks_binding_after_review(staged_app, change):  # noqa: F811
+    app, db, _, otp = staged_app
+    app.include_router(concierge.router, prefix="/api/v1")
+    contact, company = await _enroll(db)
+    async with browser(app) as client:
+        body = await open_room(app, db, client, otp)
+        body["revision"] = (await verify(client, otp, "email"))["revision"]
+        accept = await review(SimpleNamespace(client=client, body=body))
+        now = datetime.now(UTC)
+        if change == "contact":
+            contact.phone_e164 = OTHER
+        elif change == "email":
+            contact.email = "changed@example.com"
+        elif change == "owner":
+            contact.owner_user_id = uuid4()
+        elif change == "company":
+            company.status = "archived"
+        elif change == "archived":
+            contact.archived_at = now
+        elif change == "stop":
+            await record_opt_out(db, phone_e164=PHONE)
+        elif change == "withdrawal":
+            assert await service.revoke(db, phone_e164=PHONE, now=now)
+        elif change == "stale_verification":
+            (await db.scalar(sa.select(Draft))).email_verified_at = now - timedelta(hours=1)
+        elif change == "duplicate_client":
+            db.add(Client(name="Other client", email=START["contact"]["email"], phone=OTHER))
+        elif change == "client_email":
+            (await db.scalar(sa.select(Client))).email = "other@example.com"
+        else:
+            db.add(DealerBusiness(name="Other file", phone=PHONE))
+        await db.commit()
+        assert (await client.post(PATH, json=accept)).status_code == 409
+        assert (await client.post(PATH, json=body)).status_code == 409
+        assert _flags((await client.get(HELP)).json()) == {}
+        assert not (await client.get(URL)).json()["loan"].get("purpose")
+        assert not await db.scalar(sa.select(Conversation.intake_id))
 
 
 def _migration(connection):

@@ -17,6 +17,7 @@ def upgrade():
         TABLE,
         sa.Column("recipient_key", sa.String(64), primary_key=True),
         sa.Column("event_key", sa.String(64), unique=True),
+        sa.Column("contact_binding", sa.String(64)),
         sa.Column("purpose", sa.String(32)),
         sa.Column("status", sa.String(16), nullable=False),
         sa.Column("occurred_at", sa.DateTime(timezone=True), nullable=False),

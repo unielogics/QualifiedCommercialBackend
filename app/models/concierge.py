@@ -16,6 +16,7 @@ class DraftSuggestion(Base):
 
     recipient_key: Mapped[str] = mapped_column(String(64), primary_key=True)
     event_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    contact_binding: Mapped[str | None] = mapped_column(String(64))
     purpose: Mapped[str | None] = mapped_column(String(32))
     status: Mapped[str] = mapped_column(String(16))
     occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

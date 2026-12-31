@@ -220,12 +220,12 @@ async def portal(db, request, locale=None, payload=None):
             or bool(locale and row and locale != row.locale)
         ),
     )
-    offer = not payload and not suppressed and await draft_suggestion.eligible(
+    offer = {} if payload else await draft_suggestion.offer(
         db, draft, intake, row, progress, datetime.now(UTC)
     )
     return {
         "scope": scope,
-        **({"draft_suggestion": True} if offer else {}),
+        **offer,
         **({"whatsapp_reminder": choice} if choice else {}),
         **({"automation": {"channels": sorted(granted), "available": sorted(available)}}
            if available or granted or automatic else {}),
