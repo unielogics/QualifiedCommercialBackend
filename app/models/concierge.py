@@ -9,6 +9,26 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
 
+class DraftSuggestion(Base):
+    """Short-lived, recipient-scoped draft choice. No chat, token or contact value."""
+
+    __tablename__ = "concierge_draft_suggestions"
+
+    recipient_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    event_key: Mapped[str | None] = mapped_column(String(64), unique=True)
+    contact_binding: Mapped[str | None] = mapped_column(String(64))
+    purpose: Mapped[str | None] = mapped_column(String(32))
+    status: Mapped[str] = mapped_column(String(16))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    review_id: Mapped[UUID | None] = mapped_column(Uuid, unique=True)
+    review_binding: Mapped[str | None] = mapped_column(String(64))
+    locale: Mapped[str | None] = mapped_column(String(2))
+    disclosure: Mapped[str | None] = mapped_column(String(32))
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class Conversation(Base):
     __tablename__ = "concierge_conversations"
     __table_args__ = (
