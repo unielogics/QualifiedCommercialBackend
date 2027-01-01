@@ -83,7 +83,9 @@ class DraftChoice(BaseModel):
     revision: int = Field(ge=1)
     locale: Language
     action: Literal["review", "accept", "dismiss"]
-    disclosure_version: Literal["uf-draft-v1"]
+    disclosure_version: Literal["uf-draft-v1", "uf-draft-v2"]
+    pilot_owner: StrictBool = False
+    pilot_reminder: StrictBool = False
     review_id: str | None = Field(
         default=None,
         pattern="^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$",
@@ -91,6 +93,13 @@ class DraftChoice(BaseModel):
 
     @model_validator(mode="after")
     def decision(self):
+        if self.disclosure_version == draft_suggestion.DETAILS_DISCLOSURE:
+            if not self.pilot_owner or (
+                self.action != "accept" and "pilot_reminder" in self.model_fields_set
+            ):
+                raise ValueError("Confirm the owner review before choosing an optional reminder.")
+        elif self.model_fields_set & {"pilot_owner", "pilot_reminder"}:
+            raise ValueError("These options require an owner review.")
         if self.action == "review":
             if "review_id" in self.model_fields_set:
                 raise ValueError("A new review cannot include a previous review ID.")

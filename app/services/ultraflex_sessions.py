@@ -359,13 +359,14 @@ async def start(db, request, response, payload: StartDraft):
     name = f"{quick.first_name} {quick.last_name}" if quick else payload.contact.full_name
     draft = UltraFlexDraft(email=payload.contact.email, phone=payload.contact.phone,
                           full_name=name, locale=payload.locale,
-                          business={"legal_name": quick.business_name} if quick else {},
+                          business={"legal_name": quick.business_name} if quick and quick.business_name else {},
                           applicant_role=payload.applicant_role,
                           loan=DraftLoan(amount_requested=payload.amount_requested).model_dump(mode="json", exclude_none=True),
                           verification={
                               **({"flow": payload.verification_flow} if payload.verification_flow else {}),
                               **({"application_flow": payload.application_flow} if payload.application_flow else {}),
-                              **({"quick_start": {"first_name": quick.first_name, "last_name": quick.last_name}}
+                              **({"quick_start": {"first_name": quick.first_name, "last_name": quick.last_name,
+                                                  **({"owner_draft": True} if quick.owner_draft else {})}}
                                  if quick else {}),
                           },
                           expires_at=datetime.now(UTC) + DRAFT_TTL)
